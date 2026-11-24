@@ -1,0 +1,34 @@
+--- src/mpcflat.cpp
++++ integration/mpcflat.cpp
+@@ -3,6 +3,7 @@
+ #include "mpcflat.h"
+ #include "tree.h"
+ #include "locallock.h"
++#include "dispatch.h"
+ 
+ void MPCFlat::Clear()
+ 	{
+@@ -174,6 +175,8 @@
+ 	if (SeqCount < 3)
+ 		return;
+ 
++	if (g_UseCudaBackend && CudaProfileEnabled() && CudaDirectConsistency(*this))
++		return;
+ 	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
+ 		ConsIter(Iter);
+ 	}
+@@ -238,9 +241,14 @@
+ 	asserta(PairCount > 0);
+ 	unsigned ThreadCount = GetRequestedThreadCount();
+ 	uint PairCounter = 0;
++	vector<byte> gpuDone;
++	if (g_UseCudaBackend && DispatchCudaMpc(*this, gpuDone, PairCounter))
++		return;
+ #pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
+ 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
+ 		{
++		if (!gpuDone.empty() && gpuDone[PairIndex])
++			continue;
+ 		Lock();
+ 		ProgressStep(PairCounter++, PairCount, "Calc posteriors");
+ 		Unlock();

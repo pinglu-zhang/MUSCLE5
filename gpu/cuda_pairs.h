@@ -1,0 +1,25 @@
+#pragma once
+class MPCFlat;
+class MultiSequence;
+class MySparseMx;
+
+// Return the completed pair indices. Empty means use the original CPU loop.
+bool CudaProfileEnabled();
+void WarmCudaPairs(unsigned sequenceCount);
+void WarmCudaInput();
+void ReportCudaPairs();
+void CalcCudaReferencePost(const byte *x, unsigned lx, const byte *y, unsigned ly,
+    float *work, bool guarded);
+bool CudaDirectConsistency(MPCFlat &model);
+struct CudaBridgeSchedule {
+    vector<unsigned> weight,mate,active;
+    vector<byte> blocked;
+};
+bool BuildCudaBridgeSchedule(MPCFlat &model,unsigned iter,CudaBridgeSchedule &out);
+void CudaCentroidTrials(const vector<const Sequence *> &seqs,
+    const vector<pair<unsigned,unsigned>> &ranked,vector<byte> &done,
+    vector<float> &scores,vector<string> &paths);
+void CudaMpcPosteriors(MPCFlat &model, vector<unsigned char> &done);
+void CudaProfilePosteriors(const MultiSequence &a, const MultiSequence &b,
+    const vector<unsigned> &rows, const vector<unsigned> &cols,
+    vector<MySparseMx *> &posts, vector<float> &scores, vector<unsigned char> &done);

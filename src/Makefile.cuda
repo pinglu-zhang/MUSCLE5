@@ -1,0 +1,2 @@
+# Compatibility entry for the optional CUDA build.
+include ../gpu/Makefile
