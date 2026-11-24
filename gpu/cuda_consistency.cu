@@ -72,13 +72,13 @@ __global__ void rowStarts(const unsigned *keys,unsigned n,unsigned *offsets,unsi
     while (lo<hi) {const unsigned mid=lo+(hi-lo)/2;if (keys[mid]<row) lo=mid+1;else hi=mid;}
     offsets[row]=lo;
 }
-__global__ void group(Graph g,const float *p)
+__global__ void group(Graph g,const float *p,const unsigned *termStarts)
 {
     const unsigned row=blockIdx.x*blockDim.x+threadIdx.x;
     if (row>=g.residues) return;
     const unsigned groups=(g.activeCount+Bridges-1)/Bridges;
     unsigned *bounds=g.bounds+row*(groups+1);
-    unsigned in=g.offsets[row],out=in;
+    unsigned in=g.offsets[row],out=termStarts ? termStarts[row] : in;
     const unsigned end=g.offsets[row+1];
     for (unsigned b=0;b<groups;++b) {
         bounds[b]=out;
@@ -203,9 +203,9 @@ void sortNeighbors(Graph g,unsigned edges,unsigned *keys,unsigned *ids,unsigned 
     rowStarts<<<(g.residues+256)/256,256>>>(ko,n,offsets,g.residues);
     checked(cudaGetLastError());
 }
-void groupTerms(Graph g,const float *p)
+void groupTerms(Graph g,const float *p,const unsigned *termStarts)
 {
-    group<<<(g.residues+127)/128,128>>>(g,p);
+    group<<<(g.residues+127)/128,128>>>(g,p,termStarts);
 }
 void updateTile(Graph g,const float *p,float *out,unsigned row0,unsigned rows,unsigned edge0,unsigned edges)
 {

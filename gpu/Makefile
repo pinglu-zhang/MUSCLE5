@@ -21,7 +21,7 @@ $(error No host sources found in $(SRC_DIR)/muscle.vcxproj)
 endif
 HOST_OBJECTS := $(addprefix $(HOST)/,$(PROJECT_SOURCES:.cpp=.o))
 CLI_OBJECTS := $(addprefix $(CLI)/,dispatch.o on_demand.o)
-GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consistency.o)
+GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consistency.o cuda_consistency_index.o)
 PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o)
 CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
 CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)

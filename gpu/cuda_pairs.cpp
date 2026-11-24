@@ -93,9 +93,9 @@ struct SavedCsr {
 };
 struct RetainedPosteriors {
     const MPCFlat *model=nullptr;
-    size_t nnz=0,pairs=0;
+    size_t nnz=0,pairs=0,edgeLimit=0;
     vector<std::unique_ptr<SavedCsr>> chunks;
-    void clear() {chunks.clear();model=nullptr;nnz=pairs=0;}
+    void clear() {chunks.clear();model=nullptr;nnz=pairs=edgeLimit=0;}
 };
 RetainedPosteriors retained;
 Workspace &workspace()
@@ -260,7 +260,7 @@ void run(const vector<ResidueSpan> &seqs,const vector<IdPair> &pairs,vector<byte
                 done[index]=1;
             }
             if (keep && keep->model) {
-                if (keep->nnz+nnz>32000000) keep->clear();
+                if (keep->nnz+nnz>keep->edgeLimit) keep->clear();
                 else {
                     std::unique_ptr<SavedCsr> saved(new SavedCsr);
                     for (unsigned k=0;k<count;++k)
@@ -339,6 +339,27 @@ void ReportCudaPairs()
         "CUDA direct consistency iterations: %u\nCUDA transfer bytes: H2D %zu D2H %zu\n",postStats.gpu,postStats.candidates,
         centerStats.gpu,centerStats.candidates,postStats.attempts,postStats.retries,directPasses,bytesToDevice,bytesToHost);
 }
+static size_t consistencyEdgeLimit(MPCFlat &m)
+{
+    const unsigned n=m.GetSeqCount();
+    if (m.m_ConsistencyIterCount!=2 || n<48) return 0;
+    if (n<=192) return 32000000;
+    if (!optset_align || n>1024 || GetRequestedThreadCount()<2) return 0;
+    size_t residues=0;
+    for (unsigned i=0;i<n;++i) {
+        const unsigned length=m.GetSeqLength(i);
+        if (!length || length>1024) return 0;
+        residues+=length;
+    }
+    size_t freeBytes,totalBytes;
+    if (cudaMemGetInfo(&freeBytes,&totalBytes)!=cudaSuccess) return 0;
+    // The count/scatter index is released before allocating weighted terms.
+    // Allow for the HMM workspace, row tables and other live device allocations.
+    const size_t fixed=(size_t(1)<<30)+(residues*n+1)*sizeof(unsigned);
+    const size_t budget=freeBytes-freeBytes/4;
+    const size_t perEdge=sizeof(Link)+2*sizeof(Neighbor)+2*sizeof(Term)+2*sizeof(float);
+    return budget>fixed ? min((budget-fixed)/perEdge,size_t(INT_MAX/2)) : 0;
+}
 void CudaMpcPosteriors(MPCFlat &m,vector<byte> &done)
 {
     retained.clear();
@@ -346,7 +367,8 @@ void CudaMpcPosteriors(MPCFlat &m,vector<byte> &done)
     vector<ResidueSpan> seqs;vector<IdPair> pairs;
     for (unsigned i=0;i<m.GetSeqCount();++i) seqs.push_back(globalSeq(m.GetLabel(i)));
     for (auto p:m.m_Pairs) pairs.push_back({p.first,p.second});
-    if (m.GetSeqCount()>=48 && m.GetSeqCount()<=192 && m.m_ConsistencyIterCount==2) retained.model=&m;
+    retained.edgeLimit=consistencyEdgeLimit(m);
+    if (retained.edgeLimit) retained.model=&m;
     run(seqs,pairs,done,false,&retained,[&](unsigned index,const Job &j,const Result &r,const unsigned *rows,const Entry *entries,const char *) {
         const auto p=pairs[index];
         auto &out=m.GetSparsePost(index); assignSparse(out,j,r,rows,entries);
@@ -495,6 +517,67 @@ bool CudaDirectConsistency(MPCFlat &m)
     }
 }
 
+template<class Visit>
+static void visitRetainedCsr(const MPCFlat &m, const vector<unsigned> &start,
+    const vector<unsigned> &edgeBase, Visit visit)
+{
+    DeviceBuffer<CsrPair> descriptors;
+    vector<CsrPair> pairs;
+    for (const auto &chunk : retained.chunks) {
+        pairs.clear();
+        for (const auto &v : chunk->sources) {
+            const auto p=m.GetPair(v.pair);
+            pairs.push_back({start[p.first],start[p.second],m.GetSeqLength(p.first),
+                v.rows,v.entries,edgeBase[v.pair],m.GetSeqLength(p.second)});
+        }
+        descriptors.upload(pairs.data(),pairs.size());
+        visit(descriptors.ptr,unsigned(pairs.size()),chunk->rows.ptr,chunk->entries.ptr);
+    }
+}
+
+// A failed copy can only partially fill an inactive matrix. Switch banks
+// after the last tile, just as the CPU does at the end of a consistency pass.
+static void downloadIndexedPass(MPCFlat &m, const DeviceBuffer<float> &src,
+    const vector<unsigned> &edgeBase, vector<float> &tile, unsigned iter, bool verify)
+{
+    const unsigned pairs=unsigned(m.m_Pairs.size());
+    for (unsigned first=0;first<pairs;) {
+        unsigned end=first+1;
+        while (end<pairs && edgeBase[end+1]-edgeBase[first]<=tile.size()) ++end;
+        const size_t count=edgeBase[end]-edgeBase[first];
+        asserta(count<=tile.size());
+        if (count) {
+            check(cudaMemcpy(tile.data(),src.ptr+edgeBase[first],count*sizeof(float),cudaMemcpyDeviceToHost));
+            bytesToHost+=count*sizeof(float);
+        }
+        for (unsigned p=first;p<end;++p) {
+            const auto &active=m.GetSparsePost(p);
+            const unsigned entries=edgeBase[p+1]-edgeBase[p];
+            const float *values=tile.data()+(edgeBase[p]-edgeBase[first]);
+            if (verify) {
+                for (unsigned j=0;j<entries;++j) {
+                    const float expected=active.GetProb_Offset(j);
+                    if (memcmp(&expected,values+j,sizeof(float)))
+                        Die("CUDA indexed consistency: iter %u pair %u entry %u: %.9g vs CPU %.9g",
+                            iter,p,j,values[j],expected);
+                }
+                continue;
+            }
+            auto &dst=m.GetUpdatedSparsePost(p);
+            ReserveSparseRows(dst,max(active.m_LX,active.m_LY));
+            dst.AllocVec(entries);
+            dst.m_LX=active.m_LX;dst.m_LY=active.m_LY;dst.m_X=active.m_X;dst.m_Y=active.m_Y;
+            memcpy(dst.m_Offsets,active.m_Offsets,(active.m_LX+1)*sizeof(unsigned));
+            for (unsigned j=0;j<entries;++j) {
+                dst.SetCol_Offset(j,active.GetCol_Offset(j));
+                dst.SetProb_Offset(j,values[j]);
+            }
+        }
+        first=end;
+    }
+    if (!verify) swap(m.m_ptrSparsePosts,m.m_ptrUpdatedSparsePosts);
+}
+
 static bool cudaBlockedConsistency(MPCFlat &m)
 {
     struct Release {~Release(){retained.clear();}} release;
@@ -506,18 +589,19 @@ static bool cudaBlockedConsistency(MPCFlat &m)
     for (unsigned x=0;x<n;++x) start[x+1]=start[x]+m.GetSeqLength(x);
     const unsigned residues=start[n];
     size_t count=0;
-    vector<unsigned> edgeBase(m.m_Pairs.size());
+    vector<unsigned> edgeBase(m.m_Pairs.size()+1);
     for (unsigned k=0;k<m.m_Pairs.size();++k) {
         const auto pair=m.GetPair(k);
         const auto &mx=m.GetSparsePost(k);
         edgeBase[k]=unsigned(count);count+=mx.m_Offsets[mx.m_LX];
-        if (count>32000000) return false;
+        if (count>retained.edgeLimit) return false;
         firstEdge[pair.first+1]=unsigned(count);
     }
     if (!count || count!=retained.nnz) return false;
-    firstEdge[n]=unsigned(count);
+    firstEdge[n]=edgeBase.back()=unsigned(count);
     const unsigned nnz=unsigned(count);
-    unsigned checked=0;
+    const bool indexed=n>192;
+    unsigned checked=0,committed=0;
     try {
         const unsigned tileRows=(128u*1024*1024)/residues;
         for (unsigned x=0;x<n;++x) if (m.GetSeqLength(x)>tileRows) return false;
@@ -529,28 +613,51 @@ static bool cudaBlockedConsistency(MPCFlat &m)
         DeviceBuffer<byte> blocked;
         auto &dense=workspace().matrix;
         dense.reserve(size_t(min(tileRows,residues))*residues);
-        a.reserve(nnz);b.reserve(nnz);links.reserve(nnz);neighbors.reserve(2*nnz);terms.reserve(2*nnz);
+        a.reserve(nnz);links.reserve(nnz);neighbors.reserve(2*nnz);
         ds.reserve(residues+1);owner.upload(owners.data(),owners.size());
-        Graph g{links.ptr,neighbors.ptr,terms.ptr,ds.ptr,owner.ptr,nullptr,nullptr,nullptr,nullptr,
+        Graph g{links.ptr,neighbors.ptr,nullptr,ds.ptr,owner.ptr,nullptr,nullptr,nullptr,nullptr,
             nullptr,dense.ptr,residues,n,0};
-        {
-            DeviceBuffer<unsigned> keys,ids;DeviceBuffer<CsrPair> descriptors;
-            keys.reserve(2*nnz);ids.reserve(2*nnz);
-            for (const auto &s:retained.chunks) {
-                vector<CsrPair> desc;
-                for (const auto &v:s->sources) {
-                    const auto p=m.GetPair(v.pair);
-                    desc.push_back({start[p.first],start[p.second],m.GetSeqLength(p.first),v.rows,v.entries,edgeBase[v.pair]});
-                }
-                descriptors.upload(desc.data(),desc.size());
-                indexCsr(g,descriptors.ptr,unsigned(desc.size()),s->rows.ptr,s->entries.ptr,a.ptr,keys.ptr,ids.ptr);
-                check(cudaGetLastError());
+        DeviceBuffer<unsigned> termStarts[2];
+        unsigned termCapacity=2*nnz;
+        if (indexed) {
+            DeviceBuffer<unsigned> offsets;
+            const size_t cells=size_t(residues)*n+1;
+            offsets.reserve(cells);
+            check(cudaMemset(offsets.ptr,0,cells*sizeof(unsigned)));
+            visitRetainedCsr(m,start,edgeBase,[&](const CsrPair *d,unsigned size,
+                const unsigned *rows,const Entry *entries) {
+                countCsrRows(g,d,size,rows,entries,offsets.ptr);
+            });
+            prefixCsrRows(offsets.ptr,ds.ptr,n,residues);
+            termCapacity=0;
+            for (unsigned iter=0;iter<2;++iter) {
+                const auto &ids=plan[iter].active;
+                active.upload(ids.data(),ids.size());
+                termStarts[iter].reserve(residues+1);
+                const unsigned used=activeTermStarts(offsets.ptr,termStarts[iter].ptr,n,
+                    residues,active.ptr,unsigned(ids.size()));
+                bytesToHost+=sizeof(used);
+                termCapacity=max(termCapacity,used);
             }
+            visitRetainedCsr(m,start,edgeBase,[&](const CsrPair *d,unsigned size,
+                const unsigned *rows,const Entry *entries) {
+                scatterCsrRows(g,d,size,rows,entries,offsets.ptr,a.ptr);
+            });
+            retained.clear();
+        } else {
+            DeviceBuffer<unsigned> keys,ids;
+            keys.reserve(2*nnz);ids.reserve(2*nnz);
+            visitRetainedCsr(m,start,edgeBase,[&](const CsrPair *d,unsigned size,
+                const unsigned *rows,const Entry *entries) {
+                indexCsr(g,d,size,rows,entries,a.ptr,keys.ptr,ids.ptr);
+                check(cudaGetLastError());
+            });
             retained.clear();
             sortNeighbors(g,nnz,keys.ptr,ids.ptr,ds.ptr);
         }
+        b.reserve(nnz);terms.reserve(termCapacity);g.terms=terms.ptr;
         const bool verify=getenv("MUSCLE_CUDA_VERIFY") || getenv("MUSCLE_CUDA_VERIFY_CONS");
-        vector<float> download(nnz);
+        vector<float> download(indexed?min(nnz,2u*1024*1024):nnz);
         for (unsigned iter=0;iter<2;++iter) {
             const unsigned pairs=unsigned(m.m_Pairs.size());
             if (!verify) ProgressStep(0,pairs,"Consistency (%u/%u)",iter+1,2u);
@@ -560,7 +667,7 @@ static bool cudaBlockedConsistency(MPCFlat &m)
             g.weight=weight.ptr;g.mate=mate.ptr;g.active=active.ptr;g.blocked=blocked.ptr;
             g.activeCount=unsigned(ps.active.size());bounds.reserve(residues*((g.activeCount+23)/24+1));
             g.bounds=bounds.ptr;
-            groupTerms(g,src.ptr);check(cudaGetLastError());
+            groupTerms(g,src.ptr,termStarts[iter].ptr);check(cudaGetLastError());
             for (unsigned lo=0;lo+1<n;) {
                 unsigned hi=lo+1;
                 while (hi+1<n && start[hi+1]-start[lo]<=tileRows) ++hi;
@@ -574,6 +681,11 @@ static bool cudaBlockedConsistency(MPCFlat &m)
             check(cudaDeviceSynchronize());
             if (!verify) ProgressStep(pairs-1,pairs,"Consistency (%u/%u)",iter+1,2u);
             if (verify) {m.ConsIter(iter);++checked;}
+            if (indexed) {
+                downloadIndexedPass(m,dst,edgeBase,download,iter,verify);
+                ++committed;
+                continue;
+            }
             // Complete the transfer before modifying any active CPU matrix.
             dst.download(download.data(),nnz);
             if (!verify) {publishIteration(m,download,iter,true);continue;}
@@ -590,10 +702,13 @@ static bool cudaBlockedConsistency(MPCFlat &m)
                 }
             }
         }
-        Log("CUDA blocked consistency: %u sequences, %u entries, 2 iterations\n",n,nnz);
+        Log("CUDA %s consistency: %u sequences, %u entries, 2 iterations\n",indexed?"indexed":"blocked",n,nnz);
         return true;
     } catch (const std::exception &e) {
         if (checked) Die("CUDA consistency check interrupted: %s",e.what());
-        Log("CUDA blocked consistency fallback: %s\n",e.what());return false;
+        Log("CUDA blocked consistency fallback after %u passes: %s\n",committed,e.what());
+        if (!committed) return false;
+        for (unsigned iter=committed;iter<2;++iter) m.ConsIter(iter);
+        return true;
     }
 }
