@@ -339,6 +339,13 @@ void ReportCudaPairs()
         "CUDA direct consistency iterations: %u\nCUDA transfer bytes: H2D %zu D2H %zu\n",postStats.gpu,postStats.candidates,
         centerStats.gpu,centerStats.candidates,postStats.attempts,postStats.retries,directPasses,bytesToDevice,bytesToHost);
 }
+// The consistency lookup is tiled by whole left sequences. One long
+// sequence must fit even when it spans more than the HMM's 512 MiB scratch.
+static size_t consistencyTileCells(size_t residues, unsigned longest, bool indexed)
+{
+    const size_t usual = 128u * 1024 * 1024;
+    return indexed ? max(usual, residues * longest) : usual;
+}
 static size_t consistencyEdgeLimit(MPCFlat &m)
 {
     const unsigned n=m.GetSeqCount();
@@ -346,16 +353,19 @@ static size_t consistencyEdgeLimit(MPCFlat &m)
     if (n<=192) return 32000000;
     if (!optset_align || n>1024 || GetRequestedThreadCount()<2) return 0;
     size_t residues=0;
+    unsigned longest=0;
     for (unsigned i=0;i<n;++i) {
         const unsigned length=m.GetSeqLength(i);
         if (!length || length>1024) return 0;
         residues+=length;
+        longest=max(longest,length);
     }
     size_t freeBytes,totalBytes;
     if (cudaMemGetInfo(&freeBytes,&totalBytes)!=cudaSuccess) return 0;
     // The count/scatter index is released before allocating weighted terms.
     // Allow for the HMM workspace, row tables and other live device allocations.
-    const size_t fixed=(size_t(1)<<30)+(residues*n+1)*sizeof(unsigned);
+    const size_t lookup=consistencyTileCells(residues,longest,true)*sizeof(float);
+    const size_t fixed=(size_t(1)<<29)+lookup+(residues*n+1)*sizeof(unsigned);
     const size_t budget=freeBytes-freeBytes/4;
     const size_t perEdge=sizeof(Link)+2*sizeof(Neighbor)+2*sizeof(Term)+2*sizeof(float);
     return budget>fixed ? min((budget-fixed)/perEdge,size_t(INT_MAX/2)) : 0;
@@ -603,8 +613,10 @@ static bool cudaBlockedConsistency(MPCFlat &m)
     const bool indexed=n>192;
     unsigned checked=0,committed=0;
     try {
-        const unsigned tileRows=(128u*1024*1024)/residues;
-        for (unsigned x=0;x<n;++x) if (m.GetSeqLength(x)>tileRows) return false;
+        unsigned longest=0;
+        for (unsigned x=0;x<n;++x) longest=max(longest,m.GetSeqLength(x));
+        const unsigned tileRows=unsigned(consistencyTileCells(residues,longest,indexed)/residues);
+        if (longest>tileRows) return false;
         vector<unsigned> owners(residues);
         for (unsigned x=0;x<n;++x) fill(owners.begin()+start[x],owners.begin()+start[x+1],x);
         DeviceBuffer<Link> links;DeviceBuffer<Neighbor> neighbors;
