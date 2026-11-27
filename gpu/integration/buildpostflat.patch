@@ -1,0 +1,19 @@
+--- src/buildpostflat.cpp
++++ integration/buildpostflat.cpp
+@@ -1,6 +1,7 @@
+ #include "muscle.h"
+ #include "mpcflat.h"
+ #include "sparseposttranspose.h"
++#include "dispatch.h"
+ 
+ #define TRACE	0
+ 
+@@ -19,6 +20,8 @@
+ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
+   float *Post)
+ 	{
++	if (g_UseCudaBackend && CudaBuildPost(*this, MSA1, MSA2, Post))
++		return;
+ 	const uint SeqCount1 = MSA1.GetSeqCount();
+ 	const uint SeqCount2 = MSA2.GetSeqCount();
+ 

@@ -11,6 +11,8 @@ void ReportCudaPairs();
 void CalcCudaReferencePost(const byte *x, unsigned lx, const byte *y, unsigned ly,
     float *work, bool guarded);
 bool CudaDirectConsistency(MPCFlat &model);
+bool CudaBuildPost(MPCFlat &model, const MultiSequence &msa1, const MultiSequence &msa2, float *post);
+void CudaReleaseBuildPost(const MPCFlat *model);
 struct CudaBridgeSchedule {
     vector<unsigned> weight,mate,active;
     vector<byte> blocked;

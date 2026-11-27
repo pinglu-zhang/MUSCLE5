@@ -8,7 +8,16 @@
  
  void MPCFlat::Clear()
  	{
-@@ -174,6 +175,8 @@
+@@ -19,6 +20,8 @@
+ 	m_JoinIndexes1.clear();
+ 	m_JoinIndexes2.clear();
+ 	m_Weights.clear();
++	if (g_UseCudaBackend)
++		CudaReleaseBuildPost(this);
+ 	FreeSparsePosts();
+ 	FreeProgMSAs();
+ 	}
+@@ -174,6 +177,8 @@
  	if (SeqCount < 3)
  		return;
  
@@ -17,7 +26,7 @@
  	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
  		ConsIter(Iter);
  	}
-@@ -238,9 +241,14 @@
+@@ -238,9 +243,14 @@
  	asserta(PairCount > 0);
  	unsigned ThreadCount = GetRequestedThreadCount();
  	uint PairCounter = 0;

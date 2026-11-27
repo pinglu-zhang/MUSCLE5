@@ -3,6 +3,7 @@
 #include <climits>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <sys/stat.h>
@@ -13,6 +14,8 @@
 #include "cuda_pairs.h"
 #include "cuda_pair_types.h"
 #include "cuda_consistency.h"
+#include "large_consistency.h"
+#include "large_buildpost.h"
 #include "sparseposttranspose.h"
 
 // The stock CPU option list is separate from the CUDA build's parser.
@@ -29,6 +32,7 @@ struct Statistics {
 };
 Statistics postStats,centerStats;
 unsigned directPasses=0;
+size_t buildPostCalls=0,buildPostCandidates=0;
 size_t bytesToDevice=0,bytesToHost=0;
 std::shared_future<cudaError_t> &contextWarmup()
 {
@@ -49,6 +53,9 @@ template<class T> struct DeviceBuffer {
     DeviceBuffer()=default;
     DeviceBuffer(const DeviceBuffer &)=delete;
     ~DeviceBuffer() {if (ptr) cudaFree(ptr);}
+    void clear() {
+        if (ptr) {cudaFree(ptr);ptr=nullptr;capacity=0;}
+    }
     void reserve(size_t n) {
         if (n<=capacity) return;
         // Successive batches often differ by only a few rows. Avoid tearing
@@ -83,6 +90,11 @@ struct Workspace {
         float (*volatile hostExp)(float)=::expf;
         for (unsigned k=0;k<lut.size();++k) lut[k]=hostExp(-float(k)/ExpScale);
         expTable.upload(lut.data(),lut.size());
+    }
+    void releaseScratch() {
+        seq.clear();edges.clear();matrix.clear();boundary.clear();
+        rows.clear();used.clear();jobs.clear();results.clear();
+        entries.clear();paths.clear();
     }
 };
 struct SavedCsr {
@@ -334,6 +346,9 @@ void ReportCudaPairs()
 {
     if (!opt(gpu)) return;
     if (contextWarmup().valid()) contextWarmup().wait();
+    CudaReleaseBuildPost(nullptr);
+    if (buildPostCandidates)
+        Log("CUDA profile buildpost: %zu/%zu joins on GPU\n",buildPostCalls,buildPostCandidates);
     Log("CUDA posterior batch: %zu/%zu pairs on GPU\n"
         "CUDA center trials: %zu/%zu; band attempts=%zu, full retries=%zu\n"
         "CUDA direct consistency iterations: %u\nCUDA transfer bytes: H2D %zu D2H %zu\n",postStats.gpu,postStats.candidates,
@@ -373,6 +388,7 @@ static size_t consistencyEdgeLimit(MPCFlat &m)
 void CudaMpcPosteriors(MPCFlat &m,vector<byte> &done)
 {
     retained.clear();
+    CudaReleaseBuildPost(&m);
     if (m.m_Pairs.size()<64) return;
     vector<ResidueSpan> seqs;vector<IdPair> pairs;
     for (unsigned i=0;i<m.GetSeqCount();++i) seqs.push_back(globalSeq(m.GetLabel(i)));
@@ -453,6 +469,8 @@ bool CudaDirectConsistency(MPCFlat &m)
     // Larger batches must follow the corresponding bridge schedule.
     if (iterations!=2) return false;
     if (contextWarmup().valid() && contextWarmup().get()!=cudaSuccess) return false;
+    CudaReleaseBuildPost(&m);
+    if (n>1024 && optset_align) return CudaLargeConsistency(m);
     if (n>=48) return cudaBlockedConsistency(m);
     if (n<12 && !contextWarmup().valid()) return false;
     vector<unsigned> starts(n+1);
@@ -724,3 +742,6 @@ static bool cudaBlockedConsistency(MPCFlat &m)
         return true;
     }
 }
+
+#include "large_consistency.inc"
+#include "large_buildpost.inc"
