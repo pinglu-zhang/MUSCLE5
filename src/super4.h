@@ -16,6 +16,8 @@ public:
 	uint m_MaxClusterSize = DEFAULT_MAX_COARSE_SEQS;
 	float m_MinEAPass1 = DEFAULT_MIN_EA_SUPER4_PASS1;
 	float m_MinEAPass2 = DEFAULT_MIN_EA_SUPER4_PASS2;
+	bool m_MultiDomNorm = false;
+	uint m_MedSeqLen = 0;
 
 	MultiSequence *m_InputSeqs = 0;
 

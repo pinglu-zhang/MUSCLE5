@@ -48,7 +48,8 @@ const double VERY_NEGATIVE_DOUBLE = -9e29;
 const float VERY_NEGATIVE_FLOAT = (float) -9e29;
 
 void CalcEADistMx(FILE *f, MultiSequence* sequences,
-  vector<vector<float> > &DistMx, vector<MySparseMx * > *SparsePostVec = 0);
+  vector<vector<float> > &DistMx, vector<MySparseMx * > *SparsePostVec = 0,
+  bool MultiDomNorm = false, uint MedSeqLen = 0);
 void PermuteTree(const Tree &InputTree,
   Tree &TreeABC, Tree &TreeACB, Tree &TreeBCA,
   vector<string> &LabelsA, vector<string> &LabelsB, vector<string> &LabelsC);

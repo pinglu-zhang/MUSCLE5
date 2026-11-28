@@ -120,6 +120,38 @@ uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 	vector<uint> TopSeqIndexes;
 	vector<uint> TopWordCounts;
 	m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
+	if (m_MultiDomNorm && SIZE(TopSeqIndexes) > 20)
+		{
+		auto IsIncomp = [&](uint TargetIdx)
+			{
+			const uint LY = m_InputSeqs->GetSequence(TargetIdx)->GetLength();
+			const uint MinL = min(L, LY);
+			const uint MaxL = max(L, LY);
+			return MaxL >= m_MedSeqLen + 60 &&
+			  uint64(MaxL) * 5 > uint64(m_MedSeqLen) * 9 &&
+			  uint64(MaxL) * 5 > uint64(MinL) * 8 &&
+			  float(MinL) <= MinEA * float(MaxL);
+			};
+		uint IncompTop = 0;
+		for (uint i = 0; i <= 20; ++i)
+			if (IsIncomp(TopSeqIndexes[i]))
+				++IncompTop;
+		if (IncompTop >= 16)
+			{
+			uint OutCount = 0;
+			const uint RawCount = SIZE(TopSeqIndexes);
+			for (uint i = 0; i < RawCount; ++i)
+				{
+				if (IsIncomp(TopSeqIndexes[i]))
+					continue;
+				TopSeqIndexes[OutCount] = TopSeqIndexes[i];
+				TopWordCounts[OutCount] = TopWordCounts[i];
+				++OutCount;
+				}
+			TopSeqIndexes.resize(OutCount);
+			TopWordCounts.resize(OutCount);
+			}
+		}
 	const uint TopCount = SIZE(TopSeqIndexes);
 	asserta(SIZE(TopWordCounts) == TopCount);
 	if (TopCount == 0)
@@ -286,6 +318,8 @@ float EACluster::AlignSeqPair(const string &Label1, const string &Label2)
 
 	string Path;
 	float EA = AlignPairFlat(Label1, Label2, Path);
+	if (m_MultiDomNorm)
+		EA = RescaleMultiDomEA(EA, Seq1->GetLength(), Seq2->GetLength(), m_MedSeqLen);
 	return EA;
 	}
 

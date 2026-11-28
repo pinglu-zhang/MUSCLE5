@@ -8,6 +8,7 @@
 #include "derep.h"
 #include "uclust.h"
 #include "super5.h"
+#include <algorithm>
 
 void CharVecToStr(const vector<char> &Vec, string &Str)
 	{
@@ -53,8 +54,37 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	ValidateVecs();
 	}
 
+void Super5::ConfigureMultiDom(const MultiSequence &InputSeqs)
+	{
+	m_S4.m_MultiDomNorm = false;
+	m_S4.m_MedSeqLen = 0;
+	const uint N = InputSeqs.GetSeqCount();
+	if (N == 0)
+		return;
+	vector<uint> Ls(N);
+	for (uint i = 0; i < N; ++i)
+		Ls[i] = InputSeqs.GetSeqLength(i);
+	std::nth_element(Ls.begin(), Ls.begin() + N / 2, Ls.end());
+	const uint Med = Ls[N / 2];
+	m_S4.m_MedSeqLen = Med;
+	if (Med == 0)
+		return;
+	uint ShortCount = 0;
+	uint MultiDomCount = 0;
+	for (uint i = 0; i < N; ++i)
+		{
+		const uint L = Ls[i];
+		if (L <= Med)
+			++ShortCount;
+		if (L >= 2 * Med && L >= Med + 60)
+			++MultiDomCount;
+		}
+	m_S4.m_MultiDomNorm = (MultiDomCount >= 2 && ShortCount >= 32);
+	}
+
 void Super5::Run(MultiSequence &InputSeqs, TREEPERM Perm)
 	{
+	ConfigureMultiDom(InputSeqs);
 	MakeCentroidSeqs(InputSeqs);
 	m_S4.Run(*m_CentroidSeqs, Perm);
 

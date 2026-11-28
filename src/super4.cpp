@@ -39,6 +39,24 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	SplitMFAs.clear();
 	const uint InputSeqCount = InputMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
+	if (m_MultiDomNorm)
+		{
+		const uint BucketCount = (InputSeqCount + MaxSize - 1) / MaxSize;
+		asserta(BucketCount > 1);
+		SplitMFAs.resize(BucketCount, 0);
+		for (uint b = 0; b < BucketCount; ++b)
+			{
+			SplitMFAs[b] = new MultiSequence;
+			asserta(SplitMFAs[b] != 0);
+			}
+		for (uint i = 0; i < InputSeqCount; ++i)
+			{
+			const Sequence *seq = InputMFA.GetSequence(i);
+			SplitMFAs[i % BucketCount]->AddSequence(seq, false);
+			}
+		AssertSameSeqsVec(InputMFA, SplitMFAs);
+		return;
+		}
 	uint OutputSeqCount = 0;
 	for (;;)
 		{
@@ -73,6 +91,8 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 	const uint InputSeqCount = BigMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
 
+	m_EC.m_MultiDomNorm = m_MultiDomNorm;
+	m_EC.m_MedSeqLen = m_MedSeqLen;
 	m_EC.Run(BigMFA, MinEA);
 	m_EC.GetClusterMFAs(SplitMFAs);
 	uint ClusterCount = SIZE(SplitMFAs);
@@ -106,6 +126,8 @@ void Super4::ClusterInput()
 	{
 	const uint InputSeqCount = m_InputSeqs->GetSeqCount();
 
+	m_EC.m_MultiDomNorm = m_MultiDomNorm;
+	m_EC.m_MedSeqLen = m_MedSeqLen;
 	m_EC.Run(*m_InputSeqs, m_MinEAPass1);
 	m_EC.GetClusterMFAs(m_ClusterMFAs);
 	AssertSameSeqsVec(*m_InputSeqs, m_ClusterMFAs);
@@ -256,7 +278,7 @@ void Super4::SetOpts()
 void Super4::CalcConsensusSeqsDistMx()
 	{
 	FILE *f = 0;
-	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx);
+	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, m_MultiDomNorm, m_MedSeqLen);
 	}
 
 void Super4::CoarseAlign()
