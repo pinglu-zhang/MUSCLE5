@@ -174,10 +174,10 @@ std::size_t largeSortScratchBytes(unsigned maxEdges, unsigned endBit)
 }
 
 void expandLargeRows(const RowOffset *rows, const BridgeValue *values,
-    float *dense, unsigned batchCols, unsigned leftResidues)
+    float *dense, unsigned batchCols, unsigned leftResidues, cudaStream_t stream)
 {
     if (leftResidues)
-        expandKernel<<<leftResidues, 256>>>(rows, values, dense, batchCols);
+        expandKernel<<<leftResidues, 256, 0, stream>>>(rows, values, dense, batchCols);
 }
 
 void runLargeEdgeBatch(
@@ -189,21 +189,21 @@ void runLargeEdgeBatch(
     std::uint32_t *rySorted, std::uint32_t *origSorted,
     const std::uint16_t *gxIn, std::uint16_t *gxSorted,
     float *pInOut, float *pSorted,
-    std::uint32_t *ryOffsets, float scale)
+    std::uint32_t *ryOffsets, float scale, cudaStream_t stream)
 {
     if (!edgeCount)
         return;
-    iotaKernel<<<(edgeCount + 255) / 256, 256>>>(origIn, edgeCount);
+    iotaKernel<<<(edgeCount + 255) / 256, 256, 0, stream>>>(origIn, edgeCount);
     checkCuda(cub::DeviceRadixSort::SortPairs(
         sortScratch, sortScratchBytes,
         ryIn, rySorted, origIn, origSorted,
-        int(edgeCount), 0, int(endBit)));
-    gatherSortedEdgesKernel<<<(edgeCount + 255) / 256, 256>>>(
+        int(edgeCount), 0, int(endBit), stream));
+    gatherSortedEdgesKernel<<<(edgeCount + 255) / 256, 256, 0, stream>>>(
         origSorted, gxIn, pInOut, gxSorted, pSorted, edgeCount);
-    ryRowStartsKernel<<<(slabResidues + 256) / 256, 256>>>(
+    ryRowStartsKernel<<<(slabResidues + 256) / 256, 256, 0, stream>>>(
         rySorted, edgeCount, ryOffsets, slabResidues);
     if (slabResidues) {
-        updateByTargetResidueKernel<<<(slabResidues + 3) / 4, 128>>>(
+        updateByTargetResidueKernel<<<(slabResidues + 3) / 4, 128, 0, stream>>>(
             rows, values, dense, batchCols, slabResidues,
             ryOffsets, gxSorted, pSorted, origSorted, pInOut, scale);
     }

@@ -1,0 +1,73 @@
+--- src/derep.cpp
++++ integration/derep.cpp
+@@ -1,5 +1,6 @@
+ #include "muscle.h"
+ #include "derep.h"
++#include "dispatch.h"
+ 
+ void Derep::Clear()
+ 	{
+@@ -35,6 +36,63 @@ void Derep::Run(MultiSequence &InputSeqs, bool ShowProgress)
+ 	m_HashToSeqIndexes.resize(m_SlotCount);
+ 	m_SeqIndexToRepSeqIndex.resize(InputSeqCount, UINT_MAX);
+ 	m_RepSeqIndexToSeqIndexes.resize(InputSeqCount);
++	if (g_UseCudaBackend && !m_Disable && InputSeqCount >= 256)
++		{
++		vector<uint64> rawHashes(InputSeqCount, 0);
++		const uint threads = max(1u, GetRequestedThreadCount());
++#pragma omp parallel for num_threads(threads) schedule(static) if(threads > 1)
++		for (int idx = 0; idx < int(InputSeqCount); ++idx)
++			{
++			const Sequence *Seq = InputSeqs.GetSequence(idx);
++			uint64 hash = 0xcbf29ce484222325ULL;
++			const uint L = Seq->GetLength();
++			const char *chars = Seq->GetCharPtr();
++			for (uint i = 0; i < L; ++i)
++				{
++				byte b = (byte) tolower((unsigned char) chars[i]);
++				hash *= 1099511628211ULL;
++				hash ^= (uint64) b;
++				}
++			rawHashes[idx] = hash;
++			}
++		uint UniqueCount = 0;
++		uint DupeCount = 0;
++		for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)
++			{
++			const uint64 h64 = rawHashes[SeqIndex];
++			const uint slot = uint(h64 % m_SlotCount);
++			vector<uint> &Row = m_HashToSeqIndexes[slot];
++			const uint n = SIZE(Row);
++			uint RepSeqIndex = UINT_MAX;
++			for (uint i = 0; i < n; ++i)
++				{
++				const uint SeqIndex2 = Row[i];
++				if (rawHashes[SeqIndex2] == h64 && SeqsEq(SeqIndex, SeqIndex2))
++					{
++					RepSeqIndex = SeqIndex2;
++					break;
++					}
++				}
++			if (RepSeqIndex == UINT_MAX)
++				{
++				Row.push_back(SeqIndex);
++				m_RepSeqIndexes.push_back(SeqIndex);
++				m_RepSeqIndexToSeqIndexes[SeqIndex].push_back(SeqIndex);
++				m_SeqIndexToRepSeqIndex[SeqIndex] = SeqIndex;
++				++UniqueCount;
++				}
++			else
++				{
++				m_RepSeqIndexToSeqIndexes[RepSeqIndex].push_back(SeqIndex);
++				m_SeqIndexToRepSeqIndex[SeqIndex] = RepSeqIndex;
++				++DupeCount;
++				}
++			if (ShowProgress)
++				ProgressStep(SeqIndex, InputSeqCount, "Derep %u uniques, %u dupes",
++					UniqueCount, DupeCount);
++			}
++		return;
++		}
+ 
+ 	uint UniqueCount = 0;
+ 	uint DupeCount = 0;

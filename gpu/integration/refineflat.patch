@@ -1,0 +1,103 @@
+--- src/refineflat.cpp
++++ integration/refineflat.cpp
+@@ -1,5 +1,6 @@
+ #include "muscle.h"
+ #include "mpcflat.h"
++#include "dispatch.h"
+ 
+ void MPCFlat::RefineIter()
+ 	{
+@@ -18,6 +19,93 @@ void MPCFlat::RefineIter(bool UseRowPosts)
+ 
+ double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track)
+ 	{
++	if (g_UseCudaBackend && CudaProfileEnabled())
++		{
++		const uint SeqCount = model.GetSeqCount();
++		asserta(model.m_MSA != 0);
++		asserta(model.m_MSA->GetSeqCount() == SeqCount);
++		vector<uint> ids1, ids2;
++		ids1.reserve(SeqCount);
++		ids2.reserve(SeqCount);
++		for (uint SeqIndex = 0; SeqIndex < SeqCount; ++SeqIndex)
++			if (rand()%2 == 0)
++				ids1.push_back(SeqIndex);
++			else
++				ids2.push_back(SeqIndex);
++		if (ids1.empty() || ids2.empty())
++			return 0.0;
++		const uint cols = model.m_MSA->GetColCount();
++		vector<byte> keep1(cols, 0), keep2(cols, 0);
++		for (uint row : ids1)
++			{
++			const char *p = model.m_MSA->GetSequence(row)->GetCharPtr();
++			for (uint c = 0; c < cols; ++c)
++				keep1[c] |= byte(p[c] != '-');
++			}
++		for (uint row : ids2)
++			{
++			const char *p = model.m_MSA->GetSequence(row)->GetCharPtr();
++			for (uint c = 0; c < cols; ++c)
++				keep2[c] |= byte(p[c] != '-');
++			}
++		string merged;
++		if (track)
++			{
++			merged.reserve(cols);
++			for (uint c = 0; c < cols; ++c)
++				{
++				const byte mask = keep1[c] | byte(keep2[c] << 1);
++				if (mask)
++					merged.push_back(mask == 3 ? 'B' : (mask == 1 ? 'X' : 'Y'));
++				}
++			}
++		auto projectFast = [&](const vector<uint> &ids, const vector<byte> &keep) -> MultiSequence *
++			{
++			MultiSequence *out = new MultiSequence;
++			vector<pair<uint, uint> > spans;
++			uint kept = 0;
++			for (uint c = 0; c < cols; )
++				{
++				if (!keep[c]) { ++c; continue; }
++				const uint first = c++;
++				while (c < cols && keep[c]) ++c;
++				spans.emplace_back(first, c - first);
++				kept += c - first;
++				}
++			const uint n = SIZE(ids);
++			vector<Sequence *> rows(n);
++			for (uint k = 0; k < n; ++k)
++				{
++				Sequence *r = Sequence::NewSequence();
++				r->m_Label = model.m_MSA->GetSequence(ids[k])->m_Label;
++				rows[k] = r;
++				out->AddSequence(r, true);
++				}
++			const uint threads = max(1u, GetRequestedThreadCount());
++#pragma omp parallel for num_threads(threads) schedule(static) if(n >= 64 && threads > 1)
++			for (int k = 0; k < int(n); ++k)
++				{
++				const char *src = model.m_MSA->GetSequence(ids[k])->GetCharPtr();
++				rows[k]->m_CharVec.resize(kept);
++				char *dst = rows[k]->m_CharVec.data();
++				uint at = 0;
++				for (const auto &sp : spans)
++					{
++					memcpy(dst + at, src + sp.first, sp.second);
++					at += sp.second;
++					}
++				}
++			return out;
++			};
++		MultiSequence *MSA1 = projectFast(ids1, keep1);
++		MultiSequence *MSA2 = projectFast(ids2, keep2);
++		delete model.m_MSA;
++		double gain = 0;
++		model.m_MSA = AlignRefinementScored(model, *MSA1, *MSA2, nullptr, UseRowPosts, track ? &merged : nullptr, &gain);
++		delete MSA1;
++		delete MSA2;
++		return gain;
++		}
+ 	set<int> SeqIndexes1, SeqIndexes2;
+ 
+ 	const uint SeqCount = model.GetSeqCount();

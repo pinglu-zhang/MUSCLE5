@@ -11,7 +11,8 @@ static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys)
 	for (uint Y = Lo; Y < Hi; ++Y)
 		{
 		const MySparseMx &XY = M.GetSparsePost(M.GetPairIndex(X,Y));
-		Bytes += size_t(XY.m_Offsets[LX])*(sizeof(SumRow)+sizeof(uint))
+		const uint nnz = XY.m_Offsets ? XY.m_Offsets[LX] : XY.m_VecSize;
+		Bytes += size_t(nnz)*(sizeof(SumRow)+sizeof(uint))
 		  + size_t((LX+Lanes-1)/Lanes+1+XY.m_LY)*sizeof(uint);
 		}
 	return Bytes<=WorkerBudget;

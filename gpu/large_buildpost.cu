@@ -1,4 +1,5 @@
 #include "large_buildpost.h"
+#include "cuda_pair_types.h"
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -12,6 +13,41 @@ inline void checkBpCuda(cudaError_t status)
 {
     if (status != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(status));
+}
+
+__global__ void populateBuildPostChunkKernel(
+    const BpRetainedPair * __restrict__ pairs,
+    const unsigned * __restrict__ srcRows,
+    const Entry * __restrict__ srcEntries,
+    const float * __restrict__ consProbs,
+    std::uint32_t * __restrict__ dstRowOffsets,
+    std::uint16_t * __restrict__ dstCols,
+    float * __restrict__ dstProbs)
+{
+    const BpRetainedPair p = pairs[blockIdx.x];
+    const unsigned * __restrict__ sRows = srcRows + p.srcRowBase;
+    std::uint32_t * __restrict__ dRows = dstRowOffsets + p.dstRowBase;
+    for (unsigned r = threadIdx.x; r <= p.lx; r += blockDim.x)
+        dRows[r] = sRows[r];
+
+    const unsigned nnz = sRows[p.lx];
+    const Entry * __restrict__ sEnt = srcEntries + p.srcEntryBase;
+    std::uint16_t * __restrict__ dCols = dstCols + p.dstValBase;
+    float * __restrict__ dProbs = dstProbs + p.dstValBase;
+
+    if (consProbs) {
+        const float * __restrict__ cProbs = consProbs + p.consEdgeBase;
+        for (unsigned k = threadIdx.x; k < nnz; k += blockDim.x) {
+            dCols[k] = std::uint16_t(sEnt[k].col);
+            dProbs[k] = cProbs[k];
+        }
+    } else {
+        for (unsigned k = threadIdx.x; k < nnz; k += blockDim.x) {
+            const Entry e = sEnt[k];
+            dCols[k] = std::uint16_t(e.col);
+            dProbs[k] = e.p;
+        }
+    }
 }
 
 // One warp transposes one (v, u) sparse posterior matrix (v < u) from rows of v
@@ -29,7 +65,7 @@ __global__ void transposePairsKernel(
 {
     const BpTransJob job = jobs[blockIdx.x];
     const unsigned lane = threadIdx.x;
-    __shared__ unsigned counts[1025];
+    extern __shared__ unsigned counts[];
 
     for (unsigned u = lane; u <= job.lu; u += 32)
         counts[u] = 0;
@@ -189,10 +225,143 @@ void accumulateBuildPostKernel(
         postTile[c] = shRow[c];
 }
 
+// Zero-host-pair-loop, zero-per-join-transpose accumulation kernel:
+// Both orientations (u < v and v < u) are permanently resident in VRAM.
+__global__ __launch_bounds__(128, 8)
+void accumulateBuildPostFullKernel(
+    unsigned seqCount,
+    unsigned cols1, unsigned cols2,
+    unsigned n1, unsigned n2,
+    unsigned stridePos2,
+    const unsigned * __restrict__ d_smi1,
+    const unsigned * __restrict__ d_smi2,
+    const std::int16_t * __restrict__ col1ToPos1,
+    const std::uint32_t * __restrict__ posToCol2,
+    const std::uint64_t * __restrict__ d_pairValBase,
+    const std::uint64_t * __restrict__ d_pairRowBase,
+    const std::uint64_t * __restrict__ d_pairTransRowBase,
+    const std::uint32_t * __restrict__ residentRowOffsets,
+    const std::uint16_t * __restrict__ residentCols,
+    const float * __restrict__ residentProbs,
+    const std::uint32_t * __restrict__ fullTransRowOffsets,
+    const std::uint16_t * __restrict__ fullTransCols,
+    const float * __restrict__ fullTransProbs,
+    float * __restrict__ post)
+{
+    __shared__ float shTile[WarpsPerBlock][TileCols];
+    const unsigned warpInBlock = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned c1 = blockIdx.x * WarpsPerBlock + warpInBlock;
+    if (c1 >= cols1)
+        return;
+
+    const unsigned tileLo = blockIdx.y * TileCols;
+    const unsigned tileWidth = min(TileCols, cols2 - tileLo);
+    const unsigned tileHi = tileLo + tileWidth;
+    float * __restrict__ shRow = shTile[warpInBlock];
+
+    for (unsigned c = lane; c < tileWidth; c += 32)
+        shRow[c] = 0.0f;
+    __syncwarp();
+
+    const std::int16_t * __restrict__ c1Positions = col1ToPos1 + std::size_t(c1) * n1;
+    const std::uint64_t twoNMinus1 = 2ULL * std::uint64_t(seqCount) - 1ULL;
+
+    for (unsigned s1 = 0; s1 < n1; ++s1) {
+        const std::int16_t r1 = c1Positions[s1];
+        if (r1 < 0)
+            continue;
+        const unsigned u = d_smi1[s1];
+        for (unsigned s2Base = 0; s2Base < n2; s2Base += 32) {
+            const unsigned s2 = s2Base + lane;
+            std::uint64_t valBase = 0;
+            unsigned beg = 0, end = 0;
+            unsigned isTrans = 0;
+            bool overlapsTile = false;
+            if (s2 < n2) {
+                const unsigned v = d_smi2[s2];
+                const unsigned lo = (u < v) ? u : v;
+                const unsigned hi = (u < v) ? v : u;
+                const std::uint64_t pairIdx =
+                    (std::uint64_t(lo) * (twoNMinus1 - std::uint64_t(lo))) / 2ULL
+                    + std::uint64_t(hi - lo - 1u);
+                valBase = d_pairValBase[pairIdx];
+                isTrans = unsigned(v < u);
+                if (isTrans) {
+                    const std::uint64_t rb = d_pairTransRowBase[pairIdx];
+                    beg = fullTransRowOffsets[rb + unsigned(r1)];
+                    end = fullTransRowOffsets[rb + unsigned(r1) + 1u];
+                } else {
+                    const std::uint64_t rb = d_pairRowBase[pairIdx];
+                    beg = residentRowOffsets[rb + unsigned(r1)];
+                    end = residentRowOffsets[rb + unsigned(r1) + 1u];
+                }
+                if (beg < end) {
+                    const std::uint16_t * __restrict__ cPtr = isTrans ? fullTransCols : residentCols;
+                    const std::uint32_t * __restrict__ p2c = posToCol2 + std::size_t(s2) * stridePos2;
+                    const unsigned minC2 = p2c[cPtr[valBase + beg]];
+                    const unsigned maxC2 = (end - beg == 1u) ? minC2 : p2c[cPtr[valBase + end - 1u]];
+                    overlapsTile = (minC2 < tileHi) && (maxC2 >= tileLo);
+                }
+            }
+            unsigned mask = __ballot_sync(0xffffffff, overlapsTile);
+            while (mask) {
+                const int bit = __ffs(mask) - 1;
+                mask &= mask - 1;
+                const unsigned s2_b = s2Base + unsigned(bit);
+                const unsigned beg_b = __shfl_sync(0xffffffff, beg, bit);
+                const unsigned end_b = __shfl_sync(0xffffffff, end, bit);
+                const unsigned vbLo = __shfl_sync(0xffffffff, unsigned(valBase), bit);
+                const unsigned vbHi = __shfl_sync(0xffffffff, unsigned(valBase >> 32), bit);
+                const std::uint64_t valBase_b = (std::uint64_t(vbHi) << 32) | vbLo;
+                const unsigned trans_b = __shfl_sync(0xffffffff, isTrans, bit);
+
+                const std::uint16_t * __restrict__ colsPtr = trans_b ? fullTransCols : residentCols;
+                const float * __restrict__ probsPtr = trans_b ? fullTransProbs : residentProbs;
+                const std::uint32_t * __restrict__ p2c = posToCol2 + std::size_t(s2_b) * stridePos2;
+
+                for (unsigned kBase = beg_b; kBase < end_b; kBase += 32) {
+                    const unsigned k = kBase + lane;
+                    if (k < end_b) {
+                        const std::uint16_t r2 = colsPtr[valBase_b + k];
+                        const std::uint32_t c2 = p2c[r2];
+                        if (c2 >= tileLo && c2 < tileHi) {
+                            const float p = probsPtr[valBase_b + k];
+                            shRow[c2 - tileLo] = __fadd_rn(shRow[c2 - tileLo], p);
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+    }
+
+    float * __restrict__ postTile = post + std::size_t(c1) * cols2 + tileLo;
+    for (unsigned c = lane; c < tileWidth; c += 32)
+        postTile[c] = shRow[c];
+}
+
 } // namespace
+
+void launchPopulateBuildPostChunk(
+    const BpRetainedPair *pairs, unsigned pairCount,
+    const unsigned *srcRows, const Entry *srcEntries,
+    const float *consProbs,
+    std::uint32_t *dstRowOffsets,
+    std::uint16_t *dstCols,
+    float *dstProbs)
+{
+    if (pairCount) {
+        populateBuildPostChunkKernel<<<pairCount, 128>>>(
+            pairs, srcRows, srcEntries, consProbs,
+            dstRowOffsets, dstCols, dstProbs);
+        checkBpCuda(cudaGetLastError());
+    }
+}
 
 void launchBuildPostTranspose(
     const BpTransJob *jobs, unsigned jobCount,
+    unsigned maxSeqLen,
     const std::uint32_t *residentRowOffsets,
     const std::uint16_t *residentCols,
     const float *residentProbs,
@@ -201,7 +370,14 @@ void launchBuildPostTranspose(
     float *transProbs)
 {
     if (jobCount) {
-        transposePairsKernel<<<jobCount, 32>>>(
+        const unsigned shmemBytes = (maxSeqLen + 2u) * sizeof(unsigned);
+        if (shmemBytes > 48u * 1024u) {
+            checkBpCuda(cudaFuncSetAttribute(
+                transposePairsKernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                int(shmemBytes)));
+        }
+        transposePairsKernel<<<jobCount, 32, shmemBytes>>>(
             jobs, residentRowOffsets, residentCols, residentProbs,
             transRowOffsets, transCols, transProbs);
         checkBpCuda(cudaGetLastError());
@@ -232,6 +408,40 @@ bool launchBuildPostAccumulate(
         col1ToPos1, posToCol2, pairDescs,
         residentRowOffsets, residentCols, residentProbs,
         transRowOffsets, transCols, transProbs, post);
+    checkBpCuda(cudaGetLastError());
+    return true;
+}
+
+bool launchBuildPostAccumulateFull(
+    unsigned seqCount,
+    unsigned cols1, unsigned cols2,
+    unsigned n1, unsigned n2,
+    unsigned stridePos2,
+    const unsigned *d_smi1,
+    const unsigned *d_smi2,
+    const std::int16_t *col1ToPos1,
+    const std::uint32_t *posToCol2,
+    const std::uint64_t *d_pairValBase,
+    const std::uint64_t *d_pairRowBase,
+    const std::uint64_t *d_pairTransRowBase,
+    const std::uint32_t *residentRowOffsets,
+    const std::uint16_t *residentCols,
+    const float *residentProbs,
+    const std::uint32_t *fullTransRowOffsets,
+    const std::uint16_t *fullTransCols,
+    const float *fullTransProbs,
+    float *post)
+{
+    if (!cols1 || !cols2)
+        return true;
+    const dim3 grid((cols1 + WarpsPerBlock - 1) / WarpsPerBlock,
+                    (cols2 + TileCols - 1) / TileCols);
+    accumulateBuildPostFullKernel<<<grid, WarpsPerBlock * 32>>>(
+        seqCount, cols1, cols2, n1, n2, stridePos2,
+        d_smi1, d_smi2, col1ToPos1, posToCol2,
+        d_pairValBase, d_pairRowBase, d_pairTransRowBase,
+        residentRowOffsets, residentCols, residentProbs,
+        fullTransRowOffsets, fullTransCols, fullTransProbs, post);
     checkBpCuda(cudaGetLastError());
     return true;
 }

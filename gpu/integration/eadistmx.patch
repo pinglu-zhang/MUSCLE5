@@ -1,0 +1,21 @@
+--- src/eadistmx.cpp
++++ integration/eadistmx.cpp
+@@ -1,6 +1,8 @@
+ #include "myutils.h"
+ #include "muscle.h"
+ #include "locallock.h"
++#include "dispatch.h"
++#include "cuda_pprog.h"
+ 
+ void ProgressLogInputSummary(const string &FileName, const MultiSequence &Seqs);
+ 
+@@ -26,6 +28,9 @@
+ 	uint PairCount2 = (SeqCount * (SeqCount - 1)) / 2;
+ 	asserta(PairCount == PairCount2);
+ 
++	if (g_UseCudaBackend && f == 0 && SparsePostVec == 0 &&
++	    CudaCalcEADistMx(*sequences, SeqIndexes1, SeqIndexes2, DistMx))
++		return;
+ // all-vs-all pairwise alignments for posterior probability matrices
+ 	unsigned ThreadCount = GetRequestedThreadCount();
+ 	uint PairCounter = 0;

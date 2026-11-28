@@ -104,19 +104,40 @@ static void fillSequenceRows(MPCFlat &m, unsigned y, const vector<unsigned> &sta
     }
 }
 
+struct LargeConsistencyStreams {
+    cudaStream_t streams[2] = {nullptr, nullptr};
+    cudaEvent_t denseReady = nullptr;
+
+    LargeConsistencyStreams()
+    {
+        check(cudaStreamCreateWithFlags(&streams[0], cudaStreamNonBlocking));
+        check(cudaStreamCreateWithFlags(&streams[1], cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&denseReady, cudaEventDisableTiming));
+    }
+
+    ~LargeConsistencyStreams()
+    {
+        if (denseReady) cudaEventDestroy(denseReady);
+        if (streams[0]) cudaStreamDestroy(streams[0]);
+        if (streams[1]) cudaStreamDestroy(streams[1]);
+    }
+};
+
 struct LargeConsistencyScratch {
     DeviceBuffer<float> dense;
     DeviceBuffer<BridgeValue> values, outsideValues;
     DeviceBuffer<RowOffset> rows, outsideRows;
-    DeviceBuffer<std::uint32_t> ryIn, origIn, rySorted, origSorted, ryOffsets;
-    DeviceBuffer<std::uint16_t> gxIn, gxSorted;
-    DeviceBuffer<float> pInOut, pSorted;
-    DeviceBuffer<byte> sortScratch;
+
+    // Double-buffered across 2 CUDA streams to overlap H2D, compute, and D2H.
+    DeviceBuffer<std::uint32_t> ryIn[2], origIn[2], rySorted[2], origSorted[2], ryOffsets[2];
+    DeviceBuffer<std::uint16_t> gxIn[2], gxSorted[2];
+    DeviceBuffer<float> pInOut[2], pSorted[2];
+    DeviceBuffer<byte> sortScratch[2];
 
     HostStagingBuffer<BridgeValue> hostBridge;
-    HostStagingBuffer<std::uint32_t> hostRy;
-    HostStagingBuffer<std::uint16_t> hostGx;
-    HostStagingBuffer<float> hostP;
+    HostStagingBuffer<std::uint32_t> hostRy[2];
+    HostStagingBuffer<std::uint16_t> hostGx[2];
+    HostStagingBuffer<float> hostP[2];
 };
 
 struct BatchPairItem {
@@ -131,7 +152,7 @@ struct BatchPairItem {
 static void uploadSequenceRangeRows(MPCFlat &m, unsigned seqLo, unsigned seqHi,
     const vector<unsigned> &start, const vector<RowOffset> &sizes,
     unsigned threads, HostStagingBuffer<BridgeValue> &hostBridge,
-    BridgeValue *devValues, DeviceBuffer<RowOffset> &devRows)
+    BridgeValue *devValues, DeviceBuffer<RowOffset> &devRows, cudaStream_t stream)
 {
     const unsigned totalResidues = start[seqHi] - start[seqLo];
     vector<RowOffset> offsets(totalResidues + 1, 0);
@@ -158,44 +179,95 @@ static void uploadSequenceRangeRows(MPCFlat &m, unsigned seqLo, unsigned seqHi,
         }
 
         if (chunkEntries) {
-            check(cudaMemcpy(devValues + devCursor, hostBridge.ptr,
-                chunkEntries * sizeof(BridgeValue), cudaMemcpyHostToDevice));
+            check(cudaMemcpyAsync(devValues + devCursor, hostBridge.ptr,
+                chunkEntries * sizeof(BridgeValue), cudaMemcpyHostToDevice, stream));
+            check(cudaStreamSynchronize(stream));
             bytesToDevice += chunkEntries * sizeof(BridgeValue);
         }
         devCursor += chunkEntries;
         cLo = cHi;
     }
     offsets[totalResidues] = devCursor;
-    devRows.upload(offsets.data(), offsets.size());
+    devRows.reserve(offsets.size());
+    check(cudaMemcpyAsync(devRows.ptr, offsets.data(),
+        offsets.size() * sizeof(RowOffset), cudaMemcpyHostToDevice, stream));
+    check(cudaStreamSynchronize(stream));
+    bytesToDevice += offsets.size() * sizeof(RowOffset);
+}
+
+static void unpackCompletedSlot(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
+    unsigned threads, const vector<BatchPairItem> &items, const float *hostP, bool verify)
+{
+    const int nPairs = int(items.size());
+    if (verify) {
+        for (int idx = 0; idx < nPairs; ++idx) {
+            const BatchPairItem item = items[idx];
+            const unsigned beginY = max(item.x + 1, lo);
+            const bool sample = (item.x == 0 || item.x == hi / 2) &&
+                (item.y == beginY || item.y + 1 == hi);
+            if (!sample)
+                continue;
+            m.ConsPair(item.pair);
+            const auto &dst = m.GetUpdatedSparsePost(item.pair);
+            const float *got = hostP + item.base;
+            for (unsigned k = 0; k < item.count; ++k) {
+                const float expected = dst.GetProb_Offset(k);
+                if (memcmp(&expected, got + k, sizeof(float)))
+                    Die("Large CUDA consistency mismatch: iter %u pair %u entry %u",
+                        iter, item.pair, k);
+            }
+        }
+    }
+
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 32)
+    for (int idx = 0; idx < nPairs; ++idx) {
+        const BatchPairItem item = items[idx];
+        const auto &a = m.GetSparsePost(item.pair);
+        auto &dst = m.GetUpdatedSparsePost(item.pair);
+        const unsigned lx = a.m_LX;
+        if (iter == 0) {
+            memcpy(dst.m_Offsets, a.m_Offsets, (lx + 1) * sizeof(unsigned));
+            const float *probs = hostP + item.base;
+            for (unsigned k = 0; k < item.count; ++k) {
+                dst.SetCol_Offset(k, a.GetCol_Offset(k));
+                dst.SetProb_Offset(k, probs[k]);
+            }
+        } else {
+            const float *probs = hostP + item.base;
+            for (unsigned k = 0; k < item.count; ++k)
+                dst.SetProb_Offset(k, probs[k]);
+        }
+    }
 }
 
 static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
     const vector<unsigned> &start, const vector<RowOffset> &sizes,
-    unsigned maxBatchCols, unsigned maxBatchEdges, unsigned threads,
-    LargeConsistencyScratch &sc, bool verify)
+    unsigned maxBatchCols, unsigned slotMaxEdges, unsigned threads,
+    LargeConsistencyScratch &sc, LargeConsistencyStreams &st, bool verify)
 {
     RowOffset slabTotal = 0;
     for (unsigned y = lo; y < hi; ++y)
         slabTotal += sizes[y];
     sc.values.reserve(slabTotal);
     uploadSequenceRangeRows(m, lo, hi, start, sizes, threads,
-        sc.hostBridge, sc.values.ptr, sc.rows);
+        sc.hostBridge, sc.values.ptr, sc.rows, st.streams[0]);
 
     const unsigned slabResidues = start[hi] - start[lo];
     unsigned endBit = 1;
     while ((1u << endBit) < slabResidues)
         ++endBit;
-    const size_t sortBytes = largeSortScratchBytes(maxBatchEdges, endBit);
-    sc.sortScratch.reserve(sortBytes);
-    sc.ryOffsets.reserve(size_t(slabResidues) + 2);
+    const size_t sortBytes = largeSortScratchBytes(slotMaxEdges, endBit);
+    for (int s = 0; s < 2; ++s) {
+        sc.sortScratch[s].reserve(sortBytes);
+        sc.ryOffsets[s].reserve(size_t(slabResidues) + 2);
+    }
 
     const unsigned totalResidues = start.back();
     const float scale = 1.0f / float(m.GetSeqCount());
-    vector<BatchPairItem> batchPairs;
+    vector<BatchPairItem> slotPairs[2];
+    bool slotPending[2] = {false, false};
 
     for (unsigned x0 = 0; x0 + 1 < hi; ) {
-        // Keep outside-slab left sequences (x < lo) separate from inside-slab
-        // sequences (x >= lo) so inside-slab batches reuse sc.values with zero H2D.
         const unsigned xLimit = (x0 < lo) ? lo : (hi - 1);
         unsigned x1 = x0 + 1;
         unsigned batchCols = m.GetSeqLength(x0);
@@ -219,20 +291,31 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
             leftValues = sc.values.ptr;
         } else {
             uploadSequenceRangeRows(m, x0, x1, start, sizes, threads,
-                sc.hostBridge, sc.outsideValues.ptr, sc.outsideRows);
+                sc.hostBridge, sc.outsideValues.ptr, sc.outsideRows, st.streams[0]);
             leftRows = sc.outsideRows.ptr;
             leftValues = sc.outsideValues.ptr;
         }
 
-        check(cudaMemset(sc.dense.ptr, 0, size_t(totalResidues) * batchCols * sizeof(float)));
-        expandLargeRows(leftRows, leftValues, sc.dense.ptr, batchCols, batchCols);
+        check(cudaMemsetAsync(sc.dense.ptr, 0,
+            size_t(totalResidues) * batchCols * sizeof(float), st.streams[0]));
+        expandLargeRows(leftRows, leftValues, sc.dense.ptr, batchCols, batchCols, st.streams[0]);
         check(cudaGetLastError());
+        check(cudaEventRecord(st.denseReady, st.streams[0]));
+        check(cudaStreamWaitEvent(st.streams[1], st.denseReady, 0));
 
-        // Enumerate target pairs (x, y) for x in [x0, x1), y in [max(x+1, lo), hi)
-        // in sub-batches bounded by maxBatchEdges.
         unsigned curX = x0;
         unsigned curY = max(curX + 1, lo);
+        unsigned subBatchIdx = 0;
         while (curX < x1) {
+            const unsigned slot = subBatchIdx & 1u;
+            if (slotPending[slot]) {
+                check(cudaStreamSynchronize(st.streams[slot]));
+                unpackCompletedSlot(m, lo, hi, iter, threads,
+                    slotPairs[slot], sc.hostP[slot].ptr, verify);
+                slotPending[slot] = false;
+            }
+
+            auto &batchPairs = slotPairs[slot];
             batchPairs.clear();
             unsigned edgeCount = 0;
             while (curX < x1) {
@@ -244,9 +327,9 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
                 const unsigned pair = m.GetPairIndex(curX, curY);
                 const auto &a = m.GetSparsePost(pair);
                 const unsigned cnt = a.m_Offsets[a.m_LX];
-                if (!batchPairs.empty() && uint64_t(edgeCount) + cnt > maxBatchEdges)
+                if (!batchPairs.empty() && uint64_t(edgeCount) + cnt > slotMaxEdges)
                     break;
-                if (cnt > maxBatchEdges)
+                if (cnt > slotMaxEdges)
                     throw std::runtime_error("Single pair exceeds consistency batch edge limit");
                 const auto colBase = std::uint16_t(start[curX] - start[x0]);
                 batchPairs.push_back({pair, curX, curY, edgeCount, cnt, colBase});
@@ -264,9 +347,9 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
                     const auto &a = m.GetSparsePost(item.pair);
                     const unsigned lx = a.m_LX;
                     const unsigned yBase = start[item.y] - start[lo];
-                    std::uint32_t *ryOut = sc.hostRy.ptr + item.base;
-                    std::uint16_t *gxOut = sc.hostGx.ptr + item.base;
-                    float *pOut = sc.hostP.ptr + item.base;
+                    std::uint32_t *ryOut = sc.hostRy[slot].ptr + item.base;
+                    std::uint16_t *gxOut = sc.hostGx[slot].ptr + item.base;
+                    float *pOut = sc.hostP[slot].ptr + item.base;
                     for (unsigned i = 0; i < lx; ++i) {
                         const auto gx = std::uint16_t(item.colBase + i);
                         const unsigned kEnd = a.m_Offsets[i + 1];
@@ -278,12 +361,13 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
                     }
                 }
 
-                check(cudaMemcpy(sc.ryIn.ptr, sc.hostRy.ptr,
-                    size_t(edgeCount) * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
-                check(cudaMemcpy(sc.gxIn.ptr, sc.hostGx.ptr,
-                    size_t(edgeCount) * sizeof(std::uint16_t), cudaMemcpyHostToDevice));
-                check(cudaMemcpy(sc.pInOut.ptr, sc.hostP.ptr,
-                    size_t(edgeCount) * sizeof(float), cudaMemcpyHostToDevice));
+                cudaStream_t stream = st.streams[slot];
+                check(cudaMemcpyAsync(sc.ryIn[slot].ptr, sc.hostRy[slot].ptr,
+                    size_t(edgeCount) * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
+                check(cudaMemcpyAsync(sc.gxIn[slot].ptr, sc.hostGx[slot].ptr,
+                    size_t(edgeCount) * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+                check(cudaMemcpyAsync(sc.pInOut[slot].ptr, sc.hostP[slot].ptr,
+                    size_t(edgeCount) * sizeof(float), cudaMemcpyHostToDevice, stream));
                 bytesToDevice += size_t(edgeCount) *
                     (sizeof(std::uint32_t) + sizeof(std::uint16_t) + sizeof(float));
 
@@ -291,56 +375,27 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
                     sc.rows.ptr, sc.values.ptr,
                     sc.dense.ptr, batchCols, slabResidues,
                     edgeCount, endBit,
-                    sc.sortScratch.ptr, sortBytes,
-                    sc.ryIn.ptr, sc.origIn.ptr,
-                    sc.rySorted.ptr, sc.origSorted.ptr,
-                    sc.gxIn.ptr, sc.gxSorted.ptr,
-                    sc.pInOut.ptr, sc.pSorted.ptr,
-                    sc.ryOffsets.ptr, scale);
+                    sc.sortScratch[slot].ptr, sortBytes,
+                    sc.ryIn[slot].ptr, sc.origIn[slot].ptr,
+                    sc.rySorted[slot].ptr, sc.origSorted[slot].ptr,
+                    sc.gxIn[slot].ptr, sc.gxSorted[slot].ptr,
+                    sc.pInOut[slot].ptr, sc.pSorted[slot].ptr,
+                    sc.ryOffsets[slot].ptr, scale, stream);
 
-                check(cudaMemcpy(sc.hostP.ptr, sc.pInOut.ptr,
-                    size_t(edgeCount) * sizeof(float), cudaMemcpyDeviceToHost));
+                check(cudaMemcpyAsync(sc.hostP[slot].ptr, sc.pInOut[slot].ptr,
+                    size_t(edgeCount) * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 bytesToHost += size_t(edgeCount) * sizeof(float);
+                slotPending[slot] = true;
+                ++subBatchIdx;
+            }
+        }
 
-                if (verify) {
-                    for (int idx = 0; idx < nPairs; ++idx) {
-                        const BatchPairItem item = batchPairs[idx];
-                        const unsigned beginY = max(item.x + 1, lo);
-                        const bool sample = (item.x == 0 || item.x == hi / 2) &&
-                            (item.y == beginY || item.y + 1 == hi);
-                        if (!sample)
-                            continue;
-                        m.ConsPair(item.pair);
-                        const auto &dst = m.GetUpdatedSparsePost(item.pair);
-                        const float *got = sc.hostP.ptr + item.base;
-                        for (unsigned k = 0; k < item.count; ++k) {
-                            const float expected = dst.GetProb_Offset(k);
-                            if (memcmp(&expected, got + k, sizeof(float)))
-                                Die("Large CUDA consistency mismatch: iter %u pair %u entry %u",
-                                    iter, item.pair, k);
-                        }
-                    }
-                }
-
-#pragma omp parallel for num_threads(threads) schedule(dynamic, 32)
-                for (int idx = 0; idx < nPairs; ++idx) {
-                    const BatchPairItem item = batchPairs[idx];
-                    const auto &a = m.GetSparsePost(item.pair);
-                    auto &dst = m.GetUpdatedSparsePost(item.pair);
-                    const unsigned lx = a.m_LX;
-                    if (iter == 0) {
-                        memcpy(dst.m_Offsets, a.m_Offsets, (lx + 1) * sizeof(unsigned));
-                        const float *probs = sc.hostP.ptr + item.base;
-                        for (unsigned k = 0; k < item.count; ++k) {
-                            dst.SetCol_Offset(k, a.GetCol_Offset(k));
-                            dst.SetProb_Offset(k, probs[k]);
-                        }
-                    } else {
-                        const float *probs = sc.hostP.ptr + item.base;
-                        for (unsigned k = 0; k < item.count; ++k)
-                            dst.SetProb_Offset(k, probs[k]);
-                    }
-                }
+        for (unsigned slot = 0; slot < 2u; ++slot) {
+            if (slotPending[slot]) {
+                check(cudaStreamSynchronize(st.streams[slot]));
+                unpackCompletedSlot(m, lo, hi, iter, threads,
+                    slotPairs[slot], sc.hostP[slot].ptr, verify);
+                slotPending[slot] = false;
             }
         }
         x0 = x1;
@@ -372,6 +427,7 @@ bool CudaLargeConsistency(MPCFlat &m)
     }
     const unsigned totalResidues = start.back();
     RowOffset totalNnz = 0;
+    unsigned maxPairNnz = 0;
     for (unsigned p = 0; p < m.m_Pairs.size(); ++p) {
         const auto &a = m.GetSparsePost(p);
         const auto ends = m.GetPair(p);
@@ -379,6 +435,7 @@ bool CudaLargeConsistency(MPCFlat &m)
         sizes[ends.first] += cnt;
         sizes[ends.second] += cnt;
         totalNnz += cnt;
+        maxPairNnz = max(maxPairNnz, cnt);
     }
     const RowOffset maxSize = *max_element(sizes.begin(), sizes.end());
     if (!maxSize || !totalNnz)
@@ -398,20 +455,20 @@ bool CudaLargeConsistency(MPCFlat &m)
             return false;
         const size_t budget = freeBytes - safetyMargin;
 
-        const unsigned maxBatchEdges = unsigned(min<RowOffset>(64ULL * 1024 * 1024, totalNnz));
+        const unsigned slotMaxEdges = max(maxPairNnz,
+            unsigned(min<RowOffset>(32ULL * 1024 * 1024, totalNnz)));
         unsigned endBitMax = 1;
         while ((1u << endBitMax) < totalResidues)
             ++endBitMax;
-        const size_t sortBytesMax = largeSortScratchBytes(maxBatchEdges, endBitMax);
-        const size_t edgeBufBytes = size_t(maxBatchEdges) *
+        const size_t sortBytesMax = largeSortScratchBytes(slotMaxEdges, endBitMax);
+        const size_t singleSlotBytes = size_t(slotMaxEdges) *
             (4 * sizeof(std::uint32_t) + 2 * sizeof(std::uint16_t) + 2 * sizeof(float))
-            + sortBytesMax + (size_t(totalResidues) + 4) * (sizeof(RowOffset) + sizeof(std::uint32_t));
+            + sortBytesMax + (size_t(totalResidues) + 4) * sizeof(std::uint32_t);
+        const size_t edgeBufBytes = 2 * singleSlotBytes
+            + (size_t(totalResidues) + 4) * sizeof(RowOffset);
         if (edgeBufBytes >= budget)
             return false;
 
-        // First try to keep the entire graph in 1 slab while giving dense up to 8192 columns.
-        // If multi-slab is needed, reserve ~4096 dense columns (at least 1 full warp per ry)
-        // plus an outside-slab left-sequence buffer, and give the rest to the slab values.
         const size_t perColBytes = size_t(totalResidues) * sizeof(float);
         unsigned maxBatchCols = 0;
         RowOffset slabEntries = 0;
@@ -458,27 +515,28 @@ bool CudaLargeConsistency(MPCFlat &m)
         if (maxBatchCols < longest)
             return false;
 
+        LargeConsistencyStreams st;
         LargeConsistencyScratch sc;
         sc.dense.reserve(size_t(totalResidues) * maxBatchCols);
         if (outsideCapEntries)
             sc.outsideValues.reserve(outsideCapEntries);
-        sc.ryIn.reserve(maxBatchEdges);
-        sc.origIn.reserve(maxBatchEdges);
-        sc.rySorted.reserve(maxBatchEdges);
-        sc.origSorted.reserve(maxBatchEdges);
-        sc.gxIn.reserve(maxBatchEdges);
-        sc.gxSorted.reserve(maxBatchEdges);
-        sc.pInOut.reserve(maxBatchEdges);
-        sc.pSorted.reserve(maxBatchEdges);
+        for (int s = 0; s < 2; ++s) {
+            sc.ryIn[s].reserve(slotMaxEdges);
+            sc.origIn[s].reserve(slotMaxEdges);
+            sc.rySorted[s].reserve(slotMaxEdges);
+            sc.origSorted[s].reserve(slotMaxEdges);
+            sc.gxIn[s].reserve(slotMaxEdges);
+            sc.gxSorted[s].reserve(slotMaxEdges);
+            sc.pInOut[s].reserve(slotMaxEdges);
+            sc.pSorted[s].reserve(slotMaxEdges);
+            sc.hostRy[s].reserve(slotMaxEdges);
+            sc.hostGx[s].reserve(slotMaxEdges);
+            sc.hostP[s].reserve(slotMaxEdges);
+        }
 
         const RowOffset hostChunkEntries = max(maxSize, min<RowOffset>(slabEntries, 128ULL * 1024 * 1024));
         sc.hostBridge.reserve(hostChunkEntries);
-        sc.hostRy.reserve(maxBatchEdges);
-        sc.hostGx.reserve(maxBatchEdges);
-        sc.hostP.reserve(maxBatchEdges);
 
-        // Allocate m_SparsePosts2 serially once before OpenMP workers write into it:
-        // MUSCLE's custom allocator updates non-atomic global memory counters.
         const unsigned numPairs = unsigned(m.m_Pairs.size());
         for (unsigned p = 0; p < numPairs; ++p) {
             const auto &a = m.GetSparsePost(p);
@@ -507,7 +565,7 @@ bool CudaLargeConsistency(MPCFlat &m)
                 while (hi < n && count + sizes[hi] <= slabEntries)
                     count += sizes[hi++];
                 updateLargeSlab(m, lo, hi, iter, start, sizes,
-                    maxBatchCols, maxBatchEdges, threads, sc, verify);
+                    maxBatchCols, slotMaxEdges, threads, sc, st, verify);
                 lo = hi;
                 ++slabs;
             }

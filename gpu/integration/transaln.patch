@@ -1,0 +1,37 @@
+--- src/transaln.cpp
++++ integration/transaln.cpp
+@@ -1,5 +1,7 @@
+ #include "muscle.h"
+ #include "transaln.h"
++#include "dispatch.h"
++#include "cuda_transaln.h"
+ 
+ /***
+ PWPath:
+@@ -311,6 +313,17 @@
+   const vector<uint> &FreshIndexToMSAIndex,
+   const vector<string> &PWPaths)
+ 	{
++	m_ExtendedMSA = 0;
++	if (g_UseCudaBackend &&
++	    CudaTransAlnMakeExtendedMSA(*this, MSA, FreshSeqs, FreshIndexToMSAIndex, PWPaths))
++		{
++		m_MSAPaths.clear();
++		m_TPaths1.clear();
++		m_TPaths2.clear();
++		m_UngappedMSASeqs.clear();
++		return;
++		}
++
+ 	m_MSAPaths.clear();
+ 	m_TPaths1.clear();
+ 	m_TPaths2.clear();
+@@ -714,6 +727,8 @@
+ 
+ void TransAln::MakeExtendedMSA()
+ 	{
++	if (g_UseCudaBackend && m_ExtendedMSA != 0)
++		return;
+ 	const uint MSACount = GetMSACount();
+ 	const uint FreshCount = GetFreshCount();
+ 	m_ExtendedMSA = new MultiSequence;

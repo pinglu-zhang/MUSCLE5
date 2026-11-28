@@ -1,0 +1,19 @@
+--- src/eacluster.cpp
++++ integration/eacluster.cpp
+@@ -1,5 +1,7 @@
+ #include "muscle.h"
+ #include "eacluster.h"
++#include "dispatch.h"
++#include "cuda_clustering.h"
+ #include <queue>
+ 
+ void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
+@@ -48,6 +50,8 @@
+ 	asserta(InputSeqCount > 0);
+ 	m_SeqIndexToCentroidIndex.clear();
+ 	m_SeqIndexToCentroidIndex.resize(InputSeqCount, UINT_MAX);
++	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunEACluster(*this, MinEA))
++		return;
+ 	const float MinEE = (1 - MinEA);
+ 	uint ClusterCount = 0;
+ 	uint MemberCount = 0;

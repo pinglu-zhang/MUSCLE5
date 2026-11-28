@@ -30,6 +30,30 @@ __global__ void direct(const Link *links,const Neighbor *neighbors,const unsigne
     }
     out[k]=sum*invN;
 }
+__global__ void publishBatched(const BatchLink *links,const float *p,float *dense,unsigned edges)
+{
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=edges) return;
+    const BatchLink e=links[k];
+    const float val=p[k];
+    dense[e.denseRowOffset+e.ly]=val;
+    dense[e.denseSymOffset+e.lx]=val;
+}
+__global__ void directBatched(const BatchLink *links,const Neighbor *neighbors,const unsigned *offsets,
+    const float *p,float *out,const float *dense,unsigned edges)
+{
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=edges) return;
+    const BatchLink e=links[k];
+    const unsigned first=offsets[e.globalY],end=offsets[e.globalY+1];
+    const float *row=dense+e.denseRowOffset;
+    float sum=2.f*p[k];
+    for (unsigned i=first;i<end;++i) {
+        const Neighbor v=neighbors[i];
+        sum=fmaf(row[v.residue],p[v.edge],sum);
+    }
+    out[k]=sum*e.invN;
+}
 }
 void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsigned *offsets,
     const float *prob,float *updated,float *dense,unsigned residues,unsigned edges,float invN)
@@ -37,6 +61,14 @@ void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsign
     const unsigned blocks=(edges+127)/128;
     publish<<<blocks,128>>>(links,prob,dense,residues,edges);
     direct<<<blocks,128>>>(links,neighbors,offsets,prob,updated,dense,residues,edges,invN);
+}
+void runBatchedDirectIteration(const BatchLink *links,const Neighbor *neighbors,
+    const unsigned *offsets,const float *prob,float *updated,float *dense,unsigned edges)
+{
+    if (!edges) return;
+    const unsigned blocks=(edges+127)/128;
+    publishBatched<<<blocks,128>>>(links,prob,dense,edges);
+    directBatched<<<blocks,128>>>(links,neighbors,offsets,prob,updated,dense,edges);
 }
 }
 
@@ -183,22 +215,28 @@ void indexCsr(Graph g,const CsrPair *s,unsigned count,const unsigned *rows,const
 {
     indexChunk<<<count,128>>>(g,s,rows,v,prob,keys,ids);
 }
-void sortNeighbors(Graph g,unsigned edges,unsigned *keys,unsigned *ids,unsigned *offsets)
+std::size_t sortNeighborsTempBytes(unsigned edges,unsigned residues)
+{
+    auto checked=[](cudaError_t e){if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));};
+    const unsigned n=2*edges;
+    int bits=1;while ((1u<<bits)<residues) ++bits;
+    size_t bytes=0;
+    checked(cub::DeviceRadixSort::SortPairs(nullptr,bytes,
+        static_cast<const unsigned *>(nullptr),static_cast<unsigned *>(nullptr),
+        static_cast<const unsigned *>(nullptr),static_cast<unsigned *>(nullptr),
+        n,0,bits));
+    return bytes;
+}
+void sortNeighbors(Graph g,unsigned edges,unsigned *keys,unsigned *ids,
+    unsigned *ko,unsigned *io,void *scratch,std::size_t scratchBytes,unsigned *offsets)
 {
     // Equal source IDs keep their original pair/row/column order under
     // CUB's stable sort, including the transposed adjacency lists.
-    struct Temp {void *p=nullptr;~Temp(){if(p) cudaFree(p);}};
     auto checked=[](cudaError_t e){if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));};
-    Temp keysOut,idsOut,scratch;
     const unsigned n=2*edges;
-    checked(cudaMalloc(&keysOut.p,n*sizeof(unsigned)));
-    checked(cudaMalloc(&idsOut.p,n*sizeof(unsigned)));
-    unsigned *ko=static_cast<unsigned *>(keysOut.p), *io=static_cast<unsigned *>(idsOut.p);
     int bits=1;while ((1u<<bits)<g.residues) ++bits;
-    size_t bytes=0;
-    checked(cub::DeviceRadixSort::SortPairs(nullptr,bytes,keys,ko,ids,io,n,0,bits));
-    checked(cudaMalloc(&scratch.p,bytes));
-    checked(cub::DeviceRadixSort::SortPairs(scratch.p,bytes,keys,ko,ids,io,n,0,bits));
+    size_t bytes=scratchBytes;
+    checked(cub::DeviceRadixSort::SortPairs(scratch,bytes,keys,ko,ids,io,n,0,bits));
     decodeNeighbors<<<(n+255)/256,256>>>(g,n,io);
     rowStarts<<<(g.residues+256)/256,256>>>(ko,n,offsets,g.residues);
     checked(cudaGetLastError());

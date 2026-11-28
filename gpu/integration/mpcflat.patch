@@ -1,23 +1,27 @@
 --- src/mpcflat.cpp
 +++ integration/mpcflat.cpp
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  #include "mpcflat.h"
  #include "tree.h"
  #include "locallock.h"
 +#include "dispatch.h"
++#include "cuda_pprog.h"
  
  void MPCFlat::Clear()
  	{
-@@ -19,6 +20,8 @@
+@@ -19,6 +21,11 @@
  	m_JoinIndexes1.clear();
  	m_JoinIndexes2.clear();
  	m_Weights.clear();
 +	if (g_UseCudaBackend)
++		{
 +		CudaReleaseBuildPost(this);
++		CudaNotePreparedRowPosts(this, false);
++		}
  	FreeSparsePosts();
  	FreeProgMSAs();
  	}
-@@ -174,6 +177,8 @@
+@@ -174,6 +181,8 @@
  	if (SeqCount < 3)
  		return;
  
@@ -26,7 +30,7 @@
  	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
  		ConsIter(Iter);
  	}
-@@ -238,9 +243,14 @@
+@@ -238,9 +247,14 @@
  	asserta(PairCount > 0);
  	unsigned ThreadCount = GetRequestedThreadCount();
  	uint PairCounter = 0;
@@ -41,3 +45,12 @@
  		Lock();
  		ProgressStep(PairCounter++, PairCount, "Calc posteriors");
  		Unlock();
+@@ -346,6 +360,8 @@
+ 
+ 	Consistency();
+ 	CalcJoinOrder();
++	if (g_UseCudaBackend && CudaProfileEnabled() && SeqCount <= 1024 && !CudaHasPreparedRowPosts(this))
++		CudaNotePreparedRowPosts(this, PrepareRefinementPosts());
+ 	ProgressiveAlign();
+ 	Refine();
+ 	asserta(m_MSA != 0);

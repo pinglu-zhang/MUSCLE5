@@ -1,35 +1,20 @@
 --- src/uclust.cpp
 +++ integration/uclust.cpp
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  #include "hmmrolling.h"
  #include "hmmsimd.h"
  #include "mega.h"
 +#include "dispatch.h"
++#include "cuda_clustering.h"
  #include <memory>
  #ifdef __linux__
  #include <sys/mman.h>
-@@ -150,7 +151,11 @@
- 		// Keep ranking on the caller and parallelize only the pair scoring.
- 		for (uint j = 0; j < Count; ++j)
- 			RankCentroids(U, Order[First+j], Limit, Trials[j].Tried);
--#pragma omp parallel for num_threads(Threads) schedule(dynamic, 1)
-+		std::unique_ptr<CudaCentroidBatch> gpu;
-+		if (g_UseCudaBackend)
-+			gpu.reset(new CudaCentroidBatch(Seqs, Order, First, Count, Trials));
-+		const bool cpuWorkers = !gpu || gpu->needsCpuWorkers();
-+#pragma omp parallel for num_threads(Threads) if(cpuWorkers) schedule(dynamic, 1)
- 		for (int j = 0; j < (int) Count; ++j)
- 			{
- 			const uint Q = Order[First+j];
-@@ -160,7 +165,10 @@
- 			for (uint k = 0; k < T.Tried.size(); ++k)
- 				{
- 				const uint Target = T.Tried[k];
--				if (ScoreCentroid(*Seqs[Q], *Seqs[Target], Work, T.Path) >= U.m_MinEA)
-+				float score;
-+				if (!gpu || !gpu->take(j, k, score, T.Path))
-+					score = ScoreCentroid(*Seqs[Q], *Seqs[Target], Work, T.Path);
-+				if (score >= U.m_MinEA)
- 					{
- 					T.Hit = Target;
- 					T.Tried.resize(k+1);
+@@ -301,6 +303,8 @@
+ #endif
+ 	vector<uint> Order;
+ 	InputSeqs.GetLengthOrder(Order);
++	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))
++		return;
+ #if MUSCLE_HMM_SIMD && defined(__linux__)
+ 	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
+ #endif

@@ -1,0 +1,35 @@
+--- src/pprog2.cpp
++++ integration/pprog2.cpp
+@@ -1,5 +1,7 @@
+ #include "muscle.h"
+ #include "pprog.h"
++#include "dispatch.h"
++#include "cuda_pprog.h"
+ 
+ void ReadStringsFromFile(const string &FileName,
+   vector<string> &Strings);
+@@ -26,11 +28,19 @@
+ 	Ps(MSALabel12, "Join_%u", m_JoinIndex+1);
+ 
+ 	MultiSequence *MSA12 = new MultiSequence;
+-	AlignMSAsByPath(MSA1, MSA2, Path, *MSA12);
+-	AssertSeqsEq(MSA1, *MSA12);
+-	AssertSeqsEq(MSA2, *MSA12);
+-	AssertSameSeqsJoin(MSA1, MSA2, *MSA12);
+-	AssertSameLabels(*MSA12);
++	if (g_UseCudaBackend && MSA1.GetSeqCount() + MSA2.GetSeqCount() >= 32)
++		{
++		CudaAlignMSAsByPathFast(MSA1, MSA2, Path, *MSA12);
++		CudaVerifyJoinInvariants(__FILE__, __LINE__, MSA1, MSA2, *MSA12);
++		}
++	else
++		{
++		AlignMSAsByPath(MSA1, MSA2, Path, *MSA12);
++		AssertSeqsEq(MSA1, *MSA12);
++		AssertSeqsEq(MSA2, *MSA12);
++		AssertSameSeqsJoin(MSA1, MSA2, *MSA12);
++		AssertSameLabels(*MSA12);
++		}
+ 	if (Index1 >= m_InputMSACount)
+ 		{
+ 		delete &MSA1;

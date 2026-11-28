@@ -1,0 +1,779 @@
+#include "muscle.h"
+#include "transaln.h"
+#include "super5.h"
+#include "cuda_transaln.h"
+#include "cuda_pairs.h"
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+inline void checkTaCuda(cudaError_t status)
+{
+    if (status != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(status));
+}
+
+__global__ void computeMaxInsertsKernel(
+    const char * __restrict__ msaChars,
+    unsigned msaCols,
+    unsigned freshCount,
+    const unsigned * __restrict__ freshToMsa,
+    const unsigned * __restrict__ freshLens,
+    const std::size_t * __restrict__ pwOffsets,
+    const char * __restrict__ pwChars,
+    unsigned * __restrict__ maxInserts,
+    unsigned * __restrict__ errCode)
+{
+    const unsigned f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= freshCount)
+        return;
+
+    const unsigned msaIdx = freshToMsa[f];
+    const char *msRow = msaChars + std::size_t(msaIdx) * msaCols;
+    const std::size_t beg = pwOffsets[f];
+    const std::size_t end = pwOffsets[f + 1u];
+    const unsigned freshLen = freshLens[f];
+
+    unsigned msaCol = 0u;
+    unsigned curIns = 0u;
+    unsigned fCount = 0u;
+
+    for (std::size_t p = beg; p < end; ++p) {
+        const char c = pwChars[p];
+        if (c == 'B' || c == 'Y') {
+            curIns = 0u;
+            while (msaCol < msaCols && msRow[msaCol] == '-')
+                ++msaCol;
+            if (msaCol >= msaCols) {
+                atomicExch(errCode, 1u);
+                return;
+            }
+            if (c == 'B')
+                ++fCount;
+            ++msaCol;
+        } else if (c == 'X') {
+            ++curIns;
+            atomicMax(&maxInserts[msaCol], curIns);
+            ++fCount;
+        } else {
+            atomicExch(errCode, 2u);
+            return;
+        }
+    }
+
+    while (msaCol < msaCols) {
+        if (msRow[msaCol] != '-') {
+            atomicExch(errCode, 3u);
+            return;
+        }
+        ++msaCol;
+    }
+
+    if (fCount != freshLen) {
+        atomicExch(errCode, 4u);
+        return;
+    }
+}
+
+__global__ void expandMsaSlabKernel(
+    const char * __restrict__ msaChars,
+    unsigned msaCols,
+    unsigned extCols,
+    unsigned rowStart,
+    unsigned slabRows,
+    const unsigned * __restrict__ backboneExtCol,
+    char * __restrict__ outSlab)
+{
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned r = blockIdx.y;
+    if (col >= msaCols || r >= slabRows)
+        return;
+    const char ch = msaChars[std::size_t(rowStart + r) * msaCols + col];
+    if (ch != '-')
+        outSlab[std::size_t(r) * extCols + backboneExtCol[col]] = ch;
+}
+
+__global__ void expandFreshSlabKernel(
+    const char * __restrict__ msaChars,
+    unsigned msaCols,
+    unsigned extCols,
+    unsigned freshStart,
+    unsigned slabRows,
+    const unsigned * __restrict__ freshToMsa,
+    const std::size_t * __restrict__ freshCharOffsets,
+    const char * __restrict__ freshChars,
+    const std::size_t * __restrict__ pwOffsets,
+    const char * __restrict__ pwChars,
+    const unsigned * __restrict__ insSlotStart,
+    const unsigned * __restrict__ backboneExtCol,
+    char * __restrict__ outSlab)
+{
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= slabRows)
+        return;
+
+    const unsigned f = freshStart + r;
+    const unsigned msaIdx = freshToMsa[f];
+    const char *msRow = msaChars + std::size_t(msaIdx) * msaCols;
+    const char *fSeq = freshChars + freshCharOffsets[f];
+    const std::size_t pwBeg = pwOffsets[f];
+    const std::size_t pwEnd = pwOffsets[f + 1u];
+    char *dst = outSlab + std::size_t(r) * extCols;
+
+    unsigned msaCol = 0u;
+    unsigned curIns = 0u;
+    unsigned fPos = 0u;
+
+    for (std::size_t p = pwBeg; p < pwEnd; ++p) {
+        const char c = pwChars[p];
+        if (c == 'B' || c == 'Y') {
+            curIns = 0u;
+            while (msRow[msaCol] == '-')
+                ++msaCol;
+            if (c == 'B')
+                dst[backboneExtCol[msaCol]] = fSeq[fPos++];
+            ++msaCol;
+        } else {
+            dst[insSlotStart[msaCol] + curIns] = fSeq[fPos++];
+            ++curIns;
+        }
+    }
+}
+
+struct TransAlnGpuWorkspace {
+    char *d_msaChars = nullptr; std::size_t capMsaChars = 0;
+    unsigned *d_freshToMsa = nullptr; std::size_t capFresh = 0;
+    unsigned *d_freshLens = nullptr;
+    std::size_t *d_pwOffsets = nullptr; std::size_t capOffsets = 0;
+    std::size_t *d_fOffsets = nullptr;
+    char *d_pwChars = nullptr; std::size_t capPwChars = 0;
+    char *d_fChars = nullptr; std::size_t capFChars = 0;
+    unsigned *d_maxInserts = nullptr; std::size_t capCols1 = 0;
+    unsigned *d_insSlotStart = nullptr;
+    unsigned *d_backboneExtCol = nullptr;
+    unsigned *d_err = nullptr;
+    char *d_slab[2] = {nullptr, nullptr}; std::size_t capSlab = 0;
+    char *h_pinned[2] = {nullptr, nullptr}; std::size_t capPinned = 0;
+    cudaStream_t streams[2] = {nullptr, nullptr};
+
+    ~TransAlnGpuWorkspace() { clear(); }
+
+    void ensureStreams()
+    {
+        for (int s = 0; s < 2; ++s) {
+            if (!streams[s])
+                checkTaCuda(cudaStreamCreateWithFlags(&streams[s], cudaStreamNonBlocking));
+        }
+    }
+
+    void clear()
+    {
+        if (d_msaChars) { cudaFree(d_msaChars); d_msaChars = nullptr; capMsaChars = 0; }
+        if (d_freshToMsa) { cudaFree(d_freshToMsa); d_freshToMsa = nullptr; capFresh = 0; }
+        if (d_freshLens) { cudaFree(d_freshLens); d_freshLens = nullptr; }
+        if (d_pwOffsets) { cudaFree(d_pwOffsets); d_pwOffsets = nullptr; capOffsets = 0; }
+        if (d_fOffsets) { cudaFree(d_fOffsets); d_fOffsets = nullptr; }
+        if (d_pwChars) { cudaFree(d_pwChars); d_pwChars = nullptr; capPwChars = 0; }
+        if (d_fChars) { cudaFree(d_fChars); d_fChars = nullptr; capFChars = 0; }
+        if (d_maxInserts) { cudaFree(d_maxInserts); d_maxInserts = nullptr; capCols1 = 0; }
+        if (d_insSlotStart) { cudaFree(d_insSlotStart); d_insSlotStart = nullptr; }
+        if (d_backboneExtCol) { cudaFree(d_backboneExtCol); d_backboneExtCol = nullptr; }
+        if (d_err) { cudaFree(d_err); d_err = nullptr; }
+        for (int s = 0; s < 2; ++s) {
+            if (d_slab[s]) { cudaFree(d_slab[s]); d_slab[s] = nullptr; }
+            if (h_pinned[s]) { cudaFreeHost(h_pinned[s]); h_pinned[s] = nullptr; }
+            if (streams[s]) { cudaStreamDestroy(streams[s]); streams[s] = nullptr; }
+        }
+        capSlab = 0;
+        capPinned = 0;
+    }
+};
+
+TransAlnGpuWorkspace &taWorkspace()
+{
+    static TransAlnGpuWorkspace ws;
+    return ws;
+}
+
+template<typename PathGetter, typename SeqGetter>
+bool runGpuTransAlnImpl(
+    const MultiSequence &msa,
+    unsigned freshCount,
+    const unsigned *freshToMsaHost,
+    SeqGetter getFreshSeq,
+    PathGetter getPwPath,
+    unsigned &outExtCols,
+    std::vector<unsigned> &outMaxInserts,
+    MultiSequence *&outExtendedMSA)
+{
+    const unsigned msaCount = msa.GetSeqCount();
+    if (msaCount == 0)
+        return false;
+    const unsigned msaCols = msa.GetColCount();
+    if (msaCols == 0)
+        return false;
+
+    const unsigned threads = std::max(1u, GetRequestedThreadCount());
+
+    if (freshCount == 0) {
+        outMaxInserts.assign(msaCols + 1u, 0u);
+        outExtCols = msaCols;
+        MultiSequence *ext = new MultiSequence;
+        for (unsigned i = 0; i < msaCount; ++i) {
+            Sequence *s = msa.GetSequence(i)->Clone();
+            ext->AddSequence(s, true);
+        }
+        outExtendedMSA = ext;
+        return true;
+    }
+
+    try {
+        checkTaCuda(cudaSetDevice(0));
+        auto &ws = taWorkspace();
+
+        const std::size_t msaBytes = std::size_t(msaCount) * msaCols;
+        std::vector<char> hMsa(msaBytes);
+#pragma omp parallel for num_threads(threads) schedule(static) if(msaCount >= 64 && threads > 1)
+        for (int i = 0; i < int(msaCount); ++i) {
+            const Sequence *s = msa.GetSequence(i);
+            asserta(s->GetLength() == msaCols);
+            std::memcpy(hMsa.data() + std::size_t(i) * msaCols, s->GetCharPtr(), msaCols);
+        }
+
+        std::vector<unsigned> hFreshLens(freshCount);
+        std::vector<std::size_t> hPwOffsets(freshCount + 1u, 0);
+        std::vector<std::size_t> hFOffsets(freshCount + 1u, 0);
+        for (unsigned f = 0; f < freshCount; ++f) {
+            const Sequence *fs = getFreshSeq(f);
+            const std::string &pw = getPwPath(f);
+            const unsigned fl = fs->GetLength();
+            hFreshLens[f] = fl;
+            hFOffsets[f + 1u] = hFOffsets[f] + fl;
+            hPwOffsets[f + 1u] = hPwOffsets[f] + pw.size();
+        }
+
+        const std::size_t totalFBytes = hFOffsets[freshCount];
+        const std::size_t totalPwBytes = hPwOffsets[freshCount];
+        std::vector<char> hFChars(std::max<std::size_t>(1, totalFBytes));
+        std::vector<char> hPwChars(std::max<std::size_t>(1, totalPwBytes));
+
+#pragma omp parallel for num_threads(threads) schedule(static) if(freshCount >= 128 && threads > 1)
+        for (int f = 0; f < int(freshCount); ++f) {
+            const Sequence *fs = getFreshSeq(unsigned(f));
+            const std::string &pw = getPwPath(unsigned(f));
+            if (hFreshLens[f])
+                std::memcpy(hFChars.data() + hFOffsets[f], fs->GetCharPtr(), hFreshLens[f]);
+            if (!pw.empty())
+                std::memcpy(hPwChars.data() + hPwOffsets[f], pw.data(), pw.size());
+        }
+
+        if (msaBytes > ws.capMsaChars) {
+            if (ws.d_msaChars) cudaFree(ws.d_msaChars);
+            ws.capMsaChars = msaBytes;
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_msaChars), ws.capMsaChars));
+        }
+        if (freshCount > ws.capFresh) {
+            if (ws.d_freshToMsa) cudaFree(ws.d_freshToMsa);
+            if (ws.d_freshLens) cudaFree(ws.d_freshLens);
+            ws.capFresh = freshCount;
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_freshToMsa), ws.capFresh * sizeof(unsigned)));
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_freshLens), ws.capFresh * sizeof(unsigned)));
+        }
+        if (freshCount + 1u > ws.capOffsets) {
+            if (ws.d_pwOffsets) cudaFree(ws.d_pwOffsets);
+            if (ws.d_fOffsets) cudaFree(ws.d_fOffsets);
+            ws.capOffsets = freshCount + 1u;
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_pwOffsets), ws.capOffsets * sizeof(std::size_t)));
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_fOffsets), ws.capOffsets * sizeof(std::size_t)));
+        }
+        if (hPwChars.size() > ws.capPwChars) {
+            if (ws.d_pwChars) cudaFree(ws.d_pwChars);
+            ws.capPwChars = hPwChars.size();
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_pwChars), ws.capPwChars));
+        }
+        if (hFChars.size() > ws.capFChars) {
+            if (ws.d_fChars) cudaFree(ws.d_fChars);
+            ws.capFChars = hFChars.size();
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_fChars), ws.capFChars));
+        }
+        if (msaCols + 1u > ws.capCols1) {
+            if (ws.d_maxInserts) cudaFree(ws.d_maxInserts);
+            if (ws.d_insSlotStart) cudaFree(ws.d_insSlotStart);
+            if (ws.d_backboneExtCol) cudaFree(ws.d_backboneExtCol);
+            ws.capCols1 = msaCols + 1u;
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_maxInserts), ws.capCols1 * sizeof(unsigned)));
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_insSlotStart), ws.capCols1 * sizeof(unsigned)));
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_backboneExtCol), ws.capCols1 * sizeof(unsigned)));
+        }
+        if (!ws.d_err)
+            checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_err), sizeof(unsigned)));
+
+        checkTaCuda(cudaMemcpy(ws.d_msaChars, hMsa.data(), msaBytes, cudaMemcpyHostToDevice));
+        checkTaCuda(cudaMemcpy(ws.d_freshToMsa, freshToMsaHost, freshCount * sizeof(unsigned), cudaMemcpyHostToDevice));
+        checkTaCuda(cudaMemcpy(ws.d_freshLens, hFreshLens.data(), freshCount * sizeof(unsigned), cudaMemcpyHostToDevice));
+        checkTaCuda(cudaMemcpy(ws.d_pwOffsets, hPwOffsets.data(), (freshCount + 1u) * sizeof(std::size_t), cudaMemcpyHostToDevice));
+        checkTaCuda(cudaMemcpy(ws.d_fOffsets, hFOffsets.data(), (freshCount + 1u) * sizeof(std::size_t), cudaMemcpyHostToDevice));
+        if (totalPwBytes)
+            checkTaCuda(cudaMemcpy(ws.d_pwChars, hPwChars.data(), totalPwBytes, cudaMemcpyHostToDevice));
+        if (totalFBytes)
+            checkTaCuda(cudaMemcpy(ws.d_fChars, hFChars.data(), totalFBytes, cudaMemcpyHostToDevice));
+        checkTaCuda(cudaMemset(ws.d_maxInserts, 0, (msaCols + 1u) * sizeof(unsigned)));
+        checkTaCuda(cudaMemset(ws.d_err, 0, sizeof(unsigned)));
+
+        computeMaxInsertsKernel<<<(freshCount + 255u) / 256u, 256u>>>(
+            ws.d_msaChars, msaCols, freshCount, ws.d_freshToMsa, ws.d_freshLens,
+            ws.d_pwOffsets, ws.d_pwChars, ws.d_maxInserts, ws.d_err);
+        checkTaCuda(cudaGetLastError());
+
+        unsigned errVal = 0u;
+        outMaxInserts.resize(msaCols + 1u);
+        checkTaCuda(cudaMemcpy(&errVal, ws.d_err, sizeof(unsigned), cudaMemcpyDeviceToHost));
+        if (errVal != 0u)
+            return false;
+        checkTaCuda(cudaMemcpy(outMaxInserts.data(), ws.d_maxInserts,
+            (msaCols + 1u) * sizeof(unsigned), cudaMemcpyDeviceToHost));
+
+        std::vector<unsigned> hInsSlotStart(msaCols + 1u, 0u);
+        std::vector<unsigned> hBackboneExtCol(msaCols, 0u);
+        std::uint64_t extCols64 = 0;
+        for (unsigned c = 0; c <= msaCols; ++c) {
+            hInsSlotStart[c] = unsigned(extCols64);
+            extCols64 += outMaxInserts[c];
+            if (c < msaCols) {
+                hBackboneExtCol[c] = unsigned(extCols64);
+                ++extCols64;
+            }
+        }
+        if (extCols64 == 0 || extCols64 > UINT_MAX)
+            return false;
+        const unsigned extCols = unsigned(extCols64);
+        outExtCols = extCols;
+
+        checkTaCuda(cudaMemcpy(ws.d_insSlotStart, hInsSlotStart.data(),
+            (msaCols + 1u) * sizeof(unsigned), cudaMemcpyHostToDevice));
+        checkTaCuda(cudaMemcpy(ws.d_backboneExtCol, hBackboneExtCol.data(),
+            msaCols * sizeof(unsigned), cudaMemcpyHostToDevice));
+
+        const std::size_t maxSlabBytes = 16ULL * 1024 * 1024;
+        const unsigned maxNeededRows = std::max(1u, std::max(msaCount, freshCount));
+        const unsigned maxSlabRows = std::min(maxNeededRows, std::max(1u, unsigned(maxSlabBytes / extCols)));
+        const std::size_t allocSlabBytes = std::size_t(maxSlabRows) * extCols;
+        const bool useAsyncPipeline = (std::size_t(msaCount + freshCount) * extCols >= 32ULL * 1024 * 1024);
+
+        if (useAsyncPipeline) {
+            ws.ensureStreams();
+            if (allocSlabBytes > ws.capSlab) {
+                for (int s = 0; s < 2; ++s) {
+                    if (ws.d_slab[s]) cudaFree(ws.d_slab[s]);
+                    ws.d_slab[s] = nullptr;
+                }
+                ws.capSlab = allocSlabBytes;
+                for (int s = 0; s < 2; ++s)
+                    checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_slab[s]), ws.capSlab));
+            }
+            if (allocSlabBytes > ws.capPinned) {
+                for (int s = 0; s < 2; ++s) {
+                    if (ws.h_pinned[s]) cudaFreeHost(ws.h_pinned[s]);
+                    ws.h_pinned[s] = nullptr;
+                }
+                ws.capPinned = allocSlabBytes;
+                for (int s = 0; s < 2; ++s)
+                    checkTaCuda(cudaMallocHost(reinterpret_cast<void **>(&ws.h_pinned[s]), ws.capPinned));
+            }
+        } else {
+            if (allocSlabBytes > ws.capSlab) {
+                for (int s = 0; s < 2; ++s) {
+                    if (ws.d_slab[s]) cudaFree(ws.d_slab[s]);
+                    ws.d_slab[s] = nullptr;
+                }
+                ws.capSlab = allocSlabBytes;
+                checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_slab[0]), ws.capSlab));
+            } else if (!ws.d_slab[0]) {
+                checkTaCuda(cudaMalloc(reinterpret_cast<void **>(&ws.d_slab[0]), ws.capSlab));
+            }
+        }
+
+        // Pre-allocate Sequence objects serially in exact order to preserve allocator invariants.
+        const unsigned totalOutSeqs = msaCount + freshCount;
+        MultiSequence *extMSA = new MultiSequence;
+        std::vector<Sequence *> outSeqPtrs(totalOutSeqs);
+        for (unsigned i = 0; i < msaCount; ++i) {
+            Sequence *s = Sequence::NewSequence();
+            s->m_Label = msa.GetSequence(i)->m_Label;
+            outSeqPtrs[i] = s;
+            extMSA->AddSequence(s, true);
+        }
+        for (unsigned f = 0; f < freshCount; ++f) {
+            Sequence *s = Sequence::NewSequence();
+            s->m_Label = getFreshSeq(f)->m_Label;
+            outSeqPtrs[msaCount + f] = s;
+            extMSA->AddSequence(s, true);
+        }
+
+        auto scatterSlot = [&](unsigned outBase, unsigned batch, const char *hostBuf) {
+#pragma omp parallel for num_threads(threads) schedule(static) if(batch >= 16 && threads > 1)
+            for (int r = 0; r < int(batch); ++r) {
+                Sequence *dst = outSeqPtrs[outBase + unsigned(r)];
+                dst->m_CharVec.resize(extCols);
+                std::memcpy(dst->m_CharVec.data(), hostBuf + std::size_t(r) * extCols, extCols);
+            }
+        };
+
+        if (!useAsyncPipeline) {
+            std::vector<char> hSlab(allocSlabBytes);
+            for (unsigned r0 = 0; r0 < msaCount; ) {
+                const unsigned batch = std::min(maxSlabRows, msaCount - r0);
+                const std::size_t bytes = std::size_t(batch) * extCols;
+                checkTaCuda(cudaMemset(ws.d_slab[0], '-', bytes));
+                const dim3 grid((msaCols + 255u) / 256u, batch);
+                expandMsaSlabKernel<<<grid, 256u>>>(
+                    ws.d_msaChars, msaCols, extCols, r0, batch, ws.d_backboneExtCol, ws.d_slab[0]);
+                checkTaCuda(cudaGetLastError());
+                checkTaCuda(cudaMemcpy(hSlab.data(), ws.d_slab[0], bytes, cudaMemcpyDeviceToHost));
+                scatterSlot(r0, batch, hSlab.data());
+                r0 += batch;
+            }
+            for (unsigned f0 = 0; f0 < freshCount; ) {
+                const unsigned batch = std::min(maxSlabRows, freshCount - f0);
+                const std::size_t bytes = std::size_t(batch) * extCols;
+                checkTaCuda(cudaMemset(ws.d_slab[0], '-', bytes));
+                expandFreshSlabKernel<<<(batch + 255u) / 256u, 256u>>>(
+                    ws.d_msaChars, msaCols, extCols, f0, batch,
+                    ws.d_freshToMsa, ws.d_fOffsets, ws.d_fChars,
+                    ws.d_pwOffsets, ws.d_pwChars,
+                    ws.d_insSlotStart, ws.d_backboneExtCol, ws.d_slab[0]);
+                checkTaCuda(cudaGetLastError());
+                checkTaCuda(cudaMemcpy(hSlab.data(), ws.d_slab[0], bytes, cudaMemcpyDeviceToHost));
+                scatterSlot(msaCount + f0, batch, hSlab.data());
+                f0 += batch;
+            }
+            outExtendedMSA = extMSA;
+            return true;
+        }
+
+        // Expand MSA sequences in 2-stream double-buffered slabs.
+        unsigned pendingOutBase[2] = {0, 0};
+        unsigned pendingBatch[2] = {0, 0};
+        unsigned slabIdx = 0;
+        for (unsigned r0 = 0; r0 < msaCount; ) {
+            const unsigned slot = slabIdx & 1u;
+            if (pendingBatch[slot]) {
+                checkTaCuda(cudaStreamSynchronize(ws.streams[slot]));
+                scatterSlot(pendingOutBase[slot], pendingBatch[slot], ws.h_pinned[slot]);
+                pendingBatch[slot] = 0;
+            }
+            const unsigned batch = std::min(maxSlabRows, msaCount - r0);
+            const std::size_t bytes = std::size_t(batch) * extCols;
+            cudaStream_t st = ws.streams[slot];
+            checkTaCuda(cudaMemsetAsync(ws.d_slab[slot], '-', bytes, st));
+            const dim3 grid((msaCols + 255u) / 256u, batch);
+            expandMsaSlabKernel<<<grid, 256u, 0, st>>>(
+                ws.d_msaChars, msaCols, extCols, r0, batch, ws.d_backboneExtCol, ws.d_slab[slot]);
+            checkTaCuda(cudaGetLastError());
+            checkTaCuda(cudaMemcpyAsync(ws.h_pinned[slot], ws.d_slab[slot], bytes, cudaMemcpyDeviceToHost, st));
+            pendingOutBase[slot] = r0;
+            pendingBatch[slot] = batch;
+            r0 += batch;
+            ++slabIdx;
+        }
+        for (unsigned slot = 0; slot < 2u; ++slot) {
+            if (pendingBatch[slot]) {
+                checkTaCuda(cudaStreamSynchronize(ws.streams[slot]));
+                scatterSlot(pendingOutBase[slot], pendingBatch[slot], ws.h_pinned[slot]);
+                pendingBatch[slot] = 0;
+            }
+        }
+
+        // Expand Fresh member sequences in 2-stream double-buffered slabs.
+        slabIdx = 0;
+        for (unsigned f0 = 0; f0 < freshCount; ) {
+            const unsigned slot = slabIdx & 1u;
+            if (pendingBatch[slot]) {
+                checkTaCuda(cudaStreamSynchronize(ws.streams[slot]));
+                scatterSlot(pendingOutBase[slot], pendingBatch[slot], ws.h_pinned[slot]);
+                pendingBatch[slot] = 0;
+            }
+            const unsigned batch = std::min(maxSlabRows, freshCount - f0);
+            const std::size_t bytes = std::size_t(batch) * extCols;
+            cudaStream_t st = ws.streams[slot];
+            checkTaCuda(cudaMemsetAsync(ws.d_slab[slot], '-', bytes, st));
+            expandFreshSlabKernel<<<(batch + 255u) / 256u, 256u, 0, st>>>(
+                ws.d_msaChars, msaCols, extCols, f0, batch,
+                ws.d_freshToMsa, ws.d_fOffsets, ws.d_fChars,
+                ws.d_pwOffsets, ws.d_pwChars,
+                ws.d_insSlotStart, ws.d_backboneExtCol, ws.d_slab[slot]);
+            checkTaCuda(cudaGetLastError());
+            checkTaCuda(cudaMemcpyAsync(ws.h_pinned[slot], ws.d_slab[slot], bytes, cudaMemcpyDeviceToHost, st));
+            pendingOutBase[slot] = msaCount + f0;
+            pendingBatch[slot] = batch;
+            f0 += batch;
+            ++slabIdx;
+        }
+        for (unsigned slot = 0; slot < 2u; ++slot) {
+            if (pendingBatch[slot]) {
+                checkTaCuda(cudaStreamSynchronize(ws.streams[slot]));
+                scatterSlot(pendingOutBase[slot], pendingBatch[slot], ws.h_pinned[slot]);
+                pendingBatch[slot] = 0;
+            }
+        }
+
+        outExtendedMSA = extMSA;
+        return true;
+    } catch (const std::exception &e) {
+        Log("CUDA TransAln fallback: %s\n", e.what());
+        return false;
+    }
+}
+
+} // namespace
+
+void CudaReleaseTransAln()
+{
+    taWorkspace().clear();
+}
+
+bool CudaTransAlnMakeExtendedMSA(TransAln &ta,
+    const MultiSequence &msa,
+    const MultiSequence &freshSeqs,
+    const std::vector<unsigned> &freshIndexToMSAIndex,
+    const std::vector<std::string> &pwPaths)
+{
+    static thread_local bool inTaVerify = false;
+    if (inTaVerify || !CudaProfileEnabled())
+        return false;
+
+    const unsigned freshCount = freshSeqs.GetSeqCount();
+    if (freshCount + msa.GetSeqCount() < 64 && getenv("MUSCLE_CUDA_FORCE_CLUST") == nullptr)
+        return false;
+
+    unsigned extCols = 0;
+    std::vector<unsigned> maxIns;
+    MultiSequence *extMSA = nullptr;
+    if (!runGpuTransAlnImpl(
+            msa, freshCount, freshIndexToMSAIndex.data(),
+            [&](unsigned f) { return freshSeqs.GetSequence(f); },
+            [&](unsigned f) -> const std::string & { return pwPaths[f]; },
+            extCols, maxIns, extMSA)) {
+        return false;
+    }
+
+    ta.m_MSA = &msa;
+    ta.m_FreshSeqs = &freshSeqs;
+    ta.m_FreshIndexToMSAIndex = &freshIndexToMSAIndex;
+    ta.m_PWPaths = &pwPaths;
+    ta.m_MSAColCount = msa.GetColCount();
+    ta.m_ExtendedMSAColCount = extCols;
+    ta.m_MSAColToMaxInserts.swap(maxIns);
+    ta.m_ExtendedMSA = extMSA;
+
+    if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
+        inTaVerify = true;
+        TransAln refTA;
+        refTA.Init(msa, freshSeqs, freshIndexToMSAIndex, pwPaths);
+        refTA.MakeExtendedMSA();
+        inTaVerify = false;
+        if (refTA.m_ExtendedMSAColCount != extCols ||
+            refTA.m_ExtendedMSA->GetSeqCount() != extMSA->GetSeqCount())
+            Die("CUDA TransAln verify: dimension mismatch");
+        for (unsigned i = 0; i < extMSA->GetSeqCount(); ++i) {
+            const Sequence *a = extMSA->GetSequence(i);
+            const Sequence *b = refTA.m_ExtendedMSA->GetSequence(i);
+            if (a->m_Label != b->m_Label || a->m_CharVec != b->m_CharVec)
+                Die("CUDA TransAln verify: row %u mismatch", i);
+        }
+        delete refTA.m_ExtendedMSA;
+    }
+    return true;
+}
+
+bool CudaSuper5AlignMembers(Super5 &s5)
+{
+    if (!CudaProfileEnabled())
+        return false;
+    const unsigned memberCount = unsigned(s5.m_MemberGSIs.size());
+    const unsigned gsiCount = GetGSICount();
+    asserta(s5.m_MemberCentroidGSIs.size() == memberCount);
+    asserta(s5.m_CentroidMSA != nullptr);
+    const unsigned centroidCount = s5.m_CentroidMSA->GetSeqCount();
+    asserta(s5.m_GSIToCentroidMSASeqIndex.size() == gsiCount);
+    asserta(s5.m_GSIToMemberCentroidPath.size() == gsiCount);
+
+    if (memberCount + centroidCount < 64 && getenv("MUSCLE_CUDA_FORCE_CLUST") == nullptr)
+        return false;
+
+    std::vector<unsigned> memberToCentroid(memberCount);
+    for (unsigned m = 0; m < memberCount; ++m) {
+        const unsigned memberGSI = s5.m_MemberGSIs[m];
+        const unsigned centroidGSI = s5.m_MemberCentroidGSIs[m];
+        asserta(centroidGSI < gsiCount);
+        const unsigned centroidMSAIdx = s5.m_GSIToCentroidMSASeqIndex[centroidGSI];
+        asserta(centroidMSAIdx < centroidCount);
+        memberToCentroid[m] = centroidMSAIdx;
+        asserta(!s5.m_GSIToMemberCentroidPath[memberGSI].empty());
+    }
+
+    unsigned extCols = 0;
+    std::vector<unsigned> maxIns;
+    MultiSequence *extMSA = nullptr;
+    if (!runGpuTransAlnImpl(
+            *s5.m_CentroidMSA, memberCount, memberToCentroid.data(),
+            [&](unsigned m) { return &GetGlobalInputSeqByIndex(s5.m_MemberGSIs[m]); },
+            [&](unsigned m) -> const std::string & { return s5.m_GSIToMemberCentroidPath[s5.m_MemberGSIs[m]]; },
+            extCols, maxIns, extMSA)) {
+        return false;
+    }
+
+    if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
+        MultiSequence memberSeqs;
+        std::vector<std::string> memberPaths(memberCount);
+        for (unsigned m = 0; m < memberCount; ++m) {
+            const unsigned gsi = s5.m_MemberGSIs[m];
+            memberSeqs.AddSequence(const_cast<Sequence *>(&GetGlobalInputSeqByIndex(gsi)), false);
+            memberPaths[m] = s5.m_GSIToMemberCentroidPath[gsi];
+        }
+        TransAln refTA;
+        refTA.Init(*s5.m_CentroidMSA, memberSeqs, memberToCentroid, memberPaths);
+        refTA.MakeExtendedMSA();
+        if (refTA.m_ExtendedMSA->GetSeqCount() != extMSA->GetSeqCount())
+            Die("CUDA Super5 AlignMembers verify: seq count mismatch");
+        for (unsigned i = 0; i < extMSA->GetSeqCount(); ++i) {
+            const Sequence *a = extMSA->GetSequence(i);
+            const Sequence *b = refTA.m_ExtendedMSA->GetSequence(i);
+            if (a->m_Label != b->m_Label || a->m_CharVec != b->m_CharVec)
+                Die("CUDA Super5 AlignMembers verify: row %u mismatch", i);
+        }
+        delete refTA.m_ExtendedMSA;
+    }
+
+    s5.m_TA.m_MSAColCount = s5.m_CentroidMSA->GetColCount();
+    s5.m_TA.m_ExtendedMSAColCount = extCols;
+    s5.m_TA.m_MSAColToMaxInserts.swap(maxIns);
+    s5.m_TA.m_ExtendedMSA = extMSA;
+    s5.m_ExtendedMSA = extMSA;
+    CudaAssertSeqsEqInput(__FILE__, __LINE__, *s5.m_ExtendedMSA);
+    return true;
+}
+
+void CudaAssertSeqsEqInput(const char *file, unsigned line, const MultiSequence &ms)
+{
+    const unsigned seqCount = ms.GetSeqCount();
+    const unsigned threads = std::max(1u, GetRequestedThreadCount());
+    int badIdx = -1;
+
+#pragma omp parallel for num_threads(threads) schedule(static) if(seqCount >= 64 && threads > 1)
+    for (int i = 0; i < int(seqCount); ++i) {
+        const Sequence *seq = ms.GetSequence(i);
+        const std::string &label = seq->m_Label;
+        const Sequence &inputSeq = GetGlobalInputSeqByLabel(label);
+        if (inputSeq.m_Label != label) {
+#pragma omp critical
+            if (badIdx < 0 || i < badIdx) badIdx = i;
+            continue;
+        }
+        const char *inChars = inputSeq.GetCharPtr();
+        const unsigned inLen = inputSeq.GetLength();
+        const char *msChars = seq->GetCharPtr();
+        const unsigned msLen = seq->GetLength();
+
+        unsigned inPos = 0u, msPos = 0u;
+        bool ok = true;
+        for (;;) {
+            while (inPos < inLen && inChars[inPos] == '-') ++inPos;
+            while (msPos < msLen && msChars[msPos] == '-') ++msPos;
+            if (inPos == inLen || msPos == msLen) {
+                if (inPos != inLen || msPos != msLen)
+                    ok = false;
+                break;
+            }
+            if (std::toupper(static_cast<unsigned char>(inChars[inPos])) !=
+                std::toupper(static_cast<unsigned char>(msChars[msPos]))) {
+                ok = false;
+                break;
+            }
+            ++inPos;
+            ++msPos;
+        }
+        if (!ok) {
+#pragma omp critical
+            if (badIdx < 0 || i < badIdx) badIdx = i;
+        }
+    }
+
+    if (badIdx >= 0) {
+        // Delegate to original function to emit exact diagnostic message and Die().
+        _AssertSeqsEqInput(file, line, ms);
+    }
+}
+
+void CudaWriteMFAFast(const MultiSequence &ms, FILE *f)
+{
+    if (!f)
+        return;
+    const unsigned seqCount = ms.GetSeqCount();
+    if (seqCount == 0)
+        return;
+
+    constexpr unsigned kRowLen = 80u;
+    constexpr unsigned kSlabSeqs = 2048u;
+    const unsigned threads = std::max(1u, GetRequestedThreadCount());
+    std::vector<std::size_t> recOffsets;
+    std::vector<char> outBuf;
+
+    for (unsigned s0 = 0; s0 < seqCount; s0 += kSlabSeqs) {
+        const unsigned count = std::min(kSlabSeqs, seqCount - s0);
+        recOffsets.assign(count + 1u, 0);
+        for (unsigned i = 0; i < count; ++i) {
+            const Sequence *seq = ms.GetSequence(s0 + i);
+            const unsigned L = seq->GetLength();
+            std::size_t recBytes = 0;
+            if (L > 0) {
+                const unsigned lines = (L + kRowLen - 1u) / kRowLen;
+                recBytes = 1u + seq->m_Label.size() + 1u + std::size_t(L) + lines;
+            }
+            recOffsets[i + 1u] = recOffsets[i] + recBytes;
+        }
+        const std::size_t slabBytes = recOffsets[count];
+        if (!slabBytes)
+            continue;
+        outBuf.resize(slabBytes);
+
+#pragma omp parallel for num_threads(threads) schedule(static) if(count >= 32 && threads > 1)
+        for (int i = 0; i < int(count); ++i) {
+            const Sequence *seq = ms.GetSequence(s0 + unsigned(i));
+            const unsigned L = seq->GetLength();
+            if (L == 0)
+                continue;
+            char *dst = outBuf.data() + recOffsets[i];
+            *dst++ = '>';
+            const std::size_t labLen = seq->m_Label.size();
+            if (labLen) {
+                std::memcpy(dst, seq->m_Label.data(), labLen);
+                dst += labLen;
+            }
+            *dst++ = '\n';
+            const char *src = seq->GetCharPtr();
+            for (unsigned pos = 0; pos < L; pos += kRowLen) {
+                const unsigned take = std::min(kRowLen, L - pos);
+                std::memcpy(dst, src + pos, take);
+                dst += take;
+                *dst++ = '\n';
+            }
+        }
+        WriteStdioFile64(f, outBuf.data(), slabBytes);
+    }
+}
+
+void CudaWriteMFAFileFast(const MultiSequence &ms, const std::string &fileName)
+{
+    if (fileName.empty())
+        return;
+    FILE *f = CreateStdioFile(fileName);
+    CudaWriteMFAFast(ms, f);
+    CloseStdioFile(f);
+}

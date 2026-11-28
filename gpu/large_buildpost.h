@@ -4,6 +4,8 @@
 
 namespace gpu_pairs {
 
+struct Entry;
+
 struct alignas(16) BpPairDesc {
     std::uint64_t valBase;
     std::uint64_t rowBaseAndFlag;
@@ -13,13 +15,32 @@ struct BpTransJob {
     std::uint64_t srcValBase;
     std::uint64_t srcRowBase;
     std::uint64_t dstValBase;
-    std::uint32_t dstRowBase;
+    std::uint64_t dstRowBase;
     std::uint16_t lv;
     std::uint16_t lu;
+    std::uint32_t pad;
 };
+
+struct BpRetainedPair {
+    std::uint64_t dstValBase;
+    std::uint64_t dstRowBase;
+    std::uint32_t consEdgeBase;
+    std::uint32_t srcRowBase;
+    std::uint32_t srcEntryBase;
+    std::uint32_t lx;
+};
+
+void launchPopulateBuildPostChunk(
+    const BpRetainedPair *pairs, unsigned pairCount,
+    const unsigned *srcRows, const Entry *srcEntries,
+    const float *consProbs,
+    std::uint32_t *dstRowOffsets,
+    std::uint16_t *dstCols,
+    float *dstProbs);
 
 void launchBuildPostTranspose(
     const BpTransJob *jobs, unsigned jobCount,
+    unsigned maxSeqLen,
     const std::uint32_t *residentRowOffsets,
     const std::uint16_t *residentCols,
     const float *residentProbs,
@@ -40,6 +61,26 @@ bool launchBuildPostAccumulate(
     const std::uint32_t *transRowOffsets,
     const std::uint16_t *transCols,
     const float *transProbs,
+    float *post);
+
+bool launchBuildPostAccumulateFull(
+    unsigned seqCount,
+    unsigned cols1, unsigned cols2,
+    unsigned n1, unsigned n2,
+    unsigned stridePos2,
+    const unsigned *d_smi1,
+    const unsigned *d_smi2,
+    const std::int16_t *col1ToPos1,
+    const std::uint32_t *posToCol2,
+    const std::uint64_t *d_pairValBase,
+    const std::uint64_t *d_pairRowBase,
+    const std::uint64_t *d_pairTransRowBase,
+    const std::uint32_t *residentRowOffsets,
+    const std::uint16_t *residentCols,
+    const float *residentProbs,
+    const std::uint32_t *fullTransRowOffsets,
+    const std::uint16_t *fullTransCols,
+    const float *fullTransProbs,
     float *post);
 
 } // namespace gpu_pairs

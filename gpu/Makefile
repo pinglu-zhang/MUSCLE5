@@ -21,11 +21,11 @@ $(error No host sources found in $(SRC_DIR)/muscle.vcxproj)
 endif
 HOST_OBJECTS := $(addprefix $(HOST)/,$(PROJECT_SOURCES:.cpp=.o))
 CLI_OBJECTS := $(addprefix $(CLI)/,dispatch.o on_demand.o)
-GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consistency.o cuda_consistency_index.o large_consistency.o large_buildpost.o)
-PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o)
+GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consistency.o cuda_consistency_index.o large_consistency.o large_buildpost.o cuda_usorter.o cuda_clustering.o cuda_pprog.o cuda_transaln.o)
+PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o)
 CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
 CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)
-NVFLAGS := -O3 -lineinfo -std=c++14 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
+NVFLAGS := -O3 -lineinfo -std=c++14 -I$(SRC_DIR) -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
 
 .PHONY: all FORCE
 .DELETE_ON_ERROR:

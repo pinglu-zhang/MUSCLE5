@@ -1,0 +1,37 @@
+--- src/usorter.cpp
++++ integration/usorter.cpp
+@@ -1,6 +1,7 @@
+ #include "muscle.h"
+ #include "usorter.h"
+ #include "sort.h"
++#include "dispatch.h"
+ 
+ void USorter::Init()
+ 	{
+@@ -20,6 +21,8 @@
+ 
+ 	m_Rows.clear();
+ 	m_Rows.resize(m_DictSize);
++	if (g_UseCudaBackend)
++		CudaUSorterReset(this);
+ 	}
+ 
+ uint USorter::CharsToWord(const byte *Chars)
+@@ -74,6 +77,8 @@
+ 			m_Rows[Word].push_back(Index);
+ 		}
+ 	m_IndexSeqIndexes.push_back(SeqIndex);
++	if (g_UseCudaBackend)
++		CudaUSorterAddSeq(this, Seq, L, SeqIndex);
+ 	}
+ 
+ void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
+@@ -92,6 +97,8 @@
+ 
+ 	if (L < m_WordLength)
+ 		return;
++	if (g_UseCudaBackend && CudaUSorterSearchSingle(*this, Seq, L, TopSeqIndexes, TopWordCounts, Limit))
++		return;
+ 	const uint WordCount = L + 1 - m_WordLength;
+ 	vector<uint> U(IndexSize, 0);
+ 	for (uint i = 0; i < WordCount; ++i)

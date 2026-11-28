@@ -34,7 +34,7 @@ void LoadBackendInput(MultiSequence &sequences)
 bool DispatchCudaMpc(MPCFlat &model, vector<byte> &done, unsigned &completed)
 {
     const unsigned pairs = unsigned(model.m_Pairs.size());
-    if (pairs < 64 || !CudaProfileEnabled())
+    if (pairs < 16 || !CudaProfileEnabled())
         return false;
     ProgressStep(0, pairs, "Calc posteriors");
     CudaMpcPosteriors(model, done);
@@ -51,7 +51,7 @@ bool DispatchCudaProfile(const string &progress, const MultiSequence &left,
     vector<byte> &done, int &completed, float &sumEA)
 {
     const unsigned pairs = unsigned(rows.size());
-    if (pairs < 64 || !CudaProfileEnabled())
+    if (pairs < 16 || !CudaProfileEnabled())
         return false;
     const unsigned lo = min(left.GetSeqCount(), right.GetSeqCount());
     const unsigned hi = max(left.GetSeqCount(), right.GetSeqCount());

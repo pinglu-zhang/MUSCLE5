@@ -39,6 +39,7 @@ struct DeviceBatch {
 constexpr int ExpScale = 65536;
 constexpr int Tile = 32;
 inline unsigned tiles(int n) {return unsigned(n + Tile-1)/Tile;}
-void launchPosterior(DeviceBatch, int jobs, int threads, int maxRows, bool band, bool trace);
+void launchPosterior(DeviceBatch, int jobs, int threads, int maxRows, bool band, bool trace, bool sparse = true);
+void launchRollingPosterior(DeviceBatch, int jobs, int maxY, bool band, bool trace, bool sparse = true);
 void launchPack(DeviceBatch, int jobs);
 }
