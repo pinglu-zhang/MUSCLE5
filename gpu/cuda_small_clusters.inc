@@ -166,8 +166,9 @@ bool CudaAlignClusters(Super4 &s4)
     }
 
     // 1. Fused mega-batch pair-HMM posteriors across all small clusters.
+    const bool allowBand = cudaGuardedPolicy();
     vector<byte> megaDone;
-    run(megaSeqs, megaPairs, megaDone, optset_super5, false, true, nullptr,
+    run(megaSeqs, megaPairs, megaDone, allowBand, false, true, nullptr,
         [&](unsigned idx, const Job &j, const Result &r, const unsigned *offsets, const Entry *entries, const char *) {
             const unsigned c = megaPairOwner[idx].first;
             const unsigned localP = megaPairOwner[idx].second;
@@ -201,7 +202,7 @@ bool CudaAlignClusters(Super4 &s4)
             const ResidueSpan &x = megaSeqs[megaPairs[g].a];
             const ResidueSpan &y = megaSeqs[megaPairs[g].b];
             vector<float> work((size_t(x.len) + 1u + FWD_INSERT_FLOATS_PER_COLUMN) * (y.len + 1u));
-            CalcCudaReferencePost(x.data, x.len, y.data, y.len, work.data(), optset_super5);
+            CalcCudaReferencePost(x.data, x.len, y.data, y.len, work.data(), allowBand);
             vector<float> dp(2u * (y.len + 1u));
             const float sc = CalcAlnScoreFlat(work.data(), x.len, y.len, dp.data());
             tmpScores[m] = sc / min(x.len, y.len);

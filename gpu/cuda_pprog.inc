@@ -210,7 +210,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
     if (!u1Count || !u2Count || !maxLen2)
         return false;
 
-    const bool allowBand = optset_super5;
+    const bool allowBand = cudaGuardedPolicy();
     std::vector<int> letterOffsets(seqSpans.size(), -1);
     std::vector<Prepared> work;
     work.reserve(pairCount);
@@ -255,9 +255,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
         if (contextWarmup().valid())
             check(contextWarmup().get());
         ws.initExp();
-        const Model model = getModel();
-        if (!ws.model.ptr)
-            ws.model.upload(&model, 1);
+        const Model &model = syncModel(ws);
 
         std::vector<byte> lettersHost(letters);
         std::vector<Edge> edgesHost(letters);

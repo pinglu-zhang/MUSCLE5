@@ -16,6 +16,7 @@
 namespace {
 
 constexpr unsigned kAminoDictSize = 8000;
+constexpr unsigned kNucleoDictSize = 65536;
 constexpr unsigned kInitialTargetCap = 4096;
 
 inline void checkUsCuda(cudaError_t status)
@@ -146,6 +147,40 @@ inline unsigned encodeAminoWord3(const unsigned char *chars)
     return l0 * 400u + l1 * 20u + l2;
 }
 
+inline unsigned encodeNucleoWord8(const unsigned char *chars)
+{
+    unsigned word = 0u;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        const unsigned l = g_CharToLetter[char(chars[i])];
+        if (l >= 4u)
+            return UINT_MAX;
+        word = (word << 2) | l;
+    }
+    return word;
+}
+
+inline unsigned encodeUSorterWord(const unsigned char *chars, unsigned wordLen)
+{
+    return wordLen == 3u ? encodeAminoWord3(chars) : encodeNucleoWord8(chars);
+}
+
+inline bool supportedUSorterConfig(const USorter *us, unsigned &wordLen, unsigned &dictSize)
+{
+    if (!us)
+        return false;
+    if (g_Alpha == ALPHA_Amino && us->m_WordLength == 3u && us->m_DictSize == kAminoDictSize) {
+        wordLen = 3u;
+        dictSize = kAminoDictSize;
+        return true;
+    }
+    if (g_Alpha == ALPHA_Nucleo && us->m_WordLength == 8u && us->m_DictSize == kNucleoDictSize) {
+        wordLen = 8u;
+        dictSize = kNucleoDictSize;
+        return true;
+    }
+    return false;
+}
+
 template<class T>
 struct PinnedHostArray {
     T *ptr = nullptr;
@@ -192,6 +227,8 @@ struct PinnedHostArray {
 
 struct GpuUSorterInstance {
     bool valid = true;
+    unsigned wordLen = 3u;
+    unsigned dictSize = kAminoDictSize;
     unsigned hostTargetCount = 0;
     unsigned syncedTargetCount = 0;
     std::size_t targetCap = 0;
@@ -225,7 +262,8 @@ struct GpuUSorterInstance {
     unsigned lastQueryCount = 0;
     unsigned lastIndexSize = 0;
 
-    GpuUSorterInstance() : encodeScratch(kAminoDictSize, 0)
+    GpuUSorterInstance(unsigned wl, unsigned ds)
+        : wordLen(wl), dictSize(ds), encodeScratch(ds, 0)
     {
         touchedWords.reserve(1024);
     }
@@ -266,20 +304,21 @@ struct GpuUSorterInstance {
     {
         if (neededTargets <= targetCap)
             return;
-        std::size_t newCap = targetCap ? targetCap : kInitialTargetCap;
+        const std::size_t initCap = (dictSize == kNucleoDictSize) ? 1024u : kInitialTargetCap;
+        std::size_t newCap = targetCap ? targetCap : initCap;
         while (newCap < neededTargets)
             newCap *= 2;
 
         std::uint16_t *newBuf = nullptr;
         checkUsCuda(cudaMalloc(reinterpret_cast<void **>(&newBuf),
-            std::size_t(kAminoDictSize) * newCap * sizeof(std::uint16_t)));
+            std::size_t(dictSize) * newCap * sizeof(std::uint16_t)));
         checkUsCuda(cudaMemset(newBuf, 0,
-            std::size_t(kAminoDictSize) * newCap * sizeof(std::uint16_t)));
+            std::size_t(dictSize) * newCap * sizeof(std::uint16_t)));
         if (d_wordTargetCounts && syncedTargetCount > 0) {
             checkUsCuda(cudaMemcpy2D(
                 newBuf, newCap * sizeof(std::uint16_t),
                 d_wordTargetCounts, targetCap * sizeof(std::uint16_t),
-                syncedTargetCount * sizeof(std::uint16_t), kAminoDictSize,
+                syncedTargetCount * sizeof(std::uint16_t), dictSize,
                 cudaMemcpyDeviceToDevice));
         }
         if (d_wordTargetCounts)
@@ -344,16 +383,16 @@ bool runCountAndExtractLocked(
     for (unsigned q = 0; q < queryCount; ++q) {
         qOffsets[q] = std::uint32_t(qWords.size());
         const unsigned len = queryLens[q];
-        if (len < 3)
+        if (len < inst.wordLen)
             continue;
         if (len > 65535u)
             return false;
         const unsigned char *s = querySeqs[q];
         inst.touchedWords.clear();
-        const unsigned wc = len - 2u;
+        const unsigned wc = len + 1u - inst.wordLen;
         for (unsigned i = 0; i < wc; ++i) {
-            const unsigned w = encodeAminoWord3(s + i);
-            if (w < kAminoDictSize) {
+            const unsigned w = encodeUSorterWord(s + i, inst.wordLen);
+            if (w < inst.dictSize) {
                 if (inst.encodeScratch[w]++ == 0)
                     inst.touchedWords.push_back(std::uint16_t(w));
             }
@@ -453,11 +492,11 @@ bool runCountAndExtractLocked(
         for (unsigned qCheck : {0u, queryCount - 1u}) {
             std::vector<unsigned> refU(baseIndexSize, 0);
             const unsigned len = queryLens[qCheck];
-            if (len >= 3) {
+            if (len >= inst.wordLen) {
                 const unsigned char *s = querySeqs[qCheck];
-                for (unsigned i = 0; i + 2 < len; ++i) {
-                    const unsigned w = encodeAminoWord3(s + i);
-                    if (w >= kAminoDictSize)
+                for (unsigned i = 0; i + inst.wordLen <= len; ++i) {
+                    const unsigned w = encodeUSorterWord(s + i, inst.wordLen);
+                    if (w >= inst.dictSize)
                         continue;
                     const auto &row = us->m_Rows[w];
                     for (unsigned idx : row)
@@ -476,7 +515,8 @@ bool runCountAndExtractLocked(
 
 bool CudaUSorterActive()
 {
-    return !g_BypassUSorterGpu && CudaProfileEnabled() && g_Alpha == ALPHA_Amino;
+    return !g_BypassUSorterGpu && CudaProfileEnabled() &&
+        (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo);
 }
 
 void CudaUSorterSetBypass(bool bypass)
@@ -493,8 +533,9 @@ void CudaUSorterReset(const USorter *us)
     auto it = map.find(us);
     if (it != map.end())
         map.erase(it);
-    if (g_UseCudaBackend && g_Alpha == ALPHA_Amino && us->m_WordLength == 3 && us->m_DictSize == kAminoDictSize)
-        map[us].reset(new GpuUSorterInstance());
+    unsigned wl = 0, ds = 0;
+    if (g_UseCudaBackend && supportedUSorterConfig(us, wl, ds))
+        map[us].reset(new GpuUSorterInstance(wl, ds));
 }
 
 void CudaUSorterReleaseAll()
@@ -505,9 +546,10 @@ void CudaUSorterReleaseAll()
 
 void CudaUSorterAddSeq(const USorter *us, const unsigned char *seq, unsigned len, unsigned /*seqIndex*/)
 {
-    if (!g_UseCudaBackend || !us || g_Alpha != ALPHA_Amino || us->m_WordLength != 3 || us->m_DictSize != kAminoDictSize)
+    unsigned wl = 0, ds = 0;
+    if (!g_UseCudaBackend || !supportedUSorterConfig(us, wl, ds))
         return;
-    if (len < 3)
+    if (len < wl)
         return;
 
     std::lock_guard<std::mutex> lock(registryMutex());
@@ -516,10 +558,10 @@ void CudaUSorterAddSeq(const USorter *us, const unsigned char *seq, unsigned len
     if (it == map.end()) {
         if (us->m_IndexSeqIndexes.size() != 1)
             return;
-        it = map.emplace(us, std::unique_ptr<GpuUSorterInstance>(new GpuUSorterInstance())).first;
+        it = map.emplace(us, std::unique_ptr<GpuUSorterInstance>(new GpuUSorterInstance(wl, ds))).first;
     }
     GpuUSorterInstance &inst = *it->second;
-    if (!inst.valid)
+    if (!inst.valid || inst.wordLen != wl || inst.dictSize != ds)
         return;
 
     const unsigned targetIdx = unsigned(us->m_IndexSeqIndexes.size()) - 1u;
@@ -530,10 +572,10 @@ void CudaUSorterAddSeq(const USorter *us, const unsigned char *seq, unsigned len
     }
 
     inst.touchedWords.clear();
-    const unsigned wordCount = len - 2u;
+    const unsigned wordCount = len + 1u - wl;
     for (unsigned i = 0; i < wordCount; ++i) {
-        const unsigned w = encodeAminoWord3(seq + i);
-        if (w < kAminoDictSize) {
+        const unsigned w = encodeUSorterWord(seq + i, wl);
+        if (w < ds) {
             if (inst.encodeScratch[w]++ == 0)
                 inst.touchedWords.push_back(std::uint16_t(w));
         }
@@ -556,9 +598,8 @@ bool CudaUSorterCountAndExtractBatch(
     const unsigned *&outCandCountsPtr,
     const USorterGpuCand *&outCandsPtr)
 {
-    if (!CudaUSorterActive() || !us || !queryCount || !baseIndexSize)
-        return false;
-    if (us->m_WordLength != 3 || us->m_DictSize != kAminoDictSize)
+    unsigned wl = 0, ds = 0;
+    if (!CudaUSorterActive() || !supportedUSorterConfig(us, wl, ds) || !queryCount || !baseIndexSize)
         return false;
 
     std::lock_guard<std::mutex> lock(registryMutex());
@@ -567,7 +608,8 @@ bool CudaUSorterCountAndExtractBatch(
     if (it == map.end() || !it->second->valid)
         return false;
     GpuUSorterInstance &inst = *it->second;
-    if (inst.hostTargetCount != baseIndexSize || us->m_IndexSeqIndexes.size() != baseIndexSize)
+    if (inst.wordLen != wl || inst.dictSize != ds ||
+        inst.hostTargetCount != baseIndexSize || us->m_IndexSeqIndexes.size() != baseIndexSize)
         return false;
 
     try {
@@ -623,9 +665,8 @@ bool CudaUSorterCountBatch(
     unsigned baseIndexSize,
     std::vector<std::uint32_t> &outCounts)
 {
-    if (!CudaUSorterActive() || !us || !queryCount || !baseIndexSize)
-        return false;
-    if (us->m_WordLength != 3 || us->m_DictSize != kAminoDictSize)
+    unsigned wl = 0, ds = 0;
+    if (!CudaUSorterActive() || !supportedUSorterConfig(us, wl, ds) || !queryCount || !baseIndexSize)
         return false;
 
     std::lock_guard<std::mutex> lock(registryMutex());
@@ -634,7 +675,8 @@ bool CudaUSorterCountBatch(
     if (it == map.end() || !it->second->valid)
         return false;
     GpuUSorterInstance &inst = *it->second;
-    if (inst.hostTargetCount != baseIndexSize || us->m_IndexSeqIndexes.size() != baseIndexSize)
+    if (inst.wordLen != wl || inst.dictSize != ds ||
+        inst.hostTargetCount != baseIndexSize || us->m_IndexSeqIndexes.size() != baseIndexSize)
         return false;
 
     try {
@@ -661,7 +703,7 @@ bool CudaUSorterSearchSingle(
     unsigned limit)
 {
     const unsigned indexSize = unsigned(us.m_IndexSeqIndexes.size());
-    if (indexSize < 2048 || limit == 0 || len < 3 || !CudaUSorterActive())
+    if (indexSize < 2048 || limit == 0 || len < us.m_WordLength || !CudaUSorterActive())
         return false;
 
     const std::uint32_t *uPtr = nullptr;

@@ -135,6 +135,8 @@ struct Workspace {
     DeviceBuffer<Result> results;
     DeviceBuffer<Entry> entries;
     DeviceBuffer<char> paths;
+    Model hostModel{};
+    bool hasHostModel=false;
     SeqTableCache seqCache;
 
     PinnedStaging<Result> hResults;
@@ -150,6 +152,7 @@ struct Workspace {
         expTable.upload(lut.data(),lut.size());
     }
     void releaseScratch() {
+        model.clear();hasHostModel=false;
         seq.clear();edges.clear();matrix.clear();boundary.clear();
         rows.clear();used.clear();jobs.clear();results.clear();
         entries.clear();paths.clear();seqCache.clear();
@@ -210,6 +213,22 @@ Model getModel()
     Model p{tSM,tSI,tSJ,tMM,tMI,tMJ,tIM,tII,tJM,tJJ,MIN_SPARSE_SCORE,{},{}};
     memcpy(p.ins,InsScore,sizeof(p.ins)); memcpy(p.match,MatchScore,sizeof(p.match));
     return p;
+}
+const Model &syncModel(Workspace &ws)
+{
+    const Model cur=getModel();
+    if (!ws.model.ptr || !ws.hasHostModel || memcmp(&ws.hostModel,&cur,sizeof(Model))!=0) {
+        ws.model.upload(&cur,1);
+        ws.hostModel=cur;
+        ws.hasHostModel=true;
+        ws.seqCache.clear();
+    }
+    return ws.hostModel;
+}
+bool cudaGuardedPolicy()
+{
+    return optset_super5 && g_Alpha==ALPHA_Amino && !optset_hmmin &&
+        (!optset_perturb || opt_perturb==0);
 }
 void makeEdges(const ResidueSpan &s,const Model &p,Edge *out)
 {
@@ -325,23 +344,22 @@ const SeqTableCache *ensureSeqTableCache(Workspace &ws,const vector<const Sequen
 {
     if (input.size()<64) return nullptr;
     auto &sc=ws.seqCache;
-    if (sc.dataPtr==input.data() && sc.count==input.size() &&
-        sc.firstSeq==input.front() && sc.lastSeq==input.back() &&
-        sc.seq.ptr && sc.edges.ptr)
-        return &sc;
-    size_t total=0;
-    vector<int> offs(input.size());
-    for (size_t i=0;i<input.size();++i) {
-        const unsigned len=input[i]->GetLength();
-        if (!len || total+len>size_t(INT_MAX)) return nullptr;
-        offs[i]=int(total);
-        total+=len;
-    }
     try {
         if (contextWarmup().valid()) check(contextWarmup().get());
         ws.initExp();
-        const Model p=getModel();
-        if (!ws.model.ptr) ws.model.upload(&p,1);
+        const Model &p=syncModel(ws);
+        if (sc.dataPtr==input.data() && sc.count==input.size() &&
+            sc.firstSeq==input.front() && sc.lastSeq==input.back() &&
+            sc.seq.ptr && sc.edges.ptr)
+            return &sc;
+        size_t total=0;
+        vector<int> offs(input.size());
+        for (size_t i=0;i<input.size();++i) {
+            const unsigned len=input[i]->GetLength();
+            if (!len || total+len>size_t(INT_MAX)) return nullptr;
+            offs[i]=int(total);
+            total+=len;
+        }
         vector<byte> lettersHost(total);
         vector<Edge> edgesHost(total);
         const int nSeq=int(input.size());
@@ -423,9 +441,8 @@ void run(const vector<ResidueSpan> &seqs,const vector<IdPair> &pairs,vector<byte
         Workspace &ws=workspace();
         if (contextWarmup().valid()) check(contextWarmup().get());
         ws.initExp();
-        if (!ws.model.ptr) {const Model p=getModel();ws.model.upload(&p,1);}
+        const Model &p=syncModel(ws);
         if (!preloaded) {
-            const Model p=getModel();
             vector<byte> lettersHost(letters);vector<Edge> edges(letters);
             const int nSeqs=int(seqs.size());
             const int nThreads=int(max(1u,GetRequestedThreadCount()));
@@ -606,8 +623,8 @@ void WarmCudaInput()
 }
 bool CudaProfileEnabled()
 {
-    return opt(gpu) && !omp_in_parallel() && (optset_align || optset_super5) && g_Alpha==ALPHA_Amino && !Mega::m_Loaded && !optset_hmmin &&
-        (!optset_perturb || opt_perturb==0) && !opt(stratified) && !opt(diversified) && !optset_replicates;
+    return opt(gpu) && !omp_in_parallel() && (optset_align || optset_super5) &&
+        (g_Alpha==ALPHA_Amino || g_Alpha==ALPHA_Nucleo) && !Mega::m_Loaded;
 }
 void CudaReleaseSeqCache()
 {
@@ -679,7 +696,7 @@ void CudaMpcPosteriors(MPCFlat &m,vector<byte> &done)
         retained.model=&m;
         retained.skipHostDownload=(m.GetSeqCount()>192);
     }
-    run(seqs,pairs,done,optset_super5,false,true,&retained,[&](unsigned index,const Job &j,const Result &r,const unsigned *rows,const Entry *entries,const char *) {
+    run(seqs,pairs,done,cudaGuardedPolicy(),false,true,&retained,[&](unsigned index,const Job &j,const Result &r,const unsigned *rows,const Entry *entries,const char *) {
         const auto p=pairs[index];
         auto &out=m.GetSparsePost(index);
         if (rows) assignSparse(out,j,r,rows,entries);
@@ -703,7 +720,7 @@ void CudaProfilePosteriors(const MultiSequence &a,const MultiSequence &b,
     for (unsigned j=0;j<b.GetSeqCount();++j) seqs.push_back(globalSeq(b.GetLabelStr(j)));
     for (unsigned i=0;i<rows.size();++i) pairs.push_back({rows[i],split+cols[i]});
     scores.assign(rows.size(),0);
-    run(seqs,pairs,done,optset_super5,false,true,nullptr,[&](unsigned index,const Job &j,const Result &r,const unsigned *offsets,const Entry *entries,const char *) {
+    run(seqs,pairs,done,cudaGuardedPolicy(),false,true,nullptr,[&](unsigned index,const Job &j,const Result &r,const unsigned *offsets,const Entry *entries,const char *) {
         std::unique_ptr<MySparseMx> out(new MySparseMx);
         assignSparse(*out,j,r,offsets,entries);
         scores[index]=r.score/min(j.nx,j.ny);posts[index]=out.release();

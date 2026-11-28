@@ -20,6 +20,7 @@
 namespace {
 
 constexpr unsigned kAminoWords = 8000;
+constexpr unsigned kNucleoWords = 65536;
 
 inline unsigned encodeAmino3(const byte *chars)
 {
@@ -31,6 +32,33 @@ inline unsigned encodeAmino3(const byte *chars)
     return l0 * 400u + l1 * 20u + l2;
 }
 
+inline unsigned encodeNucleo8(const byte *chars)
+{
+    unsigned word = 0u;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        const unsigned l = g_CharToLetter[char(chars[i])];
+        if (l >= 4u)
+            return UINT_MAX;
+        word = (word << 2) | l;
+    }
+    return word;
+}
+
+inline bool supportedClustUSorter(const USorter &us, unsigned &wordLen, unsigned &dictSize)
+{
+    if (g_Alpha == ALPHA_Amino && us.m_WordLength == 3u && us.m_DictSize == kAminoWords) {
+        wordLen = 3u;
+        dictSize = kAminoWords;
+        return true;
+    }
+    if (g_Alpha == ALPHA_Nucleo && us.m_WordLength == 8u && us.m_DictSize == kNucleoWords) {
+        wordLen = 8u;
+        dictSize = kNucleoWords;
+        return true;
+    }
+    return false;
+}
+
 struct CompactSeqWords {
     std::vector<std::uint16_t> words;
     std::vector<std::uint16_t> mults;
@@ -39,26 +67,28 @@ struct CompactSeqWords {
 void encodeDistinctWords(
     const byte *seq,
     unsigned len,
-    std::vector<std::uint16_t> &scratch8000,
+    unsigned wordLen,
+    unsigned dictSize,
+    std::vector<std::uint16_t> &scratch,
     CompactSeqWords &out)
 {
     out.words.clear();
     out.mults.clear();
-    if (len < 3)
+    if (len < wordLen)
         return;
-    const unsigned wc = len - 2u;
+    const unsigned wc = len + 1u - wordLen;
     for (unsigned i = 0; i < wc; ++i) {
-        const unsigned w = encodeAmino3(seq + i);
-        if (w < kAminoWords) {
-            if (scratch8000[w]++ == 0)
+        const unsigned w = (wordLen == 3u) ? encodeAmino3(seq + i) : encodeNucleo8(seq + i);
+        if (w < dictSize) {
+            if (scratch[w]++ == 0)
                 out.words.push_back(std::uint16_t(w));
         }
     }
     out.mults.resize(out.words.size());
     for (std::size_t k = 0; k < out.words.size(); ++k) {
         const std::uint16_t w = out.words[k];
-        out.mults[k] = scratch8000[w];
-        scratch8000[w] = 0;
+        out.mults[k] = scratch[w];
+        scratch[w] = 0;
     }
 }
 
@@ -205,6 +235,7 @@ unsigned rankFallbackWithAdded(
 void computeIntraBatchCounts(
     unsigned count,
     const unsigned *queryLens,
+    unsigned wordLen,
     const std::vector<CompactSeqWords> &batchWords,
     std::vector<std::vector<std::pair<unsigned, std::uint16_t>>> &wordPostings,
     std::vector<std::uint16_t> &touchedBatchWords,
@@ -214,7 +245,7 @@ void computeIntraBatchCounts(
     intraCounts.assign(std::size_t(count) * count, 0u);
     touchedBatchWords.clear();
     for (unsigned i = 0; i < count; ++i) {
-        if (queryLens[i] < 3)
+        if (queryLens[i] < wordLen)
             continue;
         const auto &bw = batchWords[i];
         for (std::size_t t = 0; t < bw.words.size(); ++t) {
@@ -226,7 +257,7 @@ void computeIntraBatchCounts(
     }
 #pragma omp parallel for num_threads(threads) schedule(static) if(count >= 32 && threads > 1)
     for (int j = 1; j < int(count); ++j) {
-        if (queryLens[j] < 3)
+        if (queryLens[j] < wordLen)
             continue;
         std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
         const auto &qw = batchWords[j];
@@ -297,13 +328,17 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     if ((inputSeqCount < 64 && !forced) || inputSeqCount == 0 || maxRejects == 0)
         return false;
 
+    unsigned wordLen = 0, dictSize = 0;
+    if (!supportedClustUSorter(U.m_US, wordLen, dictSize))
+        return false;
+
     const unsigned requestedThreads = std::max(1u, GetRequestedThreadCount());
     std::vector<const Sequence *> seqs(inputSeqCount);
     unsigned longest = 0;
     for (unsigned i = 0; i < inputSeqCount; ++i) {
         seqs[i] = &GetGlobalInputSeqByLabel(U.m_InputSeqs->GetLabelStr(i));
         const unsigned len = seqs[i]->GetLength();
-        if (len == 0)
+        if (len == 0 || len > 65535u)
             return false;
         longest = std::max(longest, len);
     }
@@ -343,7 +378,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
 
     constexpr unsigned kBatchSize = 128;
     std::vector<CompactSeqWords> batchWords(kBatchSize);
-    std::vector<std::vector<std::uint16_t>> threadScratch(requestedThreads, std::vector<std::uint16_t>(kAminoWords, 0));
+    std::vector<std::vector<std::uint16_t>> threadScratch(requestedThreads, std::vector<std::uint16_t>(dictSize, 0));
     std::vector<std::vector<unsigned>> threadOrder(requestedThreads);
     std::vector<std::vector<USorterGpuCand>> threadCandScratch(requestedThreads);
     std::vector<std::vector<std::uint32_t>> threadMergedScratch(requestedThreads);
@@ -354,7 +389,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     std::vector<std::vector<unsigned>> initTried(kBatchSize);
     std::vector<unsigned> initMinU(kBatchSize, 1u);
 
-    std::vector<std::vector<std::pair<unsigned, std::uint16_t>>> wordPostings(kAminoWords);
+    std::vector<std::vector<std::pair<unsigned, std::uint16_t>>> wordPostings(dictSize);
     std::vector<std::uint16_t> touchedBatchWords;
     touchedBatchWords.reserve(8000);
 
@@ -397,7 +432,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
 #pragma omp parallel for num_threads(requestedThreads) schedule(static) if(count >= 16 && requestedThreads > 1)
         for (int j = 0; j < int(count); ++j) {
             const int tid = omp_get_thread_num();
-            encodeDistinctWords(queryPtrs[j], queryLens[j], threadScratch[tid], batchWords[j]);
+            encodeDistinctWords(queryPtrs[j], queryLens[j], wordLen, dictSize, threadScratch[tid], batchWords[j]);
         }
 
         const std::uint32_t *baseUPtr = nullptr;
@@ -429,7 +464,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
             const int tid = omp_get_thread_num();
             initTried[j].clear();
             initMinU[j] = 1u;
-            if (queryLens[j] >= 3 && baseUSIndexSize > 0) {
+            if (queryLens[j] >= wordLen && baseUSIndexSize > 0) {
                 if (countedOnGpu) {
                     if (!tryRankFastFromExtracted(
                             U.m_US, baseUSIndexSize,
@@ -461,7 +496,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
             }
         }
 
-        computeIntraBatchCounts(count, queryLens.data(), batchWords,
+        computeIntraBatchCounts(count, queryLens.data(), wordLen, batchWords,
             wordPostings, touchedBatchWords, requestedThreads, intraCounts);
 
         gpuPairs.clear();
@@ -474,14 +509,14 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                 if (pairLookup.emplace(key, unsigned(gpuPairs.size())).second)
                     gpuPairs.emplace_back(q, target);
             }
-            if (j > 0 && queryLens[j] >= 3) {
+            if (j > 0 && queryLens[j] >= wordLen) {
                 const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
                 const unsigned minReq = std::max(1u, initMinU[j]);
                 unsigned nCand = 0;
                 const unsigned cap = std::min(maxRejects, 16u);
                 for (unsigned i = 0; i < j; ++i) {
                     const std::uint32_t c = row[i];
-                    if (c < minReq || queryLens[i] < 3)
+                    if (c < minReq || queryLens[i] < wordLen)
                         continue;
                     if (nCand < cap) {
                         topIntra[nCand++] = {c, i};
@@ -538,7 +573,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
             const unsigned curUSIndexSize = unsigned(U.m_US.m_IndexSeqIndexes.size());
             asserta(curUSIndexSize == baseUSIndexSize + addedLocalIndices.size());
 
-            if (len < 3 || curUSIndexSize == 0) {
+            if (len < wordLen || curUSIndexSize == 0) {
                 ranked.clear();
             } else if (addedLocalIndices.empty()) {
                 ranked = initTried[j];
@@ -670,12 +705,16 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
     if ((inputSeqCount < 64 && !forced) || inputSeqCount == 0)
         return false;
 
+    unsigned wordLen = 0, dictSize = 0;
+    if (!supportedClustUSorter(EC.m_US, wordLen, dictSize))
+        return false;
+
     const unsigned threadCount = std::max(1u, GetRequestedThreadCount());
     std::vector<const Sequence *> seqs(inputSeqCount);
     unsigned longest = 0;
     for (unsigned i = 0; i < inputSeqCount; ++i) {
         seqs[i] = GetSequenceByGlobalLabel(EC.m_InputSeqs->GetLabelStr(i));
-        if (!seqs[i] || seqs[i]->GetLength() == 0)
+        if (!seqs[i] || seqs[i]->GetLength() == 0 || seqs[i]->GetLength() > 65535u)
             return false;
         longest = std::max(longest, seqs[i]->GetLength());
     }
@@ -721,7 +760,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
 
     constexpr unsigned kMaxBatch = 128;
     std::vector<CompactSeqWords> batchWords(kMaxBatch);
-    std::vector<std::vector<std::uint16_t>> threadScratch(threadCount, std::vector<std::uint16_t>(kAminoWords, 0));
+    std::vector<std::vector<std::uint16_t>> threadScratch(threadCount, std::vector<std::uint16_t>(dictSize, 0));
     std::vector<std::vector<unsigned>> threadOrder(threadCount);
     std::vector<std::vector<USorterGpuCand>> threadCandScratch(threadCount);
     std::vector<std::vector<std::uint32_t>> threadMergedScratch(threadCount);
@@ -732,7 +771,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
     std::vector<std::vector<unsigned>> topLists(kMaxBatch);
     std::vector<unsigned> initMinU(kMaxBatch, 1u);
 
-    std::vector<std::vector<std::pair<unsigned, std::uint16_t>>> wordPostings(kAminoWords);
+    std::vector<std::vector<std::pair<unsigned, std::uint16_t>>> wordPostings(dictSize);
     std::vector<std::uint16_t> touchedBatchWords;
     touchedBatchWords.reserve(8000);
     std::vector<std::uint32_t> intraCounts;
@@ -773,7 +812,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
 #pragma omp parallel for num_threads(threadCount) schedule(static) if(count >= 8 && threadCount > 1)
         for (int j = 0; j < int(count); ++j) {
             const int tid = omp_get_thread_num();
-            encodeDistinctWords(queryPtrs[j], queryLens[j], threadScratch[tid], batchWords[j]);
+            encodeDistinctWords(queryPtrs[j], queryLens[j], wordLen, dictSize, threadScratch[tid], batchWords[j]);
         }
 
         const std::uint32_t *baseUPtr = nullptr;
@@ -805,7 +844,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
             const int tid = omp_get_thread_num();
             topLists[j].clear();
             initMinU[j] = 1u;
-            if (queryLens[j] >= 3 && baseUSIndexSize > 0) {
+            if (queryLens[j] >= wordLen && baseUSIndexSize > 0) {
                 if (countedOnGpu) {
                     if (!tryRankFastFromExtracted(
                             EC.m_US, baseUSIndexSize,
@@ -837,7 +876,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
             }
         }
 
-        computeIntraBatchCounts(count, queryLens.data(), batchWords,
+        computeIntraBatchCounts(count, queryLens.data(), wordLen, batchWords,
             wordPostings, touchedBatchWords, threadCount, intraCounts);
 
         gpuPairs.clear();
@@ -875,14 +914,14 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                     }
                 }
             }
-            if (j > 0 && queryLens[j] >= 3 && (baseUSIndexSize < 64 || topCount == 0)) {
+            if (j > 0 && queryLens[j] >= wordLen && (baseUSIndexSize < 64 || topCount == 0)) {
                 const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
                 const unsigned minReq = std::max(1u, initMinU[j]);
                 unsigned nCand = 0;
                 constexpr unsigned cap = 4u;
                 for (unsigned i = 0; i < j; ++i) {
                     const std::uint32_t c = row[i];
-                    if (c < minReq || queryLens[i] < 3)
+                    if (c < minReq || queryLens[i] < wordLen)
                         continue;
                     if (nCand < cap) {
                         topIntra[nCand++] = {c, i};
@@ -930,7 +969,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
             asserta(curUSIndexSize == baseUSIndexSize + addedLocalIndices.size());
 
             const std::vector<unsigned> *topPtr = &topLists[j];
-            if (queryLens[j] < 3 || curUSIndexSize == 0) {
+            if (queryLens[j] < wordLen || curUSIndexSize == 0) {
                 curTopList.clear();
                 topPtr = &curTopList;
             } else if (!addedLocalIndices.empty()) {
