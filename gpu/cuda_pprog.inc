@@ -577,7 +577,8 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
 bool CudaCalcEADistMx(const MultiSequence &sequences,
     const std::vector<unsigned> &seqIndexes1,
     const std::vector<unsigned> &seqIndexes2,
-    std::vector<std::vector<float>> &distMx)
+    std::vector<std::vector<float>> &distMx,
+    bool multiDomNorm, unsigned medSeqLen, bool tightMultiDom)
 {
     const unsigned pairCount = unsigned(seqIndexes1.size());
     if (pairCount < 8 || !CudaProfileEnabled())
@@ -613,8 +614,11 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     for (unsigned p = 0; p < pairCount; ++p) {
         if (done[p]) {
             const unsigned i = seqIndexes1[p], j = seqIndexes2[p];
-            distMx[i][j] = distMx[j][i] = scores[p];
-            sumEA += scores[p];
+            float ea = scores[p];
+            if (multiDomNorm)
+                ea = RescaleMultiDomEA(ea, seqs[i].len, seqs[j].len, medSeqLen, tightMultiDom);
+            distMx[i][j] = distMx[j][i] = ea;
+            sumEA += ea;
             ++completed;
         } else {
             misses.push_back(p);
@@ -636,8 +640,11 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
         for (std::size_t m = 0; m < misses.size(); ++m) {
             const unsigned p = misses[m];
             const unsigned i = seqIndexes1[p], j = seqIndexes2[p];
-            distMx[i][j] = distMx[j][i] = missScores[m];
-            sumEA += missScores[m];
+            float ea = missScores[m];
+            if (multiDomNorm)
+                ea = RescaleMultiDomEA(ea, seqs[i].len, seqs[j].len, medSeqLen, tightMultiDom);
+            distMx[i][j] = distMx[j][i] = ea;
+            sumEA += ea;
             ++completed;
         }
     }

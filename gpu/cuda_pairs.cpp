@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include "muscle.h"
 #include "mega.h"
+#include "eacluster.h"
 #include "hmmrolling.h"
 #include "cuda_pairs.h"
 #include "cuda_pair_types.h"

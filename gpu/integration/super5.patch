@@ -9,7 +9,7 @@
  #include "sequence.h"
  #include "multisequence.h"
  #include "usorter.h"
-@@ -350,6 +353,8 @@ void Super5::ValidateVecs() const
+@@ -463,6 +466,8 @@ void Super5::ValidateVecs() const
  
  void Super5::AlignMembers()
  	{
@@ -18,7 +18,7 @@
  	const uint MemberCount = SIZE(m_MemberGSIs);
  	const uint GSICount = GetGSICount();
  	asserta(SIZE(m_MemberCentroidGSIs) == MemberCount);
-@@ -427,7 +432,10 @@ void Super5::AlignDupes()
+@@ -540,7 +545,10 @@ void Super5::AlignDupes()
  		m_ExtendedMSA->AddSequence(AlignedDupe, true);
  		}
  	ProgressLog(" done.\n");
@@ -30,7 +30,7 @@
  	}
  
  void Super5::GetLabelToAlnSeqIndex(const MultiSequence &Aln,
-@@ -502,6 +510,33 @@ void Super5::GetLabelsInGuideTreeOrder(vector<string> &Labels) const
+@@ -615,6 +623,33 @@ void Super5::GetLabelsInGuideTreeOrder(vector<string> &Labels) const
  void Super5::SortMSA_ByGuideTree(MultiSequence &Aln)
  	{
  	const uint SeqCount = m_InputSeqs->GetSeqCount();
@@ -64,7 +64,7 @@
  
  	map<string, uint> LabelToMSASeqIndex;
  	GetLabelToAlnSeqIndex(Aln, LabelToMSASeqIndex);
-@@ -530,6 +565,30 @@ void Super5::SortMSA_ByGuideTree(MultiSequence &Aln)
+@@ -643,6 +678,30 @@ void Super5::SortMSA_ByGuideTree(MultiSequence &Aln)
  void Super5::SortMSA_ByInputOrder(MultiSequence &Aln)
  	{
  	const uint SeqCount = m_InputSeqs->GetSeqCount();
@@ -95,14 +95,10 @@
  	map<string, uint> LabelToMSASeqIndex;
  	GetLabelToAlnSeqIndex(Aln, LabelToMSASeqIndex);
  
-@@ -608,10 +667,20 @@ void cmd_super5()
+@@ -720,10 +779,20 @@ void cmd_super5()
  		MakeReplicateFileName(OutputPattern, TP_ACB, PerturbSeed, FileName_ACB);
  		MakeReplicateFileName(OutputPattern, TP_BCA, PerturbSeed, FileName_BCA);
  
--		S5.m_FinalMSA_None.WriteMFA(FileName_None);
--		S5.m_FinalMSA_ABC.WriteMFA(FileName_ABC);
--		S5.m_FinalMSA_ACB.WriteMFA(FileName_ACB);
--		S5.m_FinalMSA_BCA.WriteMFA(FileName_BCA);
 +		if (g_UseCudaBackend)
 +			{
 +			CudaWriteMFAFileFast(S5.m_FinalMSA_None, FileName_None);
@@ -112,23 +108,21 @@
 +			}
 +		else
 +			{
-+			S5.m_FinalMSA_None.WriteMFA(FileName_None);
-+			S5.m_FinalMSA_ABC.WriteMFA(FileName_ABC);
-+			S5.m_FinalMSA_ACB.WriteMFA(FileName_ACB);
-+			S5.m_FinalMSA_BCA.WriteMFA(FileName_BCA);
+ 		S5.m_FinalMSA_None.WriteMFA(FileName_None);
+ 		S5.m_FinalMSA_ABC.WriteMFA(FileName_ABC);
+ 		S5.m_FinalMSA_ACB.WriteMFA(FileName_ACB);
+ 		S5.m_FinalMSA_BCA.WriteMFA(FileName_BCA);
 +			}
  		}
  	else
  		{
-@@ -625,7 +694,10 @@ void cmd_super5()
+@@ -737,6 +806,9 @@ void cmd_super5()
  		else
  			MakeReplicateFileName(OutputPattern, Perm, PerturbSeed, OutputFileName);
  
--		S5.m_FinalMSA->WriteMFA(OutputFileName);
 +		if (g_UseCudaBackend)
 +			CudaWriteMFAFileFast(*S5.m_FinalMSA, OutputFileName);
 +		else
-+			S5.m_FinalMSA->WriteMFA(OutputFileName);
+ 		S5.m_FinalMSA->WriteMFA(OutputFileName);
  		}
  
- 	if (S5.m_FinalMSA != 0)

@@ -58,7 +58,8 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
 bool CudaCalcEADistMx(const MultiSequence &sequences,
     const std::vector<unsigned> &seqIndexes1,
     const std::vector<unsigned> &seqIndexes2,
-    std::vector<std::vector<float>> &distMx);
+    std::vector<std::vector<float>> &distMx,
+    bool multiDomNorm = false, unsigned medSeqLen = 0, bool tightMultiDom = false);
 
 void CudaNotePreparedRowPosts(const MPCFlat *m, bool ready);
 bool CudaHasPreparedRowPosts(const MPCFlat *m);

@@ -8,7 +8,7 @@
  #include <queue>
  
  void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
-@@ -48,6 +50,8 @@
+@@ -48,6 +50,8 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
  	asserta(InputSeqCount > 0);
  	m_SeqIndexToCentroidIndex.clear();
  	m_SeqIndexToCentroidIndex.resize(InputSeqCount, UINT_MAX);

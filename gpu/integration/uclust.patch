@@ -9,7 +9,7 @@
  #include <memory>
  #ifdef __linux__
  #include <sys/mman.h>
-@@ -301,6 +303,8 @@
+@@ -344,6 +346,8 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA)
  #endif
  	vector<uint> Order;
  	InputSeqs.GetLengthOrder(Order);

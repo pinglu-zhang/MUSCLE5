@@ -716,7 +716,7 @@ bool CudaUSorterSearchSingle(
 
     topSeqIndexes.clear();
     topWordCounts.clear();
-    if (maxUPtr[0] > 0) {
+    if (maxUPtr[0] > 1u) {
         const unsigned count = std::min(indexSize, limit);
         const unsigned cc = candCntPtr[0];
         bool fastDone = false;
