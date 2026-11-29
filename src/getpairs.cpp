@@ -36,8 +36,8 @@ void GetPairs(uint Count1, uint Count2, uint TargetPairCount,
 	Indexes1.clear();
 	Indexes2.clear();
 
-	uint AllPairCount = Count1*Count2;
-	if (TargetPairCount == UINT_MAX || AllPairCount < TargetPairCount*3/2)
+	const uint64 AllPairCount = uint64(Count1) * uint64(Count2);
+	if (TargetPairCount == UINT_MAX || AllPairCount < uint64(TargetPairCount) * 3 / 2)
 		{
 		GetAllPairs(Count1, Count2, Indexes1, Indexes2);
 		return;

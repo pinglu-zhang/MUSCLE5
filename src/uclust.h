@@ -9,6 +9,9 @@ class UClust
 public:
 	MultiSequence *m_InputSeqs = 0;
 	float m_MinEA = 0.99f;
+	bool m_LenGuard = false;
+	bool m_TightLenGuard = false;
+	uint m_MedSeqLen = 0;
 	USorter m_US;
 	
 	vector<uint> m_CentroidSeqIndexes;

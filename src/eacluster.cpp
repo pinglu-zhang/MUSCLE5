@@ -120,6 +120,36 @@ uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 	vector<uint> TopSeqIndexes;
 	vector<uint> TopWordCounts;
 	m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
+	if (m_MultiDomNorm && SIZE(TopSeqIndexes) > 20)
+		{
+		auto IsIncomp = [&](uint TargetIdx)
+			{
+			const uint LY = m_InputSeqs->GetSequence(TargetIdx)->GetLength();
+			const uint MinL = min(L, LY);
+			const uint MaxL = max(L, LY);
+			return IsMultiDomPairIncomp(L, LY, m_MedSeqLen, m_TightMultiDom) &&
+			  float(MinL) <= MinEA * float(MaxL);
+			};
+		uint IncompTop = 0;
+		for (uint i = 0; i <= 20; ++i)
+			if (IsIncomp(TopSeqIndexes[i]))
+				++IncompTop;
+		if (IncompTop >= 16)
+			{
+			uint OutCount = 0;
+			const uint RawCount = SIZE(TopSeqIndexes);
+			for (uint i = 0; i < RawCount; ++i)
+				{
+				if (IsIncomp(TopSeqIndexes[i]))
+					continue;
+				TopSeqIndexes[OutCount] = TopSeqIndexes[i];
+				TopWordCounts[OutCount] = TopWordCounts[i];
+				++OutCount;
+				}
+			TopSeqIndexes.resize(OutCount);
+			TopWordCounts.resize(OutCount);
+			}
+		}
 	const uint TopCount = SIZE(TopSeqIndexes);
 	asserta(SIZE(TopWordCounts) == TopCount);
 	if (TopCount == 0)
@@ -279,13 +309,13 @@ void EACluster::MakeClusterMFAs()
 
 float EACluster::AlignSeqPair(const string &Label1, const string &Label2)
 	{
-	//const Sequence *Seq1 = m_InputSeqs->GetSequence(SeqIndex1);
-	//const Sequence *Seq2 = m_InputSeqs->GetSequence(SeqIndex2);
 	const Sequence *Seq1 = GetSequenceByGlobalLabel(Label1);
 	const Sequence *Seq2 = GetSequenceByGlobalLabel(Label2);
 
 	string Path;
 	float EA = AlignPairFlat(Label1, Label2, Path);
+	if (m_MultiDomNorm)
+		EA = RescaleMultiDomEA(EA, Seq1->GetLength(), Seq2->GetLength(), m_MedSeqLen, m_TightMultiDom);
 	return EA;
 	}
 
@@ -312,8 +342,6 @@ void EACluster::Validate() const
 
 void cmd_eacluster()
 	{
-	//LoadGlobalInputMS(opt(eacluster));
-
 	MultiSequence InputSeqs;
 	LoadInput(InputSeqs);
 
