@@ -1,50 +1,86 @@
-# One Linux executable for the default CPU path and opt-in single-device CUDA.
+# Unified Linux build for MUSCLE5 (default CPU path + opt-in CUDA backend, or CPU_ONLY=1).
 GPU_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 ROOT_DIR := $(abspath $(GPU_DIR)/..)
 SRC_DIR := $(ROOT_DIR)/src
-CUDA_HOME ?= /usr/local/cuda
+
+DETECTED_NVCC := $(shell command -v nvcc 2>/dev/null)
+ifneq ($(strip $(DETECTED_NVCC)),)
+DEFAULT_CUDA_HOME := $(patsubst %/bin/nvcc,%,$(DETECTED_NVCC))
+else
+DEFAULT_CUDA_HOME := /usr/local/cuda
+endif
+
+CUDA_HOME ?= $(DEFAULT_CUDA_HOME)
+NVCC ?= $(CUDA_HOME)/bin/nvcc
 CUDA_ARCH ?= 80
+CPU_ONLY ?= 0
 GIT ?= git
+INSTALL ?= install
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+
 ifeq ($(origin BUILD),undefined)
 BUILD := $(ROOT_DIR)/obj/muscle
 TARGET ?= $(ROOT_DIR)/bin/muscle
 endif
 OBJ := $(abspath $(BUILD))
 HOST := $(OBJ)/host
+HOST_CPU := $(OBJ)/host_cpu
 CLI := $(OBJ)/cli
 DEVICE := $(OBJ)/gpu
 INTEGRATION := $(OBJ)/integration
 TARGET ?= $(OBJ)/muscle
+
 PROJECT_SOURCES := $(shell sed -n 's/.*<ClCompile Include="\([^"]*\.cpp\)".*/\1/p' "$(SRC_DIR)/muscle.vcxproj")
 ifeq ($(strip $(PROJECT_SOURCES)),)
 $(error No host sources found in $(SRC_DIR)/muscle.vcxproj)
 endif
+
+NEEDS_BUILD := $(filter-out clean help,$(or $(MAKECMDGOALS),all))
+ifneq ($(strip $(NEEDS_BUILD)),)
+ifneq ($(CPU_ONLY),1)
+ifeq ($(wildcard $(NVCC)),)
+$(error CUDA compiler not found at '$(NVCC)'. Set CUDA_HOME=/path/to/cuda to build the unified CPU+GPU binary, or run 'make CPU_ONLY=1' for a pure CPU build)
+endif
+endif
+endif
+
 HOST_OBJECTS := $(addprefix $(HOST)/,$(PROJECT_SOURCES:.cpp=.o))
+CPU_OBJECTS := $(addprefix $(HOST_CPU)/,$(PROJECT_SOURCES:.cpp=.o))
 CLI_OBJECTS := $(addprefix $(CLI)/,dispatch.o on_demand.o)
 GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consistency.o cuda_consistency_index.o large_consistency.o large_buildpost.o cuda_usorter.o cuda_clustering.o cuda_pprog.o cuda_transaln.o)
-PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o)
+PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o usage.o)
+
 CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
-CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)
 NVFLAGS := -O3 -lineinfo -std=c++14 -I$(SRC_DIR) -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH) -gencode arch=compute_$(CUDA_ARCH),code=compute_$(CUDA_ARCH)
 
-.PHONY: all FORCE
+.PHONY: all clean install help FORCE
 .DELETE_ON_ERROR:
 all: $(TARGET)
+
+ifeq ($(CPU_ONLY),1)
+CPPFLAGS += -I$(SRC_DIR)
+
+$(TARGET): $(CPU_OBJECTS)
+	@mkdir -p "$(dir $@)"
+	$(CXX) $(CXXFLAGS) $(CPU_OBJECTS) -ldl -lrt -pthread -o $@
+
+$(HOST_CPU)/myutils.o: private CPPFLAGS := -I$(OBJ) $(CPPFLAGS)
+$(HOST_CPU)/myutils.o: $(SRC_DIR)/myutils.cpp $(OBJ)/gitver.txt | $(HOST_CPU)
+	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
+
+$(HOST_CPU)/%.o: $(SRC_DIR)/%.cpp | $(HOST_CPU)
+	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
+
+-include $(CPU_OBJECTS:.o=.d)
+else
+CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)
 
 $(TARGET): $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) $(GPU_DIR)/on_demand.ld
 	@mkdir -p "$(dir $@)"
 	$(CXX) $(CXXFLAGS) $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) -Wl,-T,$(GPU_DIR)/on_demand.ld -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib -lcudart_static -ldl -lrt -pthread -o $@
 
-$(OBJ) $(HOST) $(CLI) $(DEVICE) $(INTEGRATION):
-	mkdir -p "$@"
-
-FORCE:
-$(OBJ)/gitver.txt: FORCE | $(OBJ)
-	@printf '"%s"\n' "$(shell $(GIT) -C "$(ROOT_DIR)" rev-parse --short HEAD 2>/dev/null)" > "$@.tmp"
-	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
-
-# Only these three private copies need hooks inside a CPU loop. A changed
-# hunk fails the GPU build without writing to the source checkout.
+# Apply strict zero-fuzz integration patches into private build-tree copies.
 $(INTEGRATION)/%.cpp: $(SRC_DIR)/%.cpp $(GPU_DIR)/integration/%.patch | $(INTEGRATION)
 	sed 's/\r$$//' "$<" > "$@.tmp"
 	sed 's/\r$$//' "$(word 2,$^)" > "$@.patch.tmp"
@@ -80,6 +116,36 @@ $(DEVICE)/cuda_pairs.o: private CPPFLAGS += -I$(CUDA_HOME)/include
 $(DEVICE)/%.o: $(GPU_DIR)/%.cpp | $(DEVICE)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
 $(DEVICE)/%.o: $(GPU_DIR)/%.cu | $(DEVICE)
-	$(CUDA_HOME)/bin/nvcc $(NVFLAGS) -MMD -MP -c "$<" -o "$@"
+	$(NVCC) $(NVFLAGS) -MMD -MP -c "$<" -o "$@"
 
 -include $(HOST_OBJECTS:.o=.d) $(CLI_OBJECTS:.o=.d) $(GPU_OBJECTS:.o=.d)
+endif
+
+$(OBJ) $(HOST) $(HOST_CPU) $(CLI) $(DEVICE) $(INTEGRATION):
+	mkdir -p "$@"
+
+FORCE:
+$(OBJ)/gitver.txt: FORCE | $(OBJ)
+	@printf '"%s"\n' "$(or $(shell $(GIT) -C "$(ROOT_DIR)" rev-parse --short HEAD 2>/dev/null),release)" > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
+
+install: $(TARGET)
+	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
+	$(INSTALL) -m 0755 "$(TARGET)" "$(DESTDIR)$(BINDIR)/$(notdir $(TARGET))"
+
+clean:
+	rm -rf "$(OBJ)" "$(TARGET)"
+
+help:
+	@echo "Targets:"
+	@echo "  all       Build $(TARGET) (default: unified CPU + CUDA executable)"
+	@echo "  install   Install executable to \$$(DESTDIR)\$$(BINDIR) (PREFIX=$(PREFIX))"
+	@echo "  clean     Remove build directory ($(OBJ)) and $(TARGET)"
+	@echo "  help      Show this help message"
+	@echo ""
+	@echo "Variables:"
+	@echo "  CUDA_HOME=/path/to/cuda  CUDA Toolkit root (current: $(CUDA_HOME))"
+	@echo "  CUDA_ARCH=80             Target SM architecture (current: $(CUDA_ARCH))"
+	@echo "  CPU_ONLY=1               Build pure CPU executable without CUDA Toolkit"
+	@echo "  PREFIX=/usr/local        Installation prefix"
+	@echo "  DESTDIR=                 Optional staging root for packaging"

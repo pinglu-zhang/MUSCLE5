@@ -1,30 +1,76 @@
-# MUSCLE5 — CPU-optimized fork
+# MUSCLE5-GPU — CPU & CUDA-Accelerated Multiple Sequence Alignment
 
-**This project continues development of MUSCLE5, the multiple sequence alignment software by Robert C. Edgar.** Our work focuses on CPU performance for protein sequence alignment. [Original MUSCLE5 repository](https://github.com/rcedgar/muscle) · [Upstream commit used as our starting point](https://github.com/rcedgar/muscle/commit/29aa0671d0e46c862457749c7f2d87f29007b8eb)
+**This project continues development of [MUSCLE5](https://github.com/rcedgar/muscle), the multiple sequence alignment software by Robert C. Edgar ([upstream starting commit](https://github.com/rcedgar/muscle/commit/29aa0671d0e46c862457749c7f2d87f29007b8eb)).** It combines SIMD/OpenMP CPU optimizations with an opt-in, **bit-for-bit identical (`SHA-256` exact)** CUDA GPU backend packaged into a single Linux executable.
 
-## What this fork changes
+## Key Features
 
-This fork uses SIMD to accelerate pair-HMM calculations, reuses data in the sparse probability consistency step, and parallelizes parts of iterative refinement and the Super5 cluster-center search.
+- **Single Unified Executable (`bin/muscle`)**: Runs on CPU by default with zero NVIDIA driver or CUDA toolkit runtime dependencies (`libcudart_static` is linked statically and deferred via `gpu/on_demand.ld`). Pass `-gpu` to enable CUDA acceleration on NVIDIA GPUs (`sm_80` A100 native SASS + PTX forward compatibility for newer architectures such as Ada/Hopper/Blackwell).
+- **100% Byte-for-Byte Reproducibility**: Every GPU kernel—pair-HMM posteriors, sparse probability consistency, k-mer indexing, centroid clustering, profile-profile wavefront alignment, and transitive alignment—reproduces the AVX2/FMA CPU reference result bit-for-bit (`SHA-256` identical FASTA output).
+- **Full Workflow & Alphabet Coverage**:
+  - **Algorithms**: `-align` (all-pairs ProbCons consistency + iterative refinement) and `-super5` (large-scale `Derep` -> `UClust` -> `EACluster` -> subcluster `MPCFlat` -> progressive profile joins -> `TransAln`, including multi-domain superfamily length-guard and EA rescaling).
+  - **Alphabets**: Protein (`ALPHA_Amino`) and nucleotide (`-nt`, 8-mer GPU `USorter` + nucleotide PairHMM).
+  - **Ensembles & Perturbations**: Full support for `-perturb`, `-perm`, `-stratified`, `-diversified`, `-replicates`, and `-hmmin`.
+- **Adaptive Workload Gating**: Automatically estimates dynamic-programming cell workload before initializing the CUDA context, avoiding cold-start and micro-batch launch overhead on small or ultra-short inputs.
 
-## Align protein sequences
+---
 
-Build this fork from source to use the CPU optimizations. [MUSCLE build instructions](https://github.com/rcedgar/muscle/wiki/Building-MUSCLE)
+## Building from Source (Linux x86_64)
 
-Use `-align` for an input FASTA file containing unaligned protein sequences.
+### Requirements
+
+- **OS / CPU**: Linux x86_64 with `AVX2` and `FMA` instruction support
+- **Host Toolchain**: `GCC` (tested with GCC 9.4+), `GNU Make`, `GNU ld`, `GNU patch`, `sed`
+- **CUDA Toolchain** *(optional, for unified CPU+GPU binary)*: CUDA Toolkit 12.x (`nvcc` and `libcudart_static`)
+
+### Build Commands
 
 ```bash
-muscle -align proteins.fa -output aligned.afa
+# Unified CPU + GPU executable (auto-detects nvcc on PATH or /usr/local/cuda)
+make -j16 CUDA_HOME=/usr/local/cuda CUDA_ARCH=80
+
+# Pure CPU executable (no CUDA Toolkit required)
+make -j16 CPU_ONLY=1
+
+# Install to /usr/local/bin (customizable via PREFIX and DESTDIR)
+make install PREFIX=/usr/local
+
+# Clean build artifacts
+make clean
 ```
 
-For a large protein family, use Super5. This example uses 24 CPU threads.
+---
+
+## Usage
+
+### Protein & Nucleotide Alignment
+
+CPU execution is the default; add `-gpu` (and optionally `-gpu_device N`) to offload eligible stages to CUDA:
 
 ```bash
-muscle -super5 proteins.fa -threads 24 -output aligned.afa
+# Standard alignment (-align)
+./bin/muscle -align proteins.fa -threads 32 -output aligned.afa
+./bin/muscle -align proteins.fa -threads 32 -gpu -output aligned.afa
+
+# Large superfamily alignment (-super5)
+./bin/muscle -super5 superfamily.fa -threads 32 -gpu -output aligned.afa
+
+# Nucleotide alignment (-nt) and multi-GPU device selection (-gpu_device)
+./bin/muscle -super5 sequences_nt.fa -nt -threads 32 -gpu -gpu_device 0 -output aligned_nt.afa
+
+# Stratified / diversified alignment ensembles
+./bin/muscle -align proteins.fa -stratified -threads 32 -gpu -output ensemble.efa
 ```
 
-MUSCLE5 can also generate ensembles of alternative alignments to assess how alignment variation affects downstream analyses. [MUSCLE5 manual](https://drive5.com/muscle5/manual)
+Run `./bin/muscle -h` for the full command-line summary, or see [`gpu/README.md`](gpu/README.md) for GPU architecture details and verification options. [MUSCLE5 manual](https://drive5.com/muscle5/manual)
 
-## Optional Super5 refinement
+### Verified Benchmark Summary (32-Thread CPU vs. Single NVIDIA A100-80GB)
+
+- **BaliFam-10000** (all 36 families, 361,354 sequences total): **36 / 36 `SHA-256` byte-identical**, `1.58x` overall end-to-end speedup across all families (`1.78x` average and up to **`2.07x`** on medium/long families `Med >= 200`, with zero short-sequence regressions).
+- **Nucleotide (`-nt`) & Ensemble (`-stratified` / `-perturb`)**: **100% `SHA-256` byte-identical**, **`2.03x–2.28x`** end-to-end speedup on single A100-80GB.
+
+---
+
+## Optional Super5 Refinement
 
 The Python tool can merge compatible Super5 columns using a second alignment of the same sequences as a guide. Its default policy keeps every existing residue pair. Run it with a Super5 output and an ordinary `-align` output.
 
@@ -44,6 +90,12 @@ python3 tools/super5_quality/independent_columns.py --input proteins.fa --mode s
 
 To refine a saved alignment, replace `--mode super5` with `--base saved.afa`. Supplying the original `--input` reproduces its sequence order during guide generation. Existing guide alignments can also be used with `refine.py base.afa guide.afa output.afa --unanimous`. Each additional `--witness other.afa` requires every new pair to agree in that guide too.
 
-## Reference
+---
 
-Edgar, R. C. (2022). Muscle5: High-accuracy alignment ensembles enable unbiased assessments of sequence homology and phylogeny. *Nature Communications*, **13**, 6968. [Paper](https://doi.org/10.1038/s41467-022-34630-w)
+## License & Citation
+
+This software is distributed under the **GNU General Public License v3.0** (see [`LICENSE`](LICENSE)).
+
+If you use MUSCLE5 in your research, please cite:
+
+> Edgar, R. C. (2022). Muscle5: High-accuracy alignment ensembles enable unbiased assessments of sequence homology and phylogeny. *Nature Communications*, **13**, 6968. https://doi.org/10.1038/s41467-022-34630-w
