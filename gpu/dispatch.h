@@ -20,7 +20,7 @@ public:
     CudaCentroidBatch(const vector<const Sequence *> &sequences,
         const vector<unsigned> &order, unsigned first, unsigned count, const Trials &trials)
     {
-        if (!CudaProfileEnabled())
+        if (!CudaDeviceEligible())
             return;
         vector<pair<unsigned, unsigned>> ranked;
         offsets_.reserve(count);

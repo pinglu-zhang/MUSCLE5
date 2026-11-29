@@ -174,21 +174,33 @@ struct TransAlnGpuWorkspace {
 
     void clear()
     {
-        if (d_msaChars) { cudaFree(d_msaChars); d_msaChars = nullptr; capMsaChars = 0; }
-        if (d_freshToMsa) { cudaFree(d_freshToMsa); d_freshToMsa = nullptr; capFresh = 0; }
-        if (d_freshLens) { cudaFree(d_freshLens); d_freshLens = nullptr; }
-        if (d_pwOffsets) { cudaFree(d_pwOffsets); d_pwOffsets = nullptr; capOffsets = 0; }
-        if (d_fOffsets) { cudaFree(d_fOffsets); d_fOffsets = nullptr; }
-        if (d_pwChars) { cudaFree(d_pwChars); d_pwChars = nullptr; capPwChars = 0; }
-        if (d_fChars) { cudaFree(d_fChars); d_fChars = nullptr; capFChars = 0; }
-        if (d_maxInserts) { cudaFree(d_maxInserts); d_maxInserts = nullptr; capCols1 = 0; }
-        if (d_insSlotStart) { cudaFree(d_insSlotStart); d_insSlotStart = nullptr; }
-        if (d_backboneExtCol) { cudaFree(d_backboneExtCol); d_backboneExtCol = nullptr; }
-        if (d_err) { cudaFree(d_err); d_err = nullptr; }
+        auto safeFree = [](void *p) {
+            if (p && cudaFree(p) != cudaSuccess)
+                cudaGetLastError();
+        };
+        auto safeFreeHost = [](void *p) {
+            if (p && cudaFreeHost(p) != cudaSuccess)
+                cudaGetLastError();
+        };
+        if (d_msaChars) { safeFree(d_msaChars); d_msaChars = nullptr; capMsaChars = 0; }
+        if (d_freshToMsa) { safeFree(d_freshToMsa); d_freshToMsa = nullptr; capFresh = 0; }
+        if (d_freshLens) { safeFree(d_freshLens); d_freshLens = nullptr; }
+        if (d_pwOffsets) { safeFree(d_pwOffsets); d_pwOffsets = nullptr; capOffsets = 0; }
+        if (d_fOffsets) { safeFree(d_fOffsets); d_fOffsets = nullptr; }
+        if (d_pwChars) { safeFree(d_pwChars); d_pwChars = nullptr; capPwChars = 0; }
+        if (d_fChars) { safeFree(d_fChars); d_fChars = nullptr; capFChars = 0; }
+        if (d_maxInserts) { safeFree(d_maxInserts); d_maxInserts = nullptr; capCols1 = 0; }
+        if (d_insSlotStart) { safeFree(d_insSlotStart); d_insSlotStart = nullptr; }
+        if (d_backboneExtCol) { safeFree(d_backboneExtCol); d_backboneExtCol = nullptr; }
+        if (d_err) { safeFree(d_err); d_err = nullptr; }
         for (int s = 0; s < 2; ++s) {
-            if (d_slab[s]) { cudaFree(d_slab[s]); d_slab[s] = nullptr; }
-            if (h_pinned[s]) { cudaFreeHost(h_pinned[s]); h_pinned[s] = nullptr; }
-            if (streams[s]) { cudaStreamDestroy(streams[s]); streams[s] = nullptr; }
+            if (d_slab[s]) { safeFree(d_slab[s]); d_slab[s] = nullptr; }
+            if (h_pinned[s]) { safeFreeHost(h_pinned[s]); h_pinned[s] = nullptr; }
+            if (streams[s]) {
+                if (cudaStreamDestroy(streams[s]) != cudaSuccess)
+                    cudaGetLastError();
+                streams[s] = nullptr;
+            }
         }
         capSlab = 0;
         capPinned = 0;
@@ -234,7 +246,8 @@ bool runGpuTransAlnImpl(
     }
 
     try {
-        checkTaCuda(cudaSetDevice(0));
+        checkTaCuda(cudaSetDevice(GetCudaDeviceId()));
+        NoteCudaContextActive();
         auto &ws = taWorkspace();
 
         const std::size_t msaBytes = std::size_t(msaCount) * msaCols;
@@ -545,12 +558,17 @@ bool CudaTransAlnMakeExtendedMSA(TransAln &ta,
     const std::vector<std::string> &pwPaths)
 {
     static thread_local bool inTaVerify = false;
-    if (inTaVerify || !CudaProfileEnabled())
+    if (inTaVerify || !CudaDeviceEligible())
         return false;
 
     const unsigned freshCount = freshSeqs.GetSeqCount();
-    if (freshCount + msa.GetSeqCount() < 64 && getenv("MUSCLE_CUDA_FORCE_CLUST") == nullptr)
-        return false;
+    const unsigned totalRows = freshCount + msa.GetSeqCount();
+    if (!CudaForceGpuKernels()) {
+        const std::uint64_t approxCells = std::uint64_t(totalRows) * msa.GetColCount();
+        const std::uint64_t minCells = CudaContextActive() ? (256ULL * 1024) : (32ULL * 1024 * 1024);
+        if (totalRows < 64 || approxCells < minCells)
+            return false;
+    }
 
     unsigned extCols = 0;
     std::vector<unsigned> maxIns;
@@ -594,7 +612,7 @@ bool CudaTransAlnMakeExtendedMSA(TransAln &ta,
 
 bool CudaSuper5AlignMembers(Super5 &s5)
 {
-    if (!CudaProfileEnabled())
+    if (!CudaDeviceEligible())
         return false;
     const unsigned memberCount = unsigned(s5.m_MemberGSIs.size());
     const unsigned gsiCount = GetGSICount();
@@ -604,8 +622,13 @@ bool CudaSuper5AlignMembers(Super5 &s5)
     asserta(s5.m_GSIToCentroidMSASeqIndex.size() == gsiCount);
     asserta(s5.m_GSIToMemberCentroidPath.size() == gsiCount);
 
-    if (memberCount + centroidCount < 64 && getenv("MUSCLE_CUDA_FORCE_CLUST") == nullptr)
-        return false;
+    const unsigned totalRows = memberCount + centroidCount;
+    if (!CudaForceGpuKernels()) {
+        const std::uint64_t approxCells = std::uint64_t(totalRows) * s5.m_CentroidMSA->GetColCount();
+        const std::uint64_t minCells = CudaContextActive() ? (256ULL * 1024) : (32ULL * 1024 * 1024);
+        if (totalRows < 64 || approxCells < minCells)
+            return false;
+    }
 
     std::vector<unsigned> memberToCentroid(memberCount);
     for (unsigned m = 0; m < memberCount; ++m) {

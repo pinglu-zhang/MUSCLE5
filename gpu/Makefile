@@ -25,7 +25,7 @@ GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consis
 PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o)
 CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
 CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)
-NVFLAGS := -O3 -lineinfo -std=c++14 -I$(SRC_DIR) -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
+NVFLAGS := -O3 -lineinfo -std=c++14 -I$(SRC_DIR) -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH) -gencode arch=compute_$(CUDA_ARCH),code=compute_$(CUDA_ARCH)
 
 .PHONY: all FORCE
 .DELETE_ON_ERROR:
@@ -47,7 +47,8 @@ $(OBJ)/gitver.txt: FORCE | $(OBJ)
 # hunk fails the GPU build without writing to the source checkout.
 $(INTEGRATION)/%.cpp: $(SRC_DIR)/%.cpp $(GPU_DIR)/integration/%.patch | $(INTEGRATION)
 	sed 's/\r$$//' "$<" > "$@.tmp"
-	patch --batch --forward --fuzz=0 --no-backup-if-mismatch --reject-file=- "$@.tmp" "$(word 2,$^)" && mv -f "$@.tmp" "$@"
+	sed 's/\r$$//' "$(word 2,$^)" > "$@.patch.tmp"
+	if patch --batch --forward --fuzz=0 --no-backup-if-mismatch --reject-file=- "$@.tmp" "$@.patch.tmp"; then rm -f "$@.patch.tmp" && mv -f "$@.tmp" "$@"; else rm -f "$@.tmp" "$@.patch.tmp"; exit 1; fi
 
 $(INTEGRATION)/myutils.cpp: $(SRC_DIR)/myutils.cpp | $(INTEGRATION)
 	cp "$<" "$@"

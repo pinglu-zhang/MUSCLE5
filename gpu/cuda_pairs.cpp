@@ -1,5 +1,6 @@
 #include <cuda_runtime_api.h>
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <chrono>
 #include <cstdio>
@@ -26,6 +27,12 @@ static void clearPProgWorkspace();
 
 // The stock CPU option list is separate from the CUDA build's parser.
 extern bool opt_gpu, optused_gpu;
+extern uint opt_gpu_device;
+extern bool optset_gpu_device;
+extern uint opt_replicates;
+extern bool optset_replicates;
+extern string opt_perm;
+extern bool optset_perm;
 
 #if !defined(__GNUC__) || defined(__clang__) || !defined(__AVX2__) || !defined(__FMA__) || !defined(__FAST_MATH__)
 #error "The CUDA protein backend requires the GCC AVX2/FMA fast-math CPU reference build"
@@ -40,6 +47,22 @@ Statistics postStats,centerStats,scoreStats;
 unsigned directPasses=0;
 size_t buildPostCalls=0,buildPostCandidates=0;
 size_t bytesToDevice=0,bytesToHost=0;
+int g_CudaDeviceId=0;
+bool g_CudaDeviceEligible=true;
+std::atomic<bool> g_CudaContextStarted{false};
+std::atomic<bool> g_CudaDeviceValidated{false};
+
+inline void safeCudaFree(void *p) noexcept
+{
+    if (!p) return;
+    if (cudaFree(p)!=cudaSuccess) cudaGetLastError();
+}
+inline void safeCudaFreeHost(void *p) noexcept
+{
+    if (!p) return;
+    if (cudaFreeHost(p)!=cudaSuccess) cudaGetLastError();
+}
+
 std::shared_future<cudaError_t> &contextWarmup()
 {
     static std::shared_future<cudaError_t> ready;
@@ -53,17 +76,30 @@ void check(cudaError_t status)
 {
     if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
+void ensureDeviceSelected()
+{
+    if (!g_CudaDeviceValidated.load(std::memory_order_relaxed)) {
+        int devCount=0;
+        check(cudaGetDeviceCount(&devCount));
+        if (g_CudaDeviceId<0 || g_CudaDeviceId>=devCount)
+            Die("Invalid -gpu_device %d (available CUDA devices: %d)",g_CudaDeviceId,devCount);
+        g_CudaDeviceValidated.store(true,std::memory_order_relaxed);
+    }
+    check(cudaSetDevice(g_CudaDeviceId));
+    g_CudaContextStarted.store(true, std::memory_order_relaxed);
+}
 template<class T> struct DeviceBuffer {
     T *ptr=nullptr;
     size_t capacity=0;
     DeviceBuffer()=default;
     DeviceBuffer(const DeviceBuffer &)=delete;
-    ~DeviceBuffer() {if (ptr) cudaFree(ptr);}
+    ~DeviceBuffer() {if (ptr) safeCudaFree(ptr);}
     void clear() {
-        if (ptr) {cudaFree(ptr);ptr=nullptr;capacity=0;}
+        if (ptr) {safeCudaFree(ptr);ptr=nullptr;capacity=0;}
     }
     void reserve(size_t n) {
         if (n<=capacity) return;
+        ensureDeviceSelected();
         const size_t step=std::min(capacity/2,size_t(256*1024*1024)/sizeof(T));
         n=std::max(n,capacity+step);
         const size_t quantum=std::max(size_t(1),size_t(2*1024*1024)/sizeof(T));
@@ -90,7 +126,7 @@ template<class T> struct PinnedStaging {
     ~PinnedStaging() {clear();}
     void clear() {
         if (!ptr) return;
-        if (pinned) cudaFreeHost(ptr);
+        if (pinned) safeCudaFreeHost(ptr);
         else std::free(ptr);
         ptr=nullptr;capacity=0;pinned=false;
     }
@@ -99,11 +135,13 @@ template<class T> struct PinnedStaging {
         const size_t grow=std::max(n,capacity+capacity/2);
         clear();
         void *p=nullptr;
-        if (grow*sizeof(T)<=32ULL*1024*1024 &&
-            cudaHostAlloc(&p,grow*sizeof(T),cudaHostAllocDefault)==cudaSuccess) {
-            ptr=static_cast<T *>(p);capacity=grow;pinned=true;return;
+        if (grow*sizeof(T)<=32ULL*1024*1024) {
+            ensureDeviceSelected();
+            if (cudaHostAlloc(&p,grow*sizeof(T),cudaHostAllocDefault)==cudaSuccess) {
+                ptr=static_cast<T *>(p);capacity=grow;pinned=true;return;
+            }
+            cudaGetLastError();
         }
-        cudaGetLastError();
         p=std::malloc(grow*sizeof(T));
         if (!p) throw std::bad_alloc();
         ptr=static_cast<T *>(p);capacity=grow;pinned=false;
@@ -158,6 +196,10 @@ struct Workspace {
         rows.clear();used.clear();jobs.clear();results.clear();
         entries.clear();paths.clear();seqCache.clear();
         hResults.clear();hRows.clear();hEntries.clear();hPaths.clear();
+    }
+    void releaseAll() {
+        releaseScratch();
+        expTable.clear();
     }
 };
 struct SavedCsr {
@@ -393,6 +435,7 @@ void run(const vector<ResidueSpan> &seqs,const vector<IdPair> &pairs,vector<byte
     unsigned minWorkPairs=8,const SeqTableCache *preloaded=nullptr,
     const vector<const Sequence *> *preloadedInput=nullptr)
 {
+    if (!CudaDeviceEligible()) return;
     const bool guarded=!needPath && allowBand;
     auto spanAt=[&](unsigned id) -> ResidueSpan {
         if (preloaded) {
@@ -405,6 +448,7 @@ void run(const vector<ResidueSpan> &seqs,const vector<IdPair> &pairs,vector<byte
     vector<Prepared> work;
     work.reserve(pairs.size());
     size_t letters=0;
+    uint64_t workCells=0;
     for (unsigned k=0;k<pairs.size();++k) {
         const IdPair ids=pairs[k];
         const unsigned nx=spanAt(ids.a).len,ny=spanAt(ids.b).len;
@@ -426,10 +470,16 @@ void run(const vector<ResidueSpan> &seqs,const vector<IdPair> &pairs,vector<byte
         const bool cpuDiag=usesCpuDiagonal(int(nx),int(ny));
         const bool band=guarded && cpuDiag && min(nx,ny)>=160 && 5*min(nx,ny)>=3*max(nx,ny);
         work.push_back({k,{offA,offB,int(nx),int(ny),0,0,0,band,0},!fastDiag});
+        workCells+=uint64_t(nx+1u)*(ny+1u);
     }
     auto &stats=needPath?centerStats:(needSparse?postStats:scoreStats);
     stats.candidates+=pairs.size();
     if (work.size()<minWorkPairs) return;
+    if (!CudaForceGpuKernels()) {
+        const unsigned effThreads=min(32u,max(1u,GetRequestedThreadCount()));
+        const uint64_t minCells=uint64_t((keep && keep->model!=nullptr)?2048u:4096u)*effThreads;
+        if (workCells<minCells) return;
+    }
     const bool trace=getenv("MUSCLE_CUDA_TIMING")!=nullptr;
     const double start=clockSeconds();
     double kernel=0,transfer=0,install=0;
@@ -599,10 +649,17 @@ ResidueSpan globalSeq(const string &label) {
 static void startCudaContext()
 {
     if (!opt(gpu) || contextWarmup().valid()) return;
+    const int devId=g_CudaDeviceId;
     try {
-        contextWarmup()=std::async(std::launch::async,[]{
-            const auto status=cudaSetDevice(0);
+        contextWarmup()=std::async(std::launch::async,[devId]{
+            int devCount=0;
+            const auto cntStatus=cudaGetDeviceCount(&devCount);
+            if (cntStatus!=cudaSuccess) return cntStatus;
+            if (devId<0 || devId>=devCount) return cudaErrorInvalidDevice;
+            g_CudaDeviceValidated.store(true,std::memory_order_relaxed);
+            const auto status=cudaSetDevice(devId);
             if (status!=cudaSuccess) return status;
+            g_CudaContextStarted.store(true,std::memory_order_relaxed);
             try { workspace().initExp(); }
             catch (const std::exception &) {return cudaErrorMemoryAllocation;}
             return cudaSuccess;
@@ -610,22 +667,95 @@ static void startCudaContext()
     } catch (const std::system_error &) {
     }
 }
-void WarmCudaPairs(unsigned n)
+bool CudaForceGpuKernels()
 {
-    if (n>=12) startCudaContext();
+    static const int cached=[]{
+        return (getenv("MUSCLE_CUDA_VERIFY")!=nullptr ||
+            getenv("MUSCLE_CUDA_VERIFY_CONS")!=nullptr ||
+            getenv("MUSCLE_CUDA_FORCE_CLUST")!=nullptr ||
+            getenv("MUSCLE_CUDA_FORCE_BUILDPOST")!=nullptr)?1:0;
+    }();
+    return cached!=0;
 }
-void WarmCudaInput()
+int GetCudaDeviceId()
 {
-    if (!opt(gpu) || (!optset_align && !optset_super5)) return;
-    const string &path=optset_align?opt_align:opt_super5;
-    struct stat s;
-    if (stat(path.c_str(),&s)==0 && S_ISREG(s.st_mode) && s.st_size>=32768)
+    return g_CudaDeviceId;
+}
+void SetCudaDeviceId(int deviceId)
+{
+    g_CudaDeviceId=deviceId;
+    g_CudaDeviceValidated.store(false,std::memory_order_relaxed);
+}
+void NoteCudaContextActive()
+{
+    g_CudaContextStarted.store(true,std::memory_order_relaxed);
+}
+bool CudaContextActive()
+{
+    return g_CudaContextStarted.load(std::memory_order_relaxed);
+}
+void ConfigureCudaWorkload(const MultiSequence &sequences)
+{
+    if (!opt(gpu) || (!optset_align && !optset_super5)) {
+        g_CudaDeviceEligible=false;
+        return;
+    }
+    if (optset_gpu_device) {
+        int devCount=0;
+        const auto st=cudaGetDeviceCount(&devCount);
+        if (st!=cudaSuccess)
+            Die("CUDA device query failed: %s",cudaGetErrorString(st));
+        if (g_CudaDeviceId<0 || g_CudaDeviceId>=devCount)
+            Die("Invalid -gpu_device %d (available CUDA devices: %d)",g_CudaDeviceId,devCount);
+        g_CudaDeviceValidated.store(true,std::memory_order_relaxed);
+    }
+    const unsigned n=sequences.GetSeqCount();
+    if (n<2) {
+        g_CudaDeviceEligible=false;
+        return;
+    }
+    if (CudaForceGpuKernels()) {
+        g_CudaDeviceEligible=true;
+        startCudaContext();
+        return;
+    }
+    uint64_t totalLetters=0;
+    unsigned maxLen=0;
+    for (unsigned i=0;i<n;++i) {
+        const unsigned len=sequences.GetSeqLength(i);
+        totalLetters+=len;
+        if (len>maxLen) maxLen=len;
+    }
+    const uint64_t avgLen=totalLetters/n;
+    const unsigned effThreads=min(32u,max(1u,GetRequestedThreadCount()));
+    uint64_t repMult=1ULL;
+    if (optset_replicates && opt_replicates>0) repMult=opt_replicates;
+    else if (optset_stratified) repMult=16ULL;
+    else if (optset_diversified) repMult=100ULL;
+    else if (optset_perm && opt_perm=="all") repMult=4ULL;
+
+    const uint64_t cellUnit=(avgLen+1ULL)*(avgLen+1ULL);
+    bool eligible=false;
+    if (optset_super5) {
+        const uint64_t estCells=32ULL*uint64_t(n)*cellUnit*repMult;
+        eligible=(n>=32u) && (estCells>=100000000ULL*effThreads || maxLen>=200u);
+    } else {
+        const uint64_t pairs=(uint64_t(n)*(n-1ULL))/2ULL;
+        const uint64_t estCells=pairs*cellUnit*repMult;
+        eligible=(n>=12u && estCells>=4500000ULL*effThreads) || (n>=8u && maxLen>=512u);
+    }
+    g_CudaDeviceEligible=eligible;
+    if (eligible)
         startCudaContext();
 }
 bool CudaProfileEnabled()
 {
     return opt(gpu) && !omp_in_parallel() && (optset_align || optset_super5) &&
         (g_Alpha==ALPHA_Amino || g_Alpha==ALPHA_Nucleo) && !Mega::m_Loaded;
+}
+bool CudaDeviceEligible()
+{
+    return CudaProfileEnabled() && g_CudaDeviceEligible;
 }
 void CudaReleaseSeqCache()
 {
@@ -636,7 +766,7 @@ void ReportCudaPairs()
     if (!opt(gpu)) return;
     if (contextWarmup().valid()) contextWarmup().wait();
     CudaReleaseBuildPost(nullptr);
-    CudaReleaseSeqCache();
+    workspace().releaseAll();
     consWorkspace().clear();
     clearPProgWorkspace();
     CudaReleaseTransAln();
@@ -649,6 +779,21 @@ void ReportCudaPairs()
         "CUDA center trials: %zu/%zu; band attempts=%zu, full retries=%zu\n"
         "CUDA direct consistency iterations: %u\nCUDA transfer bytes: H2D %zu D2H %zu\n",postStats.gpu,postStats.candidates,
         centerStats.gpu,centerStats.candidates,postStats.attempts,postStats.retries,directPasses,bytesToDevice,bytesToHost);
+}
+static bool shouldKeepConsistencyInVram(const MPCFlat &m)
+{
+    const unsigned n=m.GetSeqCount();
+    if (n<=192) return false;
+    if (CudaForceGpuKernels()) return true;
+    unsigned longest=0;
+    size_t residues=0;
+    for (unsigned i=0;i<n;++i) {
+        const unsigned len=m.GetSeqLength(i);
+        longest=max(longest,len);
+        residues+=len;
+    }
+    const size_t avgLen=residues/n;
+    return avgLen>=132u || longest>=230u || residues>=90000u;
 }
 static size_t consistencyTileCells(size_t residues, unsigned longest, bool indexed)
 {
@@ -687,15 +832,15 @@ void CudaMpcPosteriors(MPCFlat &m,vector<byte> &done)
 {
     retained.clear();
     CudaReleaseBuildPost(&m);
-    if (m.m_Pairs.size()<16) return;
+    if (!CudaDeviceEligible() || m.m_Pairs.size()<16) return;
     vector<ResidueSpan> seqs;vector<IdPair> pairs;
     seqs.reserve(m.GetSeqCount());pairs.reserve(m.m_Pairs.size());
     for (unsigned i=0;i<m.GetSeqCount();++i) seqs.push_back(globalSeq(m.GetLabel(i)));
     for (auto p:m.m_Pairs) pairs.push_back({p.first,p.second});
     retained.edgeLimit=consistencyEdgeLimit(m);
-    if (retained.edgeLimit && CudaProfileEnabled()) {
+    if (retained.edgeLimit && CudaDeviceEligible()) {
         retained.model=&m;
-        retained.skipHostDownload=(m.GetSeqCount()>192);
+        retained.skipHostDownload=shouldKeepConsistencyInVram(m);
     }
     run(seqs,pairs,done,cudaGuardedPolicy(),false,true,&retained,[&](unsigned index,const Job &j,const Result &r,const unsigned *rows,const Entry *entries,const char *) {
         const auto p=pairs[index];
@@ -714,7 +859,7 @@ void CudaProfilePosteriors(const MultiSequence &a,const MultiSequence &b,
     const vector<unsigned> &rows,const vector<unsigned> &cols,
     vector<MySparseMx *> &posts, vector<float> &scores, vector<byte> &done)
 {
-    if (rows.size()<16) return;
+    if (!CudaDeviceEligible() || rows.size()<16) return;
     vector<ResidueSpan> seqs;vector<IdPair> pairs;
     for (unsigned i=0;i<a.GetSeqCount();++i) seqs.push_back(globalSeq(a.GetLabelStr(i)));
     const unsigned split=unsigned(seqs.size());
@@ -731,21 +876,29 @@ void CudaCentroidTrials(const vector<const Sequence *> &input,
     const vector<pair<unsigned,unsigned>> &ranked,vector<byte> &done,
     vector<float> &scores,vector<string> &paths)
 {
-    if (ranked.empty()) return;
+    if (!CudaDeviceEligible() || ranked.size()<8) return;
+    if (!CudaForceGpuKernels()) {
+        const unsigned effThreads=min(32u,max(1u,GetRequestedThreadCount()));
+        const uint64_t minCells=4096ULL*effThreads;
+        uint64_t batchCells=0;
+        for (const auto &p : ranked) {
+            batchCells+=uint64_t(input[p.first]->GetLength()+1u)*(input[p.second]->GetLength()+1u);
+            if (batchCells>=minCells) break;
+        }
+        if (batchCells<minCells) return;
+    }
     auto storeFn=[&](unsigned idx,const Job &j,const Result &r,const unsigned *,const Entry *,const char *rev) {
         scores[idx]=r.score/min(j.nx,j.ny);
         paths[idx].assign(rev,rev+r.pathLength);
         std::reverse(paths[idx].begin(),paths[idx].end());
     };
-    if (ranked.size()>=8) {
-        if (const SeqTableCache *cached=ensureSeqTableCache(workspace(),input)) {
-            vector<ResidueSpan> dummy;
-            vector<IdPair> pairs(ranked.size());
-            for (size_t i=0;i<ranked.size();++i) pairs[i]={ranked[i].first,ranked[i].second};
-            scores.resize(pairs.size());paths.resize(pairs.size());
-            run(dummy,pairs,done,false,true,false,nullptr,storeFn,8u,cached,&input);
-            return;
-        }
+    if (const SeqTableCache *cached=ensureSeqTableCache(workspace(),input)) {
+        vector<ResidueSpan> dummy;
+        vector<IdPair> pairs(ranked.size());
+        for (size_t i=0;i<ranked.size();++i) pairs[i]={ranked[i].first,ranked[i].second};
+        scores.resize(pairs.size());paths.resize(pairs.size());
+        run(dummy,pairs,done,false,true,false,nullptr,storeFn,8u,cached,&input);
+        return;
     }
     vector<ResidueSpan> seqs;vector<IdPair> pairs;
     unordered_map<unsigned,unsigned> index;
@@ -762,19 +915,27 @@ void CudaScorePairs(const vector<const Sequence *> &input,
     const vector<pair<unsigned,unsigned>> &inPairs,vector<byte> &done,
     vector<float> &scores)
 {
-    if (inPairs.empty()) return;
+    if (!CudaDeviceEligible() || inPairs.size()<8) return;
+    if (!CudaForceGpuKernels()) {
+        const unsigned effThreads=min(32u,max(1u,GetRequestedThreadCount()));
+        const uint64_t minCells=4096ULL*effThreads;
+        uint64_t batchCells=0;
+        for (const auto &p : inPairs) {
+            batchCells+=uint64_t(input[p.first]->GetLength()+1u)*(input[p.second]->GetLength()+1u);
+            if (batchCells>=minCells) break;
+        }
+        if (batchCells<minCells) return;
+    }
     auto storeFn=[&](unsigned idx,const Job &j,const Result &r,const unsigned *,const Entry *,const char *) {
         scores[idx]=r.score/min(j.nx,j.ny);
     };
-    if (inPairs.size()>=8) {
-        if (const SeqTableCache *cached=ensureSeqTableCache(workspace(),input)) {
-            vector<ResidueSpan> dummy;
-            vector<IdPair> pairs(inPairs.size());
-            for (size_t i=0;i<inPairs.size();++i) pairs[i]={inPairs[i].first,inPairs[i].second};
-            scores.assign(pairs.size(),0.f);
-            run(dummy,pairs,done,false,false,false,nullptr,storeFn,8u,cached,&input);
-            return;
-        }
+    if (const SeqTableCache *cached=ensureSeqTableCache(workspace(),input)) {
+        vector<ResidueSpan> dummy;
+        vector<IdPair> pairs(inPairs.size());
+        for (size_t i=0;i<inPairs.size();++i) pairs[i]={inPairs[i].first,inPairs[i].second};
+        scores.assign(pairs.size(),0.f);
+        run(dummy,pairs,done,false,false,false,nullptr,storeFn,8u,cached,&input);
+        return;
     }
     vector<ResidueSpan> seqs;vector<IdPair> pairs;
     unordered_map<unsigned,unsigned> index;
@@ -814,6 +975,10 @@ static void publishIteration(MPCFlat &m,const vector<float> &values,unsigned ite
 }
 bool CudaDirectConsistency(MPCFlat &m)
 {
+    if (!CudaDeviceEligible()) {
+        if (retained.hostSkipped && retained.model==&m) materializeRetainedToHost(m,retained);
+        return false;
+    }
     const unsigned n=m.GetSeqCount(), iterations=m.m_ConsistencyIterCount;
     if (iterations!=2) {
         if (retained.hostSkipped && retained.model==&m) materializeRetainedToHost(m,retained);
@@ -1068,9 +1233,9 @@ static bool cudaBlockedConsistency(MPCFlat &m)
                 cw.sortScratch.ptr,cw.sortScratch.capacity,ds.ptr);
         }
 
-        // For n > 192 (`indexed`), keep `retained` alive through both passes
-        // so `CachedBuildPost` is populated purely Device-to-Device with zero D2H.
-        bool keepInVram = indexed && !verify && CudaProfileEnabled();
+        // For n > 192 (`indexed`) with sufficiently wide profiles or large residue totals,
+        // keep `retained` alive through both passes so `CachedBuildPost` is populated D2D.
+        bool keepInVram = indexed && !verify && CudaDeviceEligible() && shouldKeepConsistencyInVram(m);
         if (keepInVram) {
             size_t freeB=0,totalB=0;
             const size_t needMore=size_t(nnz)*sizeof(float)+size_t(termCapacity)*sizeof(Term)+(512ULL<<20);

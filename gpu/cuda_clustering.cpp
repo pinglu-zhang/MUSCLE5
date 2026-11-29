@@ -523,8 +523,10 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         const unsigned *baseMaxUPtr = nullptr;
         const unsigned *baseCandCntPtr = nullptr;
         const USorterGpuCand *baseCandsPtr = nullptr;
+        const bool useGpu = CudaDeviceEligible();
+        const unsigned minGpuUSIndex = CudaForceGpuKernels() ? 128u : 512u;
         bool countedOnGpu = false;
-        if (baseUSIndexSize >= 128) {
+        if (useGpu && baseUSIndexSize >= minGpuUSIndex) {
             countedOnGpu = CudaUSorterCountAndExtractBatch(
                 &U.m_US, queryPtrs.data(), queryLens.data(),
                 count, baseUSIndexSize,
@@ -617,57 +619,58 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
 
         gpuPairs.clear();
         pairLookup.clear();
-        std::pair<std::uint32_t, unsigned> topIntra[16];
-        for (unsigned j = 0; j < count; ++j) {
-            const unsigned q = Order[batchStart + j];
-            for (unsigned target : initTried[j]) {
-                const std::uint64_t key = packPairKey(q, target);
-                if (pairLookup.emplace(key, unsigned(gpuPairs.size())).second)
-                    gpuPairs.emplace_back(q, target);
-            }
-            if (j > 0 && queryLens[j] >= wordLen) {
-                const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
-                const unsigned minReq = std::max(1u, initMinU[j]);
-                unsigned nCand = 0;
-                const unsigned cap = std::min(maxRejects, 16u);
-                for (unsigned i = 0; i < j; ++i) {
-                    const std::uint32_t c = row[i];
-                    if (c < minReq || queryLens[i] < wordLen)
-                        continue;
-                    if (useLenGuard && isUClustLenIncomp(queryLens[j], queryLens[i], medSeqLen, tightLenGuard))
-                        continue;
-                    if (nCand < cap) {
-                        topIntra[nCand++] = {c, i};
-                        if (nCand == cap) {
-                            std::sort(topIntra, topIntra + cap, [](const auto &a, const auto &b) {
-                                return a.first != b.first ? a.first > b.first : a.second < b.second;
-                            });
-                        }
-                    } else if (c > topIntra[cap - 1].first) {
-                        topIntra[cap - 1] = {c, i};
-                        for (unsigned pos = cap - 1; pos > 0 && topIntra[pos].first > topIntra[pos - 1].first; --pos)
-                            std::swap(topIntra[pos], topIntra[pos - 1]);
-                    }
-                }
-                if (nCand < cap) {
-                    std::sort(topIntra, topIntra + nCand, [](const auto &a, const auto &b) {
-                        return a.first != b.first ? a.first > b.first : a.second < b.second;
-                    });
-                }
-                for (unsigned r = 0; r < nCand; ++r) {
-                    const unsigned target = Order[batchStart + topIntra[r].second];
+        gpuDone.clear();
+        gpuScores.clear();
+        gpuPaths.clear();
+        if (useGpu) {
+            std::pair<std::uint32_t, unsigned> topIntra[16];
+            for (unsigned j = 0; j < count; ++j) {
+                const unsigned q = Order[batchStart + j];
+                for (unsigned target : initTried[j]) {
                     const std::uint64_t key = packPairKey(q, target);
                     if (pairLookup.emplace(key, unsigned(gpuPairs.size())).second)
                         gpuPairs.emplace_back(q, target);
                 }
+                if (j > 0 && queryLens[j] >= wordLen) {
+                    const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
+                    const unsigned minReq = std::max(1u, initMinU[j]);
+                    unsigned nCand = 0;
+                    const unsigned cap = std::min(maxRejects, 16u);
+                    for (unsigned i = 0; i < j; ++i) {
+                        const std::uint32_t c = row[i];
+                        if (c < minReq || queryLens[i] < wordLen)
+                            continue;
+                        if (useLenGuard && isUClustLenIncomp(queryLens[j], queryLens[i], medSeqLen, tightLenGuard))
+                            continue;
+                        if (nCand < cap) {
+                            topIntra[nCand++] = {c, i};
+                            if (nCand == cap) {
+                                std::sort(topIntra, topIntra + cap, [](const auto &a, const auto &b) {
+                                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                });
+                            }
+                        } else if (c > topIntra[cap - 1].first) {
+                            topIntra[cap - 1] = {c, i};
+                            for (unsigned pos = cap - 1; pos > 0 && topIntra[pos].first > topIntra[pos - 1].first; --pos)
+                                std::swap(topIntra[pos], topIntra[pos - 1]);
+                        }
+                    }
+                    if (nCand < cap) {
+                        std::sort(topIntra, topIntra + nCand, [](const auto &a, const auto &b) {
+                            return a.first != b.first ? a.first > b.first : a.second < b.second;
+                        });
+                    }
+                    for (unsigned r = 0; r < nCand; ++r) {
+                        const unsigned target = Order[batchStart + topIntra[r].second];
+                        const std::uint64_t key = packPairKey(q, target);
+                        if (pairLookup.emplace(key, unsigned(gpuPairs.size())).second)
+                            gpuPairs.emplace_back(q, target);
+                    }
+                }
             }
+            if (!gpuPairs.empty())
+                CudaCentroidTrials(seqs, gpuPairs, gpuDone, gpuScores, gpuPaths);
         }
-
-        gpuDone.clear();
-        gpuScores.clear();
-        gpuPaths.clear();
-        if (!gpuPairs.empty())
-            CudaCentroidTrials(seqs, gpuPairs, gpuDone, gpuScores, gpuPaths);
 
         std::vector<unsigned> addedLocalIndices;
         addedLocalIndices.reserve(count);
@@ -950,8 +953,10 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
         const unsigned *baseMaxUPtr = nullptr;
         const unsigned *baseCandCntPtr = nullptr;
         const USorterGpuCand *baseCandsPtr = nullptr;
+        const bool useGpu = CudaDeviceEligible();
+        const unsigned minGpuUSIndex = CudaForceGpuKernels() ? 128u : 512u;
         bool countedOnGpu = false;
-        if (baseUSIndexSize >= 128) {
+        if (useGpu && baseUSIndexSize >= minGpuUSIndex) {
             countedOnGpu = CudaUSorterCountAndExtractBatch(
                 &EC.m_US, queryPtrs.data(), queryLens.data(),
                 count, baseUSIndexSize,
@@ -1014,68 +1019,6 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
         computeIntraBatchCounts(count, queryLens.data(), wordLen, batchWords,
             wordPostings, touchedBatchWords, threadCount, intraCounts);
 
-        gpuPairs.clear();
-        std::unordered_map<std::uint64_t, unsigned> queuedInBatch;
-        queuedInBatch.reserve(count * 64u);
-        auto enqueuePair = [&](unsigned q, unsigned tgt) {
-            const std::uint64_t key = packPairKey(q, tgt);
-            if (scoreCache.find(key) != scoreCache.end())
-                return;
-            if (queuedInBatch.emplace(key, unsigned(gpuPairs.size())).second)
-                gpuPairs.emplace_back(q, tgt);
-        };
-
-        std::pair<std::uint32_t, unsigned> topIntra[16];
-        for (unsigned j = 0; j < count; ++j) {
-            const unsigned q = batchStart + j;
-            const auto &top = topLists[j];
-            const unsigned topCount = unsigned(top.size());
-            if (topCount > 0) {
-                const unsigned workers = std::min(threadCount, topCount);
-                if (topCount <= workers || workers <= 1) {
-                    const unsigned lim = std::min(topCount, 32u);
-                    for (unsigned r = 0; r < lim; ++r)
-                        enqueuePair(q, top[r]);
-                } else {
-                    const unsigned base = topCount / workers;
-                    const unsigned extra = topCount % workers;
-                    unsigned first = 0;
-                    for (unsigned w = 0; w < workers; ++w) {
-                        const unsigned end = first + base + (w < extra);
-                        const unsigned takeEnd = std::min(end, first + 2u);
-                        for (unsigned r = first; r < takeEnd; ++r)
-                            enqueuePair(q, top[r]);
-                        first = end;
-                    }
-                }
-            }
-            if (j > 0 && queryLens[j] >= wordLen && (baseUSIndexSize < 64 || topCount == 0)) {
-                const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
-                const unsigned minReq = std::max(1u, initMinU[j]);
-                unsigned nCand = 0;
-                constexpr unsigned cap = 4u;
-                for (unsigned i = 0; i < j; ++i) {
-                    const std::uint32_t c = row[i];
-                    if (c < minReq || queryLens[i] < wordLen)
-                        continue;
-                    if (nCand < cap) {
-                        topIntra[nCand++] = {c, i};
-                        if (nCand == cap) {
-                            std::sort(topIntra, topIntra + cap, [](const auto &a, const auto &b) {
-                                return a.first != b.first ? a.first > b.first : a.second < b.second;
-                            });
-                        }
-                    } else if (c > topIntra[cap - 1].first) {
-                        topIntra[cap - 1] = {c, i};
-                        for (unsigned pos = cap - 1; pos > 0 && topIntra[pos].first > topIntra[pos - 1].first; --pos)
-                            std::swap(topIntra[pos], topIntra[pos - 1]);
-                    }
-                }
-                for (unsigned r = 0; r < nCand; ++r)
-                    enqueuePair(q, batchStart + topIntra[r].second);
-            }
-        }
-
         auto maybeRescaleEA = [&](unsigned idxA, unsigned idxB, float ea) -> float {
             if (!EC.m_MultiDomNorm)
                 return ea;
@@ -1083,14 +1026,78 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                 EC.m_MedSeqLen, EC.m_TightMultiDom);
         };
 
-        if (!gpuPairs.empty()) {
-            gpuDone.clear();
-            gpuScores.clear();
-            CudaScorePairs(seqs, gpuPairs, gpuDone, gpuScores);
-            for (std::size_t p = 0; p < gpuPairs.size(); ++p) {
-                if (p < gpuDone.size() && gpuDone[p]) {
-                    const float ea = maybeRescaleEA(gpuPairs[p].first, gpuPairs[p].second, gpuScores[p]);
-                    scoreCache.emplace(packPairKey(gpuPairs[p].first, gpuPairs[p].second), ea);
+        gpuPairs.clear();
+        if (useGpu) {
+            std::unordered_map<std::uint64_t, unsigned> queuedInBatch;
+            queuedInBatch.reserve(count * 64u);
+            auto enqueuePair = [&](unsigned q, unsigned tgt) {
+                const std::uint64_t key = packPairKey(q, tgt);
+                if (scoreCache.find(key) != scoreCache.end())
+                    return;
+                if (queuedInBatch.emplace(key, unsigned(gpuPairs.size())).second)
+                    gpuPairs.emplace_back(q, tgt);
+            };
+
+            std::pair<std::uint32_t, unsigned> topIntra[16];
+            for (unsigned j = 0; j < count; ++j) {
+                const unsigned q = batchStart + j;
+                const auto &top = topLists[j];
+                const unsigned topCount = unsigned(top.size());
+                if (topCount > 0) {
+                    const unsigned workers = std::min(threadCount, topCount);
+                    if (topCount <= workers || workers <= 1) {
+                        const unsigned lim = std::min(topCount, 32u);
+                        for (unsigned r = 0; r < lim; ++r)
+                            enqueuePair(q, top[r]);
+                    } else {
+                        const unsigned base = topCount / workers;
+                        const unsigned extra = topCount % workers;
+                        unsigned first = 0;
+                        for (unsigned w = 0; w < workers; ++w) {
+                            const unsigned end = first + base + (w < extra);
+                            const unsigned takeEnd = std::min(end, first + 2u);
+                            for (unsigned r = first; r < takeEnd; ++r)
+                                enqueuePair(q, top[r]);
+                            first = end;
+                        }
+                    }
+                }
+                if (j > 0 && queryLens[j] >= wordLen && (baseUSIndexSize < 64 || topCount == 0)) {
+                    const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
+                    const unsigned minReq = std::max(1u, initMinU[j]);
+                    unsigned nCand = 0;
+                    constexpr unsigned cap = 4u;
+                    for (unsigned i = 0; i < j; ++i) {
+                        const std::uint32_t c = row[i];
+                        if (c < minReq || queryLens[i] < wordLen)
+                            continue;
+                        if (nCand < cap) {
+                            topIntra[nCand++] = {c, i};
+                            if (nCand == cap) {
+                                std::sort(topIntra, topIntra + cap, [](const auto &a, const auto &b) {
+                                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                });
+                            }
+                        } else if (c > topIntra[cap - 1].first) {
+                            topIntra[cap - 1] = {c, i};
+                            for (unsigned pos = cap - 1; pos > 0 && topIntra[pos].first > topIntra[pos - 1].first; --pos)
+                                std::swap(topIntra[pos], topIntra[pos - 1]);
+                        }
+                    }
+                    for (unsigned r = 0; r < nCand; ++r)
+                        enqueuePair(q, batchStart + topIntra[r].second);
+                }
+            }
+
+            if (!gpuPairs.empty()) {
+                gpuDone.clear();
+                gpuScores.clear();
+                CudaScorePairs(seqs, gpuPairs, gpuDone, gpuScores);
+                for (std::size_t p = 0; p < gpuPairs.size(); ++p) {
+                    if (p < gpuDone.size() && gpuDone[p]) {
+                        const float ea = maybeRescaleEA(gpuPairs[p].first, gpuPairs[p].second, gpuScores[p]);
+                        scoreCache.emplace(packPairKey(gpuPairs[p].first, gpuPairs[p].second), ea);
+                    }
                 }
             }
         }

@@ -20,10 +20,12 @@ struct HostStagingBuffer {
     {
         if (!ptr)
             return;
-        if (pinned)
-            cudaFreeHost(ptr);
-        else
+        if (pinned) {
+            if (cudaFreeHost(ptr) != cudaSuccess)
+                cudaGetLastError();
+        } else {
             std::free(ptr);
+        }
         ptr = nullptr;
         capacity = 0;
         pinned = false;
@@ -117,9 +119,9 @@ struct LargeConsistencyStreams {
 
     ~LargeConsistencyStreams()
     {
-        if (denseReady) cudaEventDestroy(denseReady);
-        if (streams[0]) cudaStreamDestroy(streams[0]);
-        if (streams[1]) cudaStreamDestroy(streams[1]);
+        if (denseReady && cudaEventDestroy(denseReady) != cudaSuccess) cudaGetLastError();
+        if (streams[0] && cudaStreamDestroy(streams[0]) != cudaSuccess) cudaGetLastError();
+        if (streams[1] && cudaStreamDestroy(streams[1]) != cudaSuccess) cudaGetLastError();
     }
 };
 

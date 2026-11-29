@@ -5,8 +5,13 @@ class MySparseMx;
 
 // Return the completed pair indices. Empty means use the original CPU loop.
 bool CudaProfileEnabled();
-void WarmCudaPairs(unsigned sequenceCount);
-void WarmCudaInput();
+bool CudaDeviceEligible();
+bool CudaContextActive();
+bool CudaForceGpuKernels();
+int GetCudaDeviceId();
+void SetCudaDeviceId(int deviceId);
+void NoteCudaContextActive();
+void ConfigureCudaWorkload(const MultiSequence &sequences);
 void ReportCudaPairs();
 void CalcCudaReferencePost(const byte *x, unsigned lx, const byte *y, unsigned ly,
     float *work, bool guarded);

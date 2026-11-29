@@ -584,7 +584,7 @@ void CudaReleaseBuildPost(const MPCFlat *model)
 bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &msa2, float *post)
 {
     static thread_local bool inVerify = false;
-    if (inVerify || !CudaProfileEnabled())
+    if (inVerify || !CudaDeviceEligible())
         return false;
 
     const unsigned n = m.GetSeqCount();
@@ -606,9 +606,9 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
             return false;
     }
 
-    if (cache.hostMaterialized) {
+    if (cache.hostMaterialized && !CudaForceGpuKernels()) {
         const uint64_t minPairs = cache.hasFullTranspose ? 16ULL : 4096ULL;
-        if (uint64_t(n1) * n2 < minPairs)
+        if (uint64_t(n1) * n2 < minPairs || uint64_t(cols1) * cols2 < 24000ULL)
             return false;
     }
 

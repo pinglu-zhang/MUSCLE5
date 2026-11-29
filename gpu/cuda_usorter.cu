@@ -193,10 +193,12 @@ struct PinnedHostArray {
     {
         if (!ptr)
             return;
-        if (pinned)
-            cudaFreeHost(ptr);
-        else
+        if (pinned) {
+            if (cudaFreeHost(ptr) != cudaSuccess)
+                cudaGetLastError();
+        } else {
             std::free(ptr);
+        }
         ptr = nullptr;
         cap = 0;
         pinned = false;
@@ -275,15 +277,19 @@ struct GpuUSorterInstance {
 
     void freeDevice()
     {
-        if (d_wordTargetCounts) { cudaFree(d_wordTargetCounts); d_wordTargetCounts = nullptr; }
-        if (d_triples) { cudaFree(d_triples); d_triples = nullptr; }
-        if (d_qOffsets) { cudaFree(d_qOffsets); d_qOffsets = nullptr; }
-        if (d_qWords) { cudaFree(d_qWords); d_qWords = nullptr; }
-        if (d_qMults) { cudaFree(d_qMults); d_qMults = nullptr; }
-        if (d_outU) { cudaFree(d_outU); d_outU = nullptr; }
-        if (d_maxU) { cudaFree(d_maxU); d_maxU = nullptr; }
-        if (d_candCounts) { cudaFree(d_candCounts); d_candCounts = nullptr; }
-        if (d_cands) { cudaFree(d_cands); d_cands = nullptr; }
+        auto safeFree = [](void *p) {
+            if (p && cudaFree(p) != cudaSuccess)
+                cudaGetLastError();
+        };
+        if (d_wordTargetCounts) { safeFree(d_wordTargetCounts); d_wordTargetCounts = nullptr; }
+        if (d_triples) { safeFree(d_triples); d_triples = nullptr; }
+        if (d_qOffsets) { safeFree(d_qOffsets); d_qOffsets = nullptr; }
+        if (d_qWords) { safeFree(d_qWords); d_qWords = nullptr; }
+        if (d_qMults) { safeFree(d_qMults); d_qMults = nullptr; }
+        if (d_outU) { safeFree(d_outU); d_outU = nullptr; }
+        if (d_maxU) { safeFree(d_maxU); d_maxU = nullptr; }
+        if (d_candCounts) { safeFree(d_candCounts); d_candCounts = nullptr; }
+        if (d_cands) { safeFree(d_cands); d_cands = nullptr; }
         h_outU.release();
         h_maxU.release();
         h_candCounts.release();
@@ -405,7 +411,8 @@ bool runCountAndExtractLocked(
     }
     qOffsets[queryCount] = std::uint32_t(qWords.size());
 
-    checkUsCuda(cudaSetDevice(0));
+    checkUsCuda(cudaSetDevice(GetCudaDeviceId()));
+    NoteCudaContextActive();
     inst.syncToDevice();
 
     if (queryCount + 1 > inst.d_qOffsetsCap) {
@@ -515,7 +522,7 @@ bool runCountAndExtractLocked(
 
 bool CudaUSorterActive()
 {
-    return !g_BypassUSorterGpu && CudaProfileEnabled() &&
+    return !g_BypassUSorterGpu && CudaDeviceEligible() &&
         (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo);
 }
 

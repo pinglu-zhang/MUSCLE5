@@ -92,7 +92,10 @@ void exclusiveSum(unsigned *array, int count)
 {
     size_t bytes = 0;
     checked(cub::DeviceScan::ExclusiveSum(nullptr, bytes, array, array, count));
-    struct Scratch { void *p = nullptr; ~Scratch() { if (p) cudaFree(p); } } scratch;
+    struct Scratch {
+        void *p = nullptr;
+        ~Scratch() { if (p && cudaFree(p) != cudaSuccess) cudaGetLastError(); }
+    } scratch;
     checked(cudaMalloc(&scratch.p, bytes));
     checked(cub::DeviceScan::ExclusiveSum(scratch.p, bytes, array, array, count));
 }

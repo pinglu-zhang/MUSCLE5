@@ -1,0 +1,7 @@
+*.patch text eol=lf
+*.cpp text eol=lf
+*.cu text eol=lf
+*.h text eol=lf
+*.inc text eol=lf
+*.ld text eol=lf
+Makefile text eol=lf

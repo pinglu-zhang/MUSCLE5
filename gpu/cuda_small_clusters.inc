@@ -114,7 +114,7 @@ struct PreparedSmallCluster {
 bool CudaAlignClusters(Super4 &s4)
 {
     const unsigned clusterCount = unsigned(s4.m_ClusterMFAs.size());
-    if (clusterCount < 2 || !CudaProfileEnabled())
+    if (clusterCount < 2 || !CudaDeviceEligible())
         return false;
 
     vector<std::unique_ptr<PreparedSmallCluster>> small(clusterCount);

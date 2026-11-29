@@ -143,7 +143,7 @@ bool CudaBuildAndAlignAlns(MPCFlat &m, const MultiSequence &msa1, const MultiSeq
     bool /*useRowPosts*/, const std::string *oldPath, double *outGain,
     float &outScore, std::string &outPath)
 {
-    if (!CudaProfileEnabled())
+    if (!CudaDeviceEligible())
         return false;
     if (!CudaBuildPost(m, msa1, msa2, nullptr))
         return false;
@@ -163,7 +163,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
     std::string &outPath, float &outAvgEA)
 {
     const unsigned pairCount = unsigned(seqIndexes1.size());
-    if (pairCount < 8 || !CudaProfileEnabled())
+    if (pairCount < 8 || !CudaDeviceEligible())
         return false;
 
     const unsigned cols1 = msa1.GetColCount();
@@ -215,6 +215,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
     std::vector<Prepared> work;
     work.reserve(pairCount);
     std::size_t letters = 0;
+    std::uint64_t pairCells = 0;
     for (unsigned p = 0; p < pairCount; ++p) {
         const unsigned idA = unsigned(mapS1[seqIndexes1[p]]);
         const unsigned idB = u1Count + unsigned(mapS2[seqIndexes2[p]]);
@@ -234,6 +235,12 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
         const bool cpuDiag = usesCpuDiagonal(int(nx), int(ny));
         const bool band = allowBand && cpuDiag && std::min(nx, ny) >= 160 && 5 * std::min(nx, ny) >= 3 * std::max(nx, ny);
         work.push_back({p, {letterOffsets[idA], letterOffsets[idB], int(nx), int(ny), 0, 0, 0, band, 0}, !fastDiag});
+        pairCells += std::uint64_t(nx + 1u) * (ny + 1u);
+    }
+    if (!CudaForceGpuKernels()) {
+        const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
+        if (pairCells + postCells64 < 4096ULL * effThreads)
+            return false;
     }
 
     const unsigned loSeq = std::min(seqCount1, seqCount2);
@@ -581,7 +588,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     bool multiDomNorm, unsigned medSeqLen, bool tightMultiDom)
 {
     const unsigned pairCount = unsigned(seqIndexes1.size());
-    if (pairCount < 8 || !CudaProfileEnabled())
+    if (pairCount < 8 || !CudaDeviceEligible())
         return false;
 
     const unsigned seqCount = sequences.GetSeqCount();
@@ -595,8 +602,16 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     }
 
     std::vector<IdPair> pairs(pairCount);
-    for (unsigned p = 0; p < pairCount; ++p)
+    std::uint64_t totalCells = 0;
+    for (unsigned p = 0; p < pairCount; ++p) {
         pairs[p] = {seqIndexes1[p], seqIndexes2[p]};
+        totalCells += std::uint64_t(seqs[seqIndexes1[p]].len + 1u) * (seqs[seqIndexes2[p]].len + 1u);
+    }
+    if (!CudaForceGpuKernels()) {
+        const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
+        if (totalCells < 4096ULL * effThreads)
+            return false;
+    }
 
     ProgressStep(0, pairCount, "%u consensus seqs, mean EE %.2g", seqCount, 1.0);
     std::vector<byte> done;
