@@ -6,9 +6,59 @@
 #include "upgma5.h"
 #include "pprog.h"
 #include "treeperm.h"
+#include <algorithm>
 
 void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
 void GetConsensusSequence(const MultiSequence &MSA, string &Seq);
+
+static uint GetMedianSeqLength(const MultiSequence &MS)
+	{
+	const uint N = MS.GetSeqCount();
+	if (N == 0)
+		return 0;
+	vector<uint> Ls(N);
+	for (uint i = 0; i < N; ++i)
+		Ls[i] = MS.GetSeqLength(i);
+	std::nth_element(Ls.begin(), Ls.begin() + N / 2, Ls.end());
+	return Ls[N / 2];
+	}
+
+static void GetMedianRepSeq(const MultiSequence &MSA, string &Seq)
+	{
+	Seq.clear();
+	const uint SeqCount = MSA.GetSeqCount();
+	const uint ColCount = MSA.GetColCount();
+	if (SeqCount == 0 || ColCount == 0)
+		return;
+	vector<uint> Lens(SeqCount, 0);
+	for (uint s = 0; s < SeqCount; ++s)
+		{
+		const char *p = MSA.GetCharPtr(s);
+		uint u = 0;
+		for (uint c = 0; c < ColCount; ++c)
+			if (!isgap(p[c]))
+				++u;
+		Lens[s] = u;
+		}
+	vector<uint> Sorted = Lens;
+	std::nth_element(Sorted.begin(), Sorted.begin() + SeqCount / 2, Sorted.end());
+	const uint MedLen = Sorted[SeqCount / 2];
+	uint BestSeq = 0;
+	uint BestDiff = UINT_MAX;
+	for (uint s = 0; s < SeqCount; ++s)
+		{
+		uint d = (Lens[s] > MedLen) ? (Lens[s] - MedLen) : (MedLen - Lens[s]);
+		if (Lens[s] > 0 && d < BestDiff)
+			{
+			BestDiff = d;
+			BestSeq = s;
+			}
+		}
+	const char *p = MSA.GetCharPtr(BestSeq);
+	for (uint c = 0; c < ColCount; ++c)
+		if (!isgap(p[c]))
+			Seq += p[c];
+	}
 
 void Super4::ClearTreesAndMSAs()
 	{
@@ -39,7 +89,13 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	SplitMFAs.clear();
 	const uint InputSeqCount = InputMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
-	if (m_MultiDomNorm)
+	bool UseInterleaved = m_MultiDomNorm;
+	if (UseInterleaved && m_TightMultiDom)
+		{
+		const uint ClustMed = GetMedianSeqLength(InputMFA);
+		UseInterleaved = IsMultiDomPairIncomp(m_MedSeqLen, ClustMed, m_MedSeqLen, m_TightMultiDom);
+		}
+	if (UseInterleaved)
 		{
 		const uint BucketCount = (InputSeqCount + MaxSize - 1) / MaxSize;
 		asserta(BucketCount > 1);
@@ -57,6 +113,30 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 		AssertSameSeqsVec(InputMFA, SplitMFAs);
 		return;
 		}
+
+	if (m_SuperfamMode && !m_MultiDomNorm && !optset_super4_minea2)
+		{
+		const uint BucketCount = (InputSeqCount + MaxSize - 1) / MaxSize;
+		asserta(BucketCount > 1);
+		uint Offset = 0;
+		for (uint b = 0; b < BucketCount; ++b)
+			{
+			const uint RemSeqs = InputSeqCount - Offset;
+			const uint RemBuckets = BucketCount - b;
+			const uint N = (RemSeqs + RemBuckets - 1) / RemBuckets;
+			asserta(N > 0 && N <= MaxSize);
+			MultiSequence *SplitMFA = new MultiSequence;
+			asserta(SplitMFA != 0);
+			for (uint i = 0; i < N; ++i)
+				SplitMFA->AddSequence(InputMFA.GetSequence(Offset + i), false);
+			SplitMFAs.push_back(SplitMFA);
+			Offset += N;
+			}
+		asserta(Offset == InputSeqCount);
+		AssertSameSeqsVec(InputMFA, SplitMFAs);
+		return;
+		}
+
 	uint OutputSeqCount = 0;
 	for (;;)
 		{
@@ -83,6 +163,164 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	AssertSameSeqsVec(InputMFA, SplitMFAs);
 	}
 
+void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, float OrphanMinEA)
+	{
+	const uint K = SIZE(MFAs);
+	if (K < 2)
+		return;
+
+	vector<uint> CurSize(K, 0);
+	vector<uint> RepLen(K, 0);
+	vector<string> RepLabel(K);
+	vector<uint> Parent(K, 0);
+	vector<pair<uint, uint> > Orphans;
+	USorter US;
+	US.Init();
+	vector<vector<uint> > WordRows(US.m_DictSize);
+
+	for (uint c = 0; c < K; ++c)
+		{
+		Parent[c] = c;
+		const MultiSequence &MFA = *MFAs[c];
+		const uint sz = MFA.GetSeqCount();
+		CurSize[c] = sz;
+		uint L = 0;
+		const byte *ByteSeq = MFA.GetByteSeq(0, L);
+		RepLen[c] = L;
+		RepLabel[c] = MFA.GetLabelStr(0);
+		if (L >= US.m_WordLength)
+			{
+			const uint WC = L + 1 - US.m_WordLength;
+			for (uint pos = 0; pos < WC; ++pos)
+				{
+				uint w = US.CharsToWord(ByteSeq + pos);
+				if (w < US.m_DictSize)
+					WordRows[w].push_back(c);
+				}
+			}
+		if (sz <= MaxOrphanSize)
+			Orphans.push_back(make_pair(sz, K - 1 - c));
+		}
+	if (Orphans.empty())
+		return;
+
+	auto FindRoot = [&](uint x) -> uint
+		{
+		while (Parent[x] != x)
+			{
+			Parent[x] = Parent[Parent[x]];
+			x = Parent[x];
+			}
+		return x;
+		};
+
+	std::sort(Orphans.begin(), Orphans.end());
+	const uint ThreadCount = GetRequestedThreadCount();
+
+	for (uint idx = 0; idx < SIZE(Orphans); ++idx)
+		{
+		const uint o = K - 1 - Orphans[idx].second;
+		if (Parent[o] != o || CurSize[o] > MaxOrphanSize)
+			continue;
+		const uint LO = RepLen[o];
+		if (LO == 0)
+			continue;
+
+		uint DummyL = 0;
+		const byte *ByteO = MFAs[o]->GetByteSeq(0, DummyL);
+		vector<uint> RootHits(K, 0);
+		if (LO >= US.m_WordLength)
+			{
+			const uint WC = LO + 1 - US.m_WordLength;
+			for (uint pos = 0; pos < WC; ++pos)
+				{
+				uint w = US.CharsToWord(ByteO + pos);
+				if (w < US.m_DictSize)
+					{
+					const vector<uint> &Row = WordRows[w];
+					const uint rn = SIZE(Row);
+					for (uint j = 0; j < rn; ++j)
+						{
+						const uint r = FindRoot(Row[j]);
+						if (r != o)
+							RootHits[r] += 1;
+						}
+					}
+				}
+			}
+
+		vector<pair<uint64, uint> > Ranked;
+		for (uint t = 0; t < K; ++t)
+			{
+			if (Parent[t] != t || t == o)
+				continue;
+			if (RootHits[t] == 0 && K > 32)
+				continue;
+			if (CurSize[t] + CurSize[o] > m_MaxClusterSize)
+				continue;
+			const uint LT = RepLen[t];
+			if (LT == 0)
+				continue;
+			const uint MinL = min(LO, LT);
+			const uint MaxL = max(LO, LT);
+			if (uint64(MinL) * 6 < uint64(MaxL) * 5)
+				continue;
+			const uint64 Key = (uint64(RootHits[t]) << 32) | uint64(CurSize[t]);
+			Ranked.push_back(make_pair(Key, t));
+			}
+		if (Ranked.empty())
+			continue;
+		std::sort(Ranked.begin(), Ranked.end(),
+		  [](const pair<uint64, uint> &a, const pair<uint64, uint> &b)
+			{
+			if (a.first != b.first)
+				return a.first > b.first;
+			return a.second < b.second;
+			});
+
+		vector<uint> Cands;
+		for (uint i = 0; i < SIZE(Ranked) && i < 24; ++i)
+			Cands.push_back(Ranked[i].second);
+
+		const int NC = (int) SIZE(Cands);
+		vector<float> Scores(NC, 0.0f);
+#pragma omp parallel for num_threads(min(ThreadCount, (uint) NC)) if(NC > 1) schedule(static)
+		for (int i = 0; i < NC; ++i)
+			{
+			string Path;
+			Scores[i] = AlignPairFlat(RepLabel[o], RepLabel[Cands[i]], Path);
+			}
+
+		uint BestT = UINT_MAX;
+		float BestEA = OrphanMinEA;
+		for (int i = 0; i < NC; ++i)
+			{
+			if (Scores[i] >= OrphanMinEA && (BestT == UINT_MAX || Scores[i] > BestEA))
+				{
+				BestEA = Scores[i];
+				BestT = Cands[i];
+				}
+			}
+		if (BestT != UINT_MAX)
+			{
+			MultiSequence *Src = MFAs[o];
+			MultiSequence *Dst = MFAs[BestT];
+			const uint n = Src->GetSeqCount();
+			for (uint s = 0; s < n; ++s)
+				Dst->AddSequence(Src->GetSequence(s), false);
+			CurSize[BestT] += n;
+			Parent[o] = BestT;
+			}
+		}
+
+	vector<MultiSequence *> NewMFAs;
+	NewMFAs.reserve(K);
+	for (uint c = 0; c < K; ++c)
+		if (Parent[c] == c)
+			NewMFAs.push_back(MFAs[c]);
+	MFAs.swap(NewMFAs);
+	}
+
 void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
   vector<MultiSequence *> &SplitMFAs)
 	{
@@ -92,6 +330,7 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 	asserta(InputSeqCount > MaxSize);
 
 	m_EC.m_MultiDomNorm = m_MultiDomNorm;
+	m_EC.m_TightMultiDom = m_TightMultiDom;
 	m_EC.m_MedSeqLen = m_MedSeqLen;
 	m_EC.Run(BigMFA, MinEA);
 	m_EC.GetClusterMFAs(SplitMFAs);
@@ -119,14 +358,17 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 				}
 			}
 		}
+
+	if (m_SuperfamMode && !m_MultiDomNorm && !optset_super4_minea2)
+		CoalesceVecMFAs(SplitMFAs, 16, 0.55f);
+
 	AssertSameSeqsVec(BigMFA, SplitMFAs);
 	}
 
 void Super4::ClusterInput()
 	{
-	const uint InputSeqCount = m_InputSeqs->GetSeqCount();
-
 	m_EC.m_MultiDomNorm = m_MultiDomNorm;
+	m_EC.m_TightMultiDom = m_TightMultiDom;
 	m_EC.m_MedSeqLen = m_MedSeqLen;
 	m_EC.Run(*m_InputSeqs, m_MinEAPass1);
 	m_EC.GetClusterMFAs(m_ClusterMFAs);
@@ -234,6 +476,8 @@ void Super4::GetConsensusSeqs()
 
 		string ConsSeq;
 		GetConsensusSequence(*ClusterMSA, ConsSeq);
+		if (m_MultiDomNorm && ConsSeq.empty())
+			GetMedianRepSeq(*ClusterMSA, ConsSeq);
 
 		Sequence *seq = NewSequence();
 		seq->FromString(Label, ConsSeq);
@@ -278,7 +522,21 @@ void Super4::SetOpts()
 void Super4::CalcConsensusSeqsDistMx()
 	{
 	FILE *f = 0;
-	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, m_MultiDomNorm, m_MedSeqLen);
+	bool UseMultiDom = m_MultiDomNorm;
+	if (UseMultiDom)
+		{
+		uint LongClusters = 0;
+		const uint K = m_ConsensusSeqs.GetSeqCount();
+		for (uint i = 0; i < K; ++i)
+			{
+			const uint L = m_ConsensusSeqs.GetSeqLength(i);
+			if (L > 0 && IsMultiDomPairIncomp(m_MedSeqLen, L, m_MedSeqLen, m_TightMultiDom))
+				++LongClusters;
+			}
+		if (LongClusters < 2)
+			UseMultiDom = false;
+		}
+	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, UseMultiDom, m_MedSeqLen, m_TightMultiDom);
 	}
 
 void Super4::CoarseAlign()
@@ -286,6 +544,8 @@ void Super4::CoarseAlign()
 	AssertSameLabels(*m_InputSeqs);
 	ClusterInput();
 	AlignClusters();
+	if (SIZE(m_ClusterMSAs) <= 1)
+		return;
 	GetConsensusSeqs();
 	CalcConsensusSeqsDistMx();
 	MakeGuideTree();
@@ -297,6 +557,30 @@ void Super4::Run(MultiSequence &InputSeqs, TREEPERM TreePerm)
 	m_InputSeqs = &InputSeqs;
 	SetOpts();
 	CoarseAlign();
+
+	if (SIZE(m_ClusterMSAs) == 1)
+		{
+		if (TreePerm == TP_None)
+			{
+			m_FinalMSA.Copy(*m_ClusterMSAs[0]);
+			DeleteClusterMSAs();
+			return;
+			}
+		if (TreePerm == TP_All)
+			{
+			m_FinalMSA_None.Copy(*m_ClusterMSAs[0]);
+			m_MPC.m_TreePerm = TP_ABC; m_MPC.Run(m_ClusterMFAs[0]); m_FinalMSA_ABC.Copy(*m_MPC.m_MSA);
+			m_MPC.m_TreePerm = TP_ACB; m_MPC.Run(m_ClusterMFAs[0]); m_FinalMSA_ACB.Copy(*m_MPC.m_MSA);
+			m_MPC.m_TreePerm = TP_BCA; m_MPC.Run(m_ClusterMFAs[0]); m_FinalMSA_BCA.Copy(*m_MPC.m_MSA);
+			DeleteClusterMSAs();
+			return;
+			}
+		m_MPC.m_TreePerm = TreePerm;
+		m_MPC.Run(m_ClusterMFAs[0]);
+		m_FinalMSA.Copy(*m_MPC.m_MSA);
+		DeleteClusterMSAs();
+		return;
+		}
 
 	if (TreePerm == TP_None)
 		{

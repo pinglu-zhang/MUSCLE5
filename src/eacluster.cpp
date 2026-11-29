@@ -127,9 +127,7 @@ uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 			const uint LY = m_InputSeqs->GetSequence(TargetIdx)->GetLength();
 			const uint MinL = min(L, LY);
 			const uint MaxL = max(L, LY);
-			return MaxL >= m_MedSeqLen + 60 &&
-			  uint64(MaxL) * 5 > uint64(m_MedSeqLen) * 9 &&
-			  uint64(MaxL) * 5 > uint64(MinL) * 8 &&
+			return IsMultiDomPairIncomp(L, LY, m_MedSeqLen, m_TightMultiDom) &&
 			  float(MinL) <= MinEA * float(MaxL);
 			};
 		uint IncompTop = 0;
@@ -311,15 +309,13 @@ void EACluster::MakeClusterMFAs()
 
 float EACluster::AlignSeqPair(const string &Label1, const string &Label2)
 	{
-	//const Sequence *Seq1 = m_InputSeqs->GetSequence(SeqIndex1);
-	//const Sequence *Seq2 = m_InputSeqs->GetSequence(SeqIndex2);
 	const Sequence *Seq1 = GetSequenceByGlobalLabel(Label1);
 	const Sequence *Seq2 = GetSequenceByGlobalLabel(Label2);
 
 	string Path;
 	float EA = AlignPairFlat(Label1, Label2, Path);
 	if (m_MultiDomNorm)
-		EA = RescaleMultiDomEA(EA, Seq1->GetLength(), Seq2->GetLength(), m_MedSeqLen);
+		EA = RescaleMultiDomEA(EA, Seq1->GetLength(), Seq2->GetLength(), m_MedSeqLen, m_TightMultiDom);
 	return EA;
 	}
 
@@ -346,8 +342,6 @@ void EACluster::Validate() const
 
 void cmd_eacluster()
 	{
-	//LoadGlobalInputMS(opt(eacluster));
-
 	MultiSequence InputSeqs;
 	LoadInput(InputSeqs);
 

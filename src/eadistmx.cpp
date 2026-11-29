@@ -7,7 +7,7 @@ void ProgressLogInputSummary(const string &FileName, const MultiSequence &Seqs);
 
 void CalcEADistMx(FILE *f, MultiSequence* sequences,
   vector<vector<float> > &DistMx, vector<MySparseMx * > *SparsePostVec,
-  bool MultiDomNorm, uint MedSeqLen)
+  bool MultiDomNorm, uint MedSeqLen, bool TightMultiDom)
 	{
 	DistMx.clear();
 	const uint SeqCount = sequences->GetSeqCount();
@@ -60,8 +60,8 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
 			EA = AlignPairFlat_SparsePost(Label1, Label2, Path, SparsePost);
 			SparsePostVec->push_back(SparsePost);
 			}
-		if (MultiDomNorm)
-			EA = RescaleMultiDomEA(EA, seq1->GetLength(), seq2->GetLength(), MedSeqLen);
+		if (MultiDomNorm && seq1->GetLength() > 0 && seq2->GetLength() > 0)
+			EA = RescaleMultiDomEA(EA, seq1->GetLength(), seq2->GetLength(), MedSeqLen, TightMultiDom);
 
 		Lock();
 		DistMx[SeqIndex1][SeqIndex2] = EA;

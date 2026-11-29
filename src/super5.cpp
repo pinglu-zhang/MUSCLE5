@@ -35,6 +35,69 @@ void Super5::ClearTreesAndMSAs()
 	m_FinalMSA_BCA.Clear();
 	}
 
+static bool DetectMultiDomDistribution(const MultiSequence &InputSeqs,
+  bool SuperfamMode, uint &OutMed, bool &OutTight)
+	{
+	OutMed = 0;
+	OutTight = false;
+	const uint N = InputSeqs.GetSeqCount();
+	if (N == 0)
+		return false;
+	vector<uint> Ls(N);
+	for (uint i = 0; i < N; ++i)
+		Ls[i] = InputSeqs.GetSeqLength(i);
+	std::sort(Ls.begin(), Ls.end());
+	const uint Med = Ls[N / 2];
+	OutMed = Med;
+	if (Med == 0)
+		return false;
+
+	uint ShortCount = 0;
+	uint MultiDomCount = 0;
+	for (uint i = 0; i < N; ++i)
+		{
+		const uint L = Ls[i];
+		if (L <= Med)
+			++ShortCount;
+		if (L >= 2 * Med && L >= Med + 60)
+			++MultiDomCount;
+		}
+	bool Trigger = (MultiDomCount >= 2 && ShortCount >= 32);
+
+	if (SuperfamMode)
+		{
+		const uint P10 = Ls[(N * 10) / 100];
+		const uint P90 = Ls[(N * 90) / 100];
+		const uint P95 = Ls[(N * 95) / 100];
+		const uint P99 = Ls[(N * 99) / 100];
+		const bool TightCore = (uint64(P10) * 2 >= uint64(Med) &&
+		  uint64(P90) * 5 <= uint64(Med) * 6);
+		const bool RazorCore = (uint64(P99) * 20 <= uint64(Med) * 23);
+		const uint MinDelta185 = max(25u, Med / 2);
+		const uint MinDelta143 = max(24u, (Med * 3) / 10);
+		uint Count185 = 0;
+		uint CountRtail = 0;
+		for (uint i = 0; i < N; ++i)
+			{
+			const uint L = Ls[i];
+			if (uint64(L) * 20 >= uint64(Med) * 37 && L >= Med + MinDelta185)
+				++Count185;
+			if (uint64(L) * 7 > uint64(Med) * 10 &&
+			  uint64(L) * 4 >= uint64(P95) * 5 &&
+			  L >= Med + MinDelta143)
+				++CountRtail;
+			}
+		if (ShortCount >= 32 && Count185 >= 2)
+			Trigger = true;
+		if (ShortCount >= 256 && TightCore && CountRtail >= 2 &&
+		  (uint64(CountRtail) * 500 >= uint64(N) || RazorCore))
+			Trigger = true;
+		if (Trigger && TightCore)
+			OutTight = true;
+		}
+	return Trigger;
+	}
+
 void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	{
 	m_InputSeqs = &InputSeqs;
@@ -47,6 +110,31 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	m_D.GetUniqueSeqs(*m_UniqueSeqs);
 	SetDupeVecs();
 
+	const uint CoarseCap = (uint) optd(paircount, DEFAULT_MAX_COARSE_SEQS);
+	const bool SuperfamMode = (InputSeqs.GetSeqCount() > CoarseCap);
+	m_U.m_LenGuard = false;
+	m_U.m_TightLenGuard = false;
+	m_U.m_MedSeqLen = 0;
+	if (SuperfamMode)
+		{
+		const uint UN = m_UniqueSeqs->GetSeqCount();
+		if (UN >= 256)
+			{
+			uint TmpMed = 0;
+			bool TmpTight = false;
+			if (DetectMultiDomDistribution(InputSeqs, SuperfamMode, TmpMed, TmpTight))
+				{
+				vector<uint> ULs(UN);
+				for (uint i = 0; i < UN; ++i)
+					ULs[i] = m_UniqueSeqs->GetSeqLength(i);
+				std::nth_element(ULs.begin(), ULs.begin() + UN / 2, ULs.end());
+				m_U.m_MedSeqLen = ULs[UN / 2];
+				m_U.m_LenGuard = (m_U.m_MedSeqLen > 0);
+				m_U.m_TightLenGuard = TmpTight;
+				}
+			}
+		}
+
 	m_U.Run(*m_UniqueSeqs, m_MinEAPass1);
 	m_U.GetCentroidSeqs(*m_CentroidSeqs);
 	SetCentroidVecs();
@@ -56,36 +144,31 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 
 void Super5::ConfigureMultiDom(const MultiSequence &InputSeqs)
 	{
+	const uint CoarseCap = (uint) optd(paircount, DEFAULT_MAX_COARSE_SEQS);
+	m_S4.m_SuperfamMode = (InputSeqs.GetSeqCount() > CoarseCap);
 	m_S4.m_MultiDomNorm = false;
+	m_S4.m_TightMultiDom = false;
 	m_S4.m_MedSeqLen = 0;
-	const uint N = InputSeqs.GetSeqCount();
-	if (N == 0)
-		return;
-	vector<uint> Ls(N);
-	for (uint i = 0; i < N; ++i)
-		Ls[i] = InputSeqs.GetSeqLength(i);
-	std::nth_element(Ls.begin(), Ls.begin() + N / 2, Ls.end());
-	const uint Med = Ls[N / 2];
+
+	uint Med = 0;
+	bool Tight = false;
+	bool Trigger = DetectMultiDomDistribution(InputSeqs,
+	  m_S4.m_SuperfamMode, Med, Tight);
 	m_S4.m_MedSeqLen = Med;
 	if (Med == 0)
 		return;
-	uint ShortCount = 0;
-	uint MultiDomCount = 0;
-	for (uint i = 0; i < N; ++i)
-		{
-		const uint L = Ls[i];
-		if (L <= Med)
-			++ShortCount;
-		if (L >= 2 * Med && L >= Med + 60)
-			++MultiDomCount;
-		}
-	m_S4.m_MultiDomNorm = (MultiDomCount >= 2 && ShortCount >= 32);
+
+	if (m_CentroidSeqs != 0 && m_CentroidSeqs->GetSeqCount() < 96)
+		return;
+
+	m_S4.m_MultiDomNorm = Trigger;
+	m_S4.m_TightMultiDom = (Trigger && Tight);
 	}
 
 void Super5::Run(MultiSequence &InputSeqs, TREEPERM Perm)
 	{
-	ConfigureMultiDom(InputSeqs);
 	MakeCentroidSeqs(InputSeqs);
+	ConfigureMultiDom(InputSeqs);
 	m_S4.Run(*m_CentroidSeqs, Perm);
 
 	if (Perm != TP_All)
@@ -585,7 +668,6 @@ void cmd_super5()
 	if (optset_mega)
 		Die("-super5 does not support -mega, use -super7");
 
-	//LoadGlobalInputMS(opt(super5));
 	MultiSequence InputSeqs;
 	LoadInput(InputSeqs);
 

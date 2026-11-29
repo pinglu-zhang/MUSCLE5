@@ -16,7 +16,9 @@ public:
 	uint m_MaxClusterSize = DEFAULT_MAX_COARSE_SEQS;
 	float m_MinEAPass1 = DEFAULT_MIN_EA_SUPER4_PASS1;
 	float m_MinEAPass2 = DEFAULT_MIN_EA_SUPER4_PASS2;
+	bool m_SuperfamMode = false;
 	bool m_MultiDomNorm = false;
+	bool m_TightMultiDom = false;
 	uint m_MedSeqLen = 0;
 
 	MultiSequence *m_InputSeqs = 0;
@@ -54,6 +56,7 @@ public:
 	void SetOpts();
 	void ClearTreesAndMSAs();
 	void CoarseAlign();
+	void CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, float OrphanMinEA);
 	void InitPP();
 	void Run(MultiSequence &InputSeqs, TREEPERM TreePerm);
 	uint GetInputSeqCount() const { return m_InputSeqs->GetSeqCount(); }
