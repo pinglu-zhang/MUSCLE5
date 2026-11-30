@@ -444,7 +444,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     struct MmapGuard {
         float *p;
         std::size_t bytes;
-        ~MmapGuard() { if (p) munmap(p, bytes); CudaReleaseSeqCache(); }
+        ~MmapGuard() { if (p) munmap(p, bytes); }
     } guard{cpuPages, cpuBytes};
 
     struct SeqCacheScopeGuard {

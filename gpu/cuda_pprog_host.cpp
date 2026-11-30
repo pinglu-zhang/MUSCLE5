@@ -1,5 +1,10 @@
-// Included inside gpu/cuda_pairs.cpp to share Workspace, DeviceBuffer, and HMM helpers.
+#include "cuda_hmm_shared.h"
+#include "cuda_pprog.h"
+#include "eacluster.h"
+#include <unordered_map>
+
 namespace {
+using namespace gpu_pairs;
 
 struct PProgWorkspace {
     DeviceBuffer<float> post, bottomEdge, rightEdge, corners, score;
@@ -10,15 +15,27 @@ struct PProgWorkspace {
     DeviceBuffer<Entry> csrEntries;
     DeviceBuffer<std::uint64_t> tb;
     DeviceBuffer<char> dOutPack, oldPath;
-    PinnedStaging<char> hOutPack;
+    CappedPinnedBuffer<char> hOutPack;
     DeviceBuffer<double> crossScores;
 
     void clear()
     {
-        post.clear(); bottomEdge.clear(); rightEdge.clear(); corners.clear(); score.clear();
-        col1ToPos1.clear(); pos2ToCol2.clear(); pairDescs.clear();
-        csrRows.clear(); pathLen.clear(); csrEntries.clear();
-        tb.clear(); dOutPack.clear(); hOutPack.clear(); oldPath.clear(); crossScores.clear();
+        post.clear();
+        bottomEdge.clear();
+        rightEdge.clear();
+        corners.clear();
+        score.clear();
+        col1ToPos1.clear();
+        pos2ToCol2.clear();
+        pairDescs.clear();
+        csrRows.clear();
+        pathLen.clear();
+        csrEntries.clear();
+        tb.clear();
+        dOutPack.clear();
+        hOutPack.clear();
+        oldPath.clear();
+        crossScores.clear();
     }
 };
 
@@ -33,7 +50,7 @@ const MPCFlat *g_PreparedRowPostsOwner = nullptr;
 bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
     const std::string *oldPath, double *outGain, float &outScore, std::string &outPath)
 {
-    if (!lx || !ly)
+    if (!lx || !ly || !d_post)
         return false;
     const std::size_t cells = std::size_t(lx) * ly;
 
@@ -45,7 +62,7 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
     pws.corners.reserve(std::size_t(tileRows) * tileCols);
     pws.tb.reserve(std::size_t(tileRows) * tileCols * 32u);
 
-    // Pack [pathLen (4B), score (4B), crossPair (16B), revPath (lx+ly)] into 1 contiguous buffer!
+    // Pack [pathLen (4B), score (4B), crossPair (16B), revPath (lx+ly)] into 1 contiguous buffer.
     const std::size_t maxPathBytes = std::size_t(lx) + ly;
     const std::size_t headerBytes = 32u;
     const std::size_t totalOutBytes = headerBytes + maxPathBytes;
@@ -76,11 +93,11 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
 
     pws.dOutPack.download(pws.hOutPack.ptr, totalOutBytes);
     unsigned n = 0;
-    memcpy(&n, pws.hOutPack.ptr + 0, sizeof(unsigned));
-    memcpy(&outScore, pws.hOutPack.ptr + 4, sizeof(float));
+    std::memcpy(&n, pws.hOutPack.ptr + 0, sizeof(unsigned));
+    std::memcpy(&outScore, pws.hOutPack.ptr + 4, sizeof(float));
     double crossPair[2] = {0.0, 0.0};
     if (oldPath != nullptr) {
-        memcpy(crossPair, pws.hOutPack.ptr + 8, 2 * sizeof(double));
+        std::memcpy(crossPair, pws.hOutPack.ptr + 8, 2 * sizeof(double));
         if (crossPair[0] < 0.0 || crossPair[1] < 0.0)
             return false;
         if (outGain != nullptr)
@@ -95,12 +112,12 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
 
     if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
         std::vector<float> hPost(cells);
-        check(cudaMemcpy(hPost.data(), d_post, cells * sizeof(float), cudaMemcpyDeviceToHost));
+        checkCuda(cudaMemcpy(hPost.data(), d_post, cells * sizeof(float), cudaMemcpyDeviceToHost));
         std::vector<float> dp(2u * (std::size_t(ly) + 1u));
         std::vector<char> tbHost((std::size_t(lx) + 1u) * (std::size_t(ly) + 1u));
         std::string refPath;
         const float refScore = CalcAlnFlat(hPost.data(), lx, ly, dp.data(), tbHost.data(), refPath);
-        if (memcmp(&refScore, &outScore, sizeof(float)) != 0 || refPath != outPath)
+        if (std::memcmp(&refScore, &outScore, sizeof(float)) != 0 || refPath != outPath)
             Die("CUDA wavefront CalcAlnFlat mismatch (%ux%u): GPU=%.9g CPU=%.9g",
                 lx, ly, outScore, refScore);
         if (oldPath != nullptr) {
@@ -108,16 +125,19 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
                 unsigned i = 0, j = 0;
                 double sum = 0.0;
                 for (char step : merge) {
-                    if (step == 'B') sum += hPost[std::size_t(i) * ly + j];
-                    if (step != 'Y') ++i;
-                    if (step != 'X') ++j;
+                    if (step == 'B')
+                        sum += hPost[std::size_t(i) * ly + j];
+                    if (step != 'Y')
+                        ++i;
+                    if (step != 'X')
+                        ++j;
                 }
                 return sum;
             };
             const double refBefore = hostCross(*oldPath);
             const double refAfter = hostCross(outPath);
-            if (memcmp(&refBefore, &crossPair[0], sizeof(double)) != 0 ||
-                memcmp(&refAfter, &crossPair[1], sizeof(double)) != 0)
+            if (std::memcmp(&refBefore, &crossPair[0], sizeof(double)) != 0 ||
+                std::memcmp(&refAfter, &crossPair[1], sizeof(double)) != 0)
                 Die("CUDA crossScore mismatch (%ux%u)", lx, ly);
         }
     }
@@ -125,6 +145,11 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
 }
 
 } // namespace
+
+void ReleasePProgWorkspace()
+{
+    pprogWorkspace().clear();
+}
 
 void CudaNotePreparedRowPosts(const MPCFlat *m, bool ready)
 {
@@ -148,10 +173,10 @@ bool CudaBuildAndAlignAlns(MPCFlat &m, const MultiSequence &msa1, const MultiSeq
     if (!CudaBuildPost(m, msa1, msa2, nullptr))
         return false;
     try {
-        return runDeviceAlnFlat(buildPostCache().post.ptr,
+        return runDeviceAlnFlat(CudaGetCachedBuildPostDevicePtr(),
             msa1.GetColCount(), msa2.GetColCount(), oldPath, outGain, outScore, outPath);
     } catch (const std::exception &e) {
-        Log("CUDA wavefront AlnFlat fallback: %s\n", e.what());
+        ReportCudaFallback("wavefront AlnFlat", e.what());
         return false;
     }
 }
@@ -191,7 +216,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
         if (mapS1[s1] < 0) {
             mapS1[s1] = int(u1ToS1.size());
             u1ToS1.push_back(s1);
-            seqSpans.push_back(globalSeq(msa1.GetLabelStr(s1)));
+            seqSpans.push_back(globalSeqSpan(msa1.GetLabelStr(s1)));
         }
     }
     const unsigned u1Count = unsigned(u1ToS1.size());
@@ -201,7 +226,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
         if (mapS2[s2] < 0) {
             mapS2[s2] = int(u2ToS2.size());
             u2ToS2.push_back(s2);
-            const ResidueSpan sp = globalSeq(msa2.GetLabelStr(s2));
+            const ResidueSpan sp = globalSeqSpan(msa2.GetLabelStr(s2));
             maxLen2 = std::max(maxLen2, sp.len);
             seqSpans.push_back(sp);
         }
@@ -247,6 +272,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
     const unsigned hiSeq = std::max(seqCount1, seqCount2);
     ProgressStep(0, pairCount, "%s [%u x %u, %u pairs]", progressStr.c_str(), loSeq, hiSeq, pairCount);
 
+    CudaBatchStats &postStats = CudaStats().post;
     postStats.candidates += pairCount;
     std::stable_sort(work.begin(), work.end(), [](const Prepared &a, const Prepared &b) {
         if (a.rolling != b.rolling) return !a.rolling;
@@ -257,12 +283,11 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
     const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
 
     try {
-        Workspace &ws = workspace();
+        PairHmmWorkspace &ws = pairHmmWorkspace();
         auto &pws = pprogWorkspace();
-        if (contextWarmup().valid())
-            check(contextWarmup().get());
+        WaitCudaContextWarmup();
         ws.initExp();
-        const Model &model = syncModel(ws);
+        const Model &model = syncPairHmmModel(ws);
 
         std::vector<byte> lettersHost(letters);
         std::vector<Edge> edgesHost(letters);
@@ -271,8 +296,8 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
 #pragma omp parallel for num_threads(nThreads) schedule(static) if(nSpans >= 64 && nThreads > 1 && !omp_in_parallel())
         for (int i = 0; i < nSpans; ++i) {
             if (letterOffsets[i] >= 0) {
-                memcpy(lettersHost.data() + letterOffsets[i], seqSpans[i].data, seqSpans[i].len);
-                makeEdges(seqSpans[i], model, edgesHost.data() + letterOffsets[i]);
+                std::memcpy(lettersHost.data() + letterOffsets[i], seqSpans[i].data, seqSpans[i].len);
+                makePairHmmEdges(seqSpans[i], model, edgesHost.data() + letterOffsets[i]);
             }
         }
         ws.seq.upload(lettersHost.data(), letters);
@@ -360,7 +385,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
                 launchRollingPosterior(b, int(count), maxY, band, false, true);
             else
                 launchPosterior(b, int(count), 32 * ((maxY + 32) / 32), maxX, band, false, true);
-            check(cudaGetLastError());
+            checkCuda(cudaGetLastError());
 
             unsigned nnz = 0;
             ws.used.download(&nnz, 1);
@@ -368,7 +393,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
             ch.entriesPtr = entBuf.ptr;
             b.entries = ch.entriesPtr;
             launchPack(b, int(count));
-            check(cudaGetLastError());
+            checkCuda(cudaGetLastError());
 
             ch.res.resize(count);
             ws.results.download(ch.res.data(), count);
@@ -387,7 +412,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
                     const unsigned pIdx = ch.pairIdx[k];
                     const unsigned idA = unsigned(mapS1[seqIndexes1[pIdx]]);
                     const unsigned idB = u1Count + unsigned(mapS2[seqIndexes2[pIdx]]);
-                    verifyPair(seqSpans[idA], seqSpans[idB], ch.res[k],
+                    verifyPairHmmResult(seqSpans[idA], seqSpans[idB], ch.res[k],
                         hRows.data() + ch.jobs[k].rows,
                         ch.res[k].nnz ? hEnt.data() + ch.res[k].start : nullptr,
                         nullptr, allowBand, true);
@@ -460,10 +485,10 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
             for (const auto &chPtr : chunks) {
                 SubChunk &ch = *chPtr;
                 if (ch.rowsCount)
-                    check(cudaMemcpy(pws.csrRows.ptr + curR, ch.rowsPtr,
+                    checkCuda(cudaMemcpy(pws.csrRows.ptr + curR, ch.rowsPtr,
                         ch.rowsCount * sizeof(unsigned), cudaMemcpyDeviceToDevice));
                 if (ch.nnzCount)
-                    check(cudaMemcpy(pws.csrEntries.ptr + curE, ch.entriesPtr,
+                    checkCuda(cudaMemcpy(pws.csrEntries.ptr + curE, ch.entriesPtr,
                         ch.nnzCount * sizeof(Entry), cudaMemcpyDeviceToDevice));
                 for (unsigned k = 0; k < ch.jobs.size(); ++k) {
                     if (ch.res[k].retry)
@@ -477,12 +502,14 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
                 curE += ch.nnzCount;
             }
             if (!retryRowsHost.empty()) {
-                check(cudaMemcpy(pws.csrRows.ptr + curR, retryRowsHost.data(),
+                checkCuda(cudaMemcpy(pws.csrRows.ptr + curR, retryRowsHost.data(),
                     retryRowsHost.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
+                CudaStats().bytesToDevice += retryRowsHost.size() * sizeof(unsigned);
             }
             if (!retryEntriesHost.empty()) {
-                check(cudaMemcpy(pws.csrEntries.ptr + curE, retryEntriesHost.data(),
+                checkCuda(cudaMemcpy(pws.csrEntries.ptr + curE, retryEntriesHost.data(),
                     retryEntriesHost.size() * sizeof(Entry), cudaMemcpyHostToDevice));
+                CudaStats().bytesToDevice += retryEntriesHost.size() * sizeof(Entry);
             }
             dCsrRowsPtr = pws.csrRows.ptr;
             dCsrEntriesPtr = pws.csrEntries.ptr;
@@ -492,7 +519,8 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
         for (unsigned p = 0; p < pairCount; ++p)
             sumEA += pairScores[p];
         outAvgEA = sumEA / pairCount;
-        ProgressStep(pairCount - 1u, pairCount, "%s [%u x %u, %u pairs]", progressStr.c_str(), loSeq, hiSeq, pairCount);
+        ProgressStep(pairCount - 1u, pairCount, "%s [%u x %u, %u pairs]",
+            progressStr.c_str(), loSeq, hiSeq, pairCount);
 
         const unsigned threads = std::max(1u, GetRequestedThreadCount());
         std::vector<std::int16_t> hostCol1ToPos1(std::size_t(cols1) * u1Count, -1);
@@ -532,9 +560,9 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
             std::vector<unsigned> hAllR(std::max(1u, allRows));
             std::vector<Entry> hAllE(std::max(1u, allEntries));
             if (allRows)
-                check(cudaMemcpy(hAllR.data(), dCsrRowsPtr, allRows * sizeof(unsigned), cudaMemcpyDeviceToHost));
+                checkCuda(cudaMemcpy(hAllR.data(), dCsrRowsPtr, allRows * sizeof(unsigned), cudaMemcpyDeviceToHost));
             if (allEntries)
-                check(cudaMemcpy(hAllE.data(), dCsrEntriesPtr, allEntries * sizeof(Entry), cudaMemcpyDeviceToHost));
+                checkCuda(cudaMemcpy(hAllE.data(), dCsrEntriesPtr, allEntries * sizeof(Entry), cudaMemcpyDeviceToHost));
             std::vector<MySparseMx *> refMxs(pairCount, nullptr);
             for (unsigned p = 0; p < pairCount; ++p) {
                 const auto &d = hostPairDescs[p];
@@ -548,9 +576,9 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
                 mx->m_LX = lx;
                 mx->m_LY = ly;
                 mx->m_VecSize = nnz;
-                memcpy(mx->m_Offsets, rOff, (lx + 1u) * sizeof(unsigned));
+                std::memcpy(mx->m_Offsets, rOff, (lx + 1u) * sizeof(unsigned));
                 if (nnz)
-                    memcpy(mx->m_ValueVec, hAllE.data() + d.entryBase, nnz * sizeof(Entry));
+                    std::memcpy(mx->m_ValueVec, hAllE.data() + d.entryBase, nnz * sizeof(Entry));
                 refMxs[p] = mx;
             }
             std::vector<float> refPost(postCells, 0.0f);
@@ -560,7 +588,7 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
             std::vector<float> gotPost(postCells);
             pws.post.download(gotPost.data(), postCells);
             for (std::size_t idx = 0; idx < postCells; ++idx) {
-                if (memcmp(&refPost[idx], &gotPost[idx], sizeof(float)) != 0)
+                if (std::memcmp(&refPost[idx], &gotPost[idx], sizeof(float)) != 0)
                     Die("CUDA CalcPosteriorFlat3 mismatch at %zu (%ux%u): GPU=%.9g CPU=%.9g",
                         idx, cols1, cols2, gotPost[idx], refPost[idx]);
             }
@@ -574,9 +602,10 @@ bool CudaAlignMSAsFlat(const std::string &progressStr,
             std::vector<char> tbHost((std::size_t(cols1) + 1u) * (std::size_t(cols2) + 1u));
             CalcAlnFlat(hostPost.data(), cols1, cols2, dp.data(), tbHost.data(), outPath);
         }
+        ++CudaStats().pprogJoins;
         return true;
     } catch (const std::exception &e) {
-        Log("CUDA AlignMSAsFlat fallback: %s\n", e.what());
+        ReportCudaFallback("AlignMSAsFlat", e.what());
         return false;
     }
 }
@@ -595,7 +624,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     std::vector<ResidueSpan> seqs;
     seqs.reserve(seqCount);
     for (unsigned i = 0; i < seqCount; ++i) {
-        const ResidueSpan sp = globalSeq(sequences.GetSequence(i)->m_Label);
+        const ResidueSpan sp = globalSeqSpan(sequences.GetSequence(i)->m_Label);
         if (!sp.data || sp.len == 0)
             return false;
         seqs.push_back(sp);
@@ -616,7 +645,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     ProgressStep(0, pairCount, "%u consensus seqs, mean EE %.2g", seqCount, 1.0);
     std::vector<byte> done;
     std::vector<float> scores(pairCount, 0.0f);
-    run(seqs, pairs, done, false, false, false, nullptr,
+    runPairHmmBatch(seqs, pairs, done, false, false, false, nullptr,
         [&](unsigned idx, const Job &j, const Result &r, const unsigned *, const Entry *, const char *) {
             scores[idx] = r.score / std::min(j.nx, j.ny);
         });
@@ -666,6 +695,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
 
     const double meanEA = pairCount ? (sumEA / pairCount) : 0.0;
     ProgressStep(pairCount - 1u, pairCount, "%u consensus seqs, mean EE %.2g", seqCount, 1.0 - meanEA);
+    ++CudaStats().eaDistBatches;
     return true;
 }
 

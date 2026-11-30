@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -10,6 +11,40 @@ struct USorterGpuCand {
     std::uint32_t count;
     std::uint32_t targetIdx;
 };
+
+namespace gpu_pairs {
+
+struct USorterTargetTriple {
+    std::uint32_t targetIdx;
+    std::uint16_t word;
+    std::uint16_t mult;
+};
+
+void launchUSorterScatterTargetWords(
+    const USorterTargetTriple *triples,
+    unsigned count,
+    std::uint16_t *wordTargetCounts,
+    std::size_t targetCap);
+
+void launchUSorterCountWordsBatch(
+    const std::uint16_t *wordTargetCounts,
+    std::size_t targetCap,
+    unsigned indexSize,
+    unsigned queryCount,
+    const std::uint32_t *qOffsets,
+    const std::uint16_t *qWords,
+    const std::uint16_t *qMults,
+    std::uint32_t *outU);
+
+void launchUSorterExtractCandidates(
+    const std::uint32_t *outU,
+    unsigned indexSize,
+    unsigned queryCount,
+    unsigned *outMaxU,
+    unsigned *outCandCount,
+    USorterGpuCand *outCands);
+
+} // namespace gpu_pairs
 
 bool CudaUSorterActive();
 void CudaUSorterSetBypass(bool bypass);

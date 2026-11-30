@@ -1,70 +1,20 @@
-// Included by the opt-in CUDA adapter to share its checked device buffers.
+#include "cuda_hmm_shared.h"
+#include "large_consistency.h"
+
 namespace {
 using namespace gpu_pairs;
 
-// Use pinned host memory for full PCIe Gen4 DMA bandwidth when allowed by
-// container rlimits, falling back transparently to ordinary heap memory.
-template<class T>
-struct HostStagingBuffer {
-    T *ptr = nullptr;
-    size_t capacity = 0;
-    bool pinned = false;
-
-    HostStagingBuffer() = default;
-    HostStagingBuffer(const HostStagingBuffer &) = delete;
-    HostStagingBuffer &operator=(const HostStagingBuffer &) = delete;
-
-    ~HostStagingBuffer() { release(); }
-
-    void release()
-    {
-        if (!ptr)
-            return;
-        if (pinned) {
-            if (cudaFreeHost(ptr) != cudaSuccess)
-                cudaGetLastError();
-        } else {
-            std::free(ptr);
-        }
-        ptr = nullptr;
-        capacity = 0;
-        pinned = false;
-    }
-
-    void reserve(size_t n)
-    {
-        if (n <= capacity)
-            return;
-        release();
-        const size_t bytes = n * sizeof(T);
-        void *p = nullptr;
-        if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess) {
-            ptr = static_cast<T *>(p);
-            capacity = n;
-            pinned = true;
-            return;
-        }
-        cudaGetLastError();
-        p = std::malloc(bytes);
-        if (!p)
-            throw std::bad_alloc();
-        ptr = static_cast<T *>(p);
-        capacity = n;
-        pinned = false;
-    }
-};
-
 // Lay out both orientations in the same (bridge sequence, bridge residue)
 // order as ConsPair, including the transposed half of the pair triangle.
-static void fillSequenceRows(MPCFlat &m, unsigned y, const vector<unsigned> &start,
+void fillSequenceRows(MPCFlat &m, unsigned y, const std::vector<unsigned> &start,
     RowOffset *outOffsets, RowOffset baseOffset, BridgeValue *outValues)
 {
     const unsigned length = m.GetSeqLength(y), n = m.GetSeqCount();
-    vector<RowOffset> localOff(length + 1, 0);
+    std::vector<RowOffset> localOff(length + 1, 0);
     for (unsigned z = 0; z < n; ++z) {
         if (z == y)
             continue;
-        const auto &a = m.GetSparsePost(m.GetPairIndex(min(y, z), max(y, z)));
+        const auto &a = m.GetSparsePost(m.GetPairIndex(std::min(y, z), std::max(y, z)));
         if (y < z) {
             for (unsigned i = 0; i < length; ++i)
                 localOff[i + 1] += a.m_Offsets[i + 1] - a.m_Offsets[i];
@@ -79,11 +29,11 @@ static void fillSequenceRows(MPCFlat &m, unsigned y, const vector<unsigned> &sta
     for (unsigned i = 0; i < length; ++i)
         outOffsets[i] = baseOffset + localOff[i];
 
-    vector<RowOffset> cursor = localOff;
+    std::vector<RowOffset> cursor = localOff;
     for (unsigned z = 0; z < n; ++z) {
         if (z == y)
             continue;
-        const auto &a = m.GetSparsePost(m.GetPairIndex(min(y, z), max(y, z)));
+        const auto &a = m.GetSparsePost(m.GetPairIndex(std::min(y, z), std::max(y, z)));
         const unsigned sz = start[z];
         if (y < z) {
             for (unsigned i = 0; i < length; ++i) {
@@ -112,16 +62,17 @@ struct LargeConsistencyStreams {
 
     LargeConsistencyStreams()
     {
-        check(cudaStreamCreateWithFlags(&streams[0], cudaStreamNonBlocking));
-        check(cudaStreamCreateWithFlags(&streams[1], cudaStreamNonBlocking));
-        check(cudaEventCreateWithFlags(&denseReady, cudaEventDisableTiming));
+        EnsureCudaDeviceSelected();
+        checkCuda(cudaStreamCreateWithFlags(&streams[0], cudaStreamNonBlocking));
+        checkCuda(cudaStreamCreateWithFlags(&streams[1], cudaStreamNonBlocking));
+        checkCuda(cudaEventCreateWithFlags(&denseReady, cudaEventDisableTiming));
     }
 
     ~LargeConsistencyStreams()
     {
-        if (denseReady && cudaEventDestroy(denseReady) != cudaSuccess) cudaGetLastError();
-        if (streams[0] && cudaStreamDestroy(streams[0]) != cudaSuccess) cudaGetLastError();
-        if (streams[1] && cudaStreamDestroy(streams[1]) != cudaSuccess) cudaGetLastError();
+        safeCudaEventDestroy(denseReady);
+        safeCudaStreamDestroy(streams[0]);
+        safeCudaStreamDestroy(streams[1]);
     }
 };
 
@@ -136,10 +87,10 @@ struct LargeConsistencyScratch {
     DeviceBuffer<float> pInOut[2], pSorted[2];
     DeviceBuffer<byte> sortScratch[2];
 
-    HostStagingBuffer<BridgeValue> hostBridge;
-    HostStagingBuffer<std::uint32_t> hostRy[2];
-    HostStagingBuffer<std::uint16_t> hostGx[2];
-    HostStagingBuffer<float> hostP[2];
+    PinnedHostBuffer<BridgeValue> hostBridge;
+    PinnedHostBuffer<std::uint32_t> hostRy[2];
+    PinnedHostBuffer<std::uint16_t> hostGx[2];
+    PinnedHostBuffer<float> hostP[2];
 };
 
 struct BatchPairItem {
@@ -151,13 +102,13 @@ struct BatchPairItem {
     std::uint16_t colBase;
 };
 
-static void uploadSequenceRangeRows(MPCFlat &m, unsigned seqLo, unsigned seqHi,
-    const vector<unsigned> &start, const vector<RowOffset> &sizes,
-    unsigned threads, HostStagingBuffer<BridgeValue> &hostBridge,
+void uploadSequenceRangeRows(MPCFlat &m, unsigned seqLo, unsigned seqHi,
+    const std::vector<unsigned> &start, const std::vector<RowOffset> &sizes,
+    unsigned threads, PinnedHostBuffer<BridgeValue> &hostBridge,
     BridgeValue *devValues, DeviceBuffer<RowOffset> &devRows, cudaStream_t stream)
 {
     const unsigned totalResidues = start[seqHi] - start[seqLo];
-    vector<RowOffset> offsets(totalResidues + 1, 0);
+    std::vector<RowOffset> offsets(totalResidues + 1, 0);
     RowOffset devCursor = 0;
     for (unsigned cLo = seqLo; cLo < seqHi; ) {
         unsigned cHi = cLo + 1;
@@ -165,7 +116,7 @@ static void uploadSequenceRangeRows(MPCFlat &m, unsigned seqLo, unsigned seqHi,
         while (cHi < seqHi && chunkEntries + sizes[cHi] <= hostBridge.capacity)
             chunkEntries += sizes[cHi++];
 
-        vector<RowOffset> seqOffsetInChunk(cHi - cLo + 1, 0);
+        std::vector<RowOffset> seqOffsetInChunk(cHi - cLo + 1, 0);
         for (unsigned y = cLo; y < cHi; ++y)
             seqOffsetInChunk[y - cLo + 1] = seqOffsetInChunk[y - cLo] + sizes[y];
 
@@ -181,30 +132,30 @@ static void uploadSequenceRangeRows(MPCFlat &m, unsigned seqLo, unsigned seqHi,
         }
 
         if (chunkEntries) {
-            check(cudaMemcpyAsync(devValues + devCursor, hostBridge.ptr,
+            checkCuda(cudaMemcpyAsync(devValues + devCursor, hostBridge.ptr,
                 chunkEntries * sizeof(BridgeValue), cudaMemcpyHostToDevice, stream));
-            check(cudaStreamSynchronize(stream));
-            bytesToDevice += chunkEntries * sizeof(BridgeValue);
+            checkCuda(cudaStreamSynchronize(stream));
+            CudaStats().bytesToDevice += chunkEntries * sizeof(BridgeValue);
         }
         devCursor += chunkEntries;
         cLo = cHi;
     }
     offsets[totalResidues] = devCursor;
     devRows.reserve(offsets.size());
-    check(cudaMemcpyAsync(devRows.ptr, offsets.data(),
+    checkCuda(cudaMemcpyAsync(devRows.ptr, offsets.data(),
         offsets.size() * sizeof(RowOffset), cudaMemcpyHostToDevice, stream));
-    check(cudaStreamSynchronize(stream));
-    bytesToDevice += offsets.size() * sizeof(RowOffset);
+    checkCuda(cudaStreamSynchronize(stream));
+    CudaStats().bytesToDevice += offsets.size() * sizeof(RowOffset);
 }
 
-static void unpackCompletedSlot(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
-    unsigned threads, const vector<BatchPairItem> &items, const float *hostP, bool verify)
+void unpackCompletedSlot(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
+    unsigned threads, const std::vector<BatchPairItem> &items, const float *hostP, bool verify)
 {
     const int nPairs = int(items.size());
     if (verify) {
         for (int idx = 0; idx < nPairs; ++idx) {
             const BatchPairItem item = items[idx];
-            const unsigned beginY = max(item.x + 1, lo);
+            const unsigned beginY = std::max(item.x + 1, lo);
             const bool sample = (item.x == 0 || item.x == hi / 2) &&
                 (item.y == beginY || item.y + 1 == hi);
             if (!sample)
@@ -214,7 +165,7 @@ static void unpackCompletedSlot(MPCFlat &m, unsigned lo, unsigned hi, unsigned i
             const float *got = hostP + item.base;
             for (unsigned k = 0; k < item.count; ++k) {
                 const float expected = dst.GetProb_Offset(k);
-                if (memcmp(&expected, got + k, sizeof(float)))
+                if (std::memcmp(&expected, got + k, sizeof(float)))
                     Die("Large CUDA consistency mismatch: iter %u pair %u entry %u",
                         iter, item.pair, k);
             }
@@ -228,7 +179,7 @@ static void unpackCompletedSlot(MPCFlat &m, unsigned lo, unsigned hi, unsigned i
         auto &dst = m.GetUpdatedSparsePost(item.pair);
         const unsigned lx = a.m_LX;
         if (iter == 0) {
-            memcpy(dst.m_Offsets, a.m_Offsets, (lx + 1) * sizeof(unsigned));
+            std::memcpy(dst.m_Offsets, a.m_Offsets, (lx + 1) * sizeof(unsigned));
             const float *probs = hostP + item.base;
             for (unsigned k = 0; k < item.count; ++k) {
                 dst.SetCol_Offset(k, a.GetCol_Offset(k));
@@ -242,8 +193,8 @@ static void unpackCompletedSlot(MPCFlat &m, unsigned lo, unsigned hi, unsigned i
     }
 }
 
-static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
-    const vector<unsigned> &start, const vector<RowOffset> &sizes,
+void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
+    const std::vector<unsigned> &start, const std::vector<RowOffset> &sizes,
     unsigned maxBatchCols, unsigned slotMaxEdges, unsigned threads,
     LargeConsistencyScratch &sc, LargeConsistencyStreams &st, bool verify)
 {
@@ -258,15 +209,15 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
     unsigned endBit = 1;
     while ((1u << endBit) < slabResidues)
         ++endBit;
-    const size_t sortBytes = largeSortScratchBytes(slotMaxEdges, endBit);
+    const std::size_t sortBytes = largeSortScratchBytes(slotMaxEdges, endBit);
     for (int s = 0; s < 2; ++s) {
         sc.sortScratch[s].reserve(sortBytes);
-        sc.ryOffsets[s].reserve(size_t(slabResidues) + 2);
+        sc.ryOffsets[s].reserve(std::size_t(slabResidues) + 2);
     }
 
     const unsigned totalResidues = start.back();
     const float scale = 1.0f / float(m.GetSeqCount());
-    vector<BatchPairItem> slotPairs[2];
+    std::vector<BatchPairItem> slotPairs[2];
     bool slotPending[2] = {false, false};
 
     for (unsigned x0 = 0; x0 + 1 < hi; ) {
@@ -298,20 +249,20 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
             leftValues = sc.outsideValues.ptr;
         }
 
-        check(cudaMemsetAsync(sc.dense.ptr, 0,
-            size_t(totalResidues) * batchCols * sizeof(float), st.streams[0]));
+        checkCuda(cudaMemsetAsync(sc.dense.ptr, 0,
+            std::size_t(totalResidues) * batchCols * sizeof(float), st.streams[0]));
         expandLargeRows(leftRows, leftValues, sc.dense.ptr, batchCols, batchCols, st.streams[0]);
-        check(cudaGetLastError());
-        check(cudaEventRecord(st.denseReady, st.streams[0]));
-        check(cudaStreamWaitEvent(st.streams[1], st.denseReady, 0));
+        checkCuda(cudaGetLastError());
+        checkCuda(cudaEventRecord(st.denseReady, st.streams[0]));
+        checkCuda(cudaStreamWaitEvent(st.streams[1], st.denseReady, 0));
 
         unsigned curX = x0;
-        unsigned curY = max(curX + 1, lo);
+        unsigned curY = std::max(curX + 1, lo);
         unsigned subBatchIdx = 0;
         while (curX < x1) {
             const unsigned slot = subBatchIdx & 1u;
             if (slotPending[slot]) {
-                check(cudaStreamSynchronize(st.streams[slot]));
+                checkCuda(cudaStreamSynchronize(st.streams[slot]));
                 unpackCompletedSlot(m, lo, hi, iter, threads,
                     slotPairs[slot], sc.hostP[slot].ptr, verify);
                 slotPending[slot] = false;
@@ -323,13 +274,13 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
             while (curX < x1) {
                 if (curY >= hi) {
                     ++curX;
-                    curY = max(curX + 1, lo);
+                    curY = std::max(curX + 1, lo);
                     continue;
                 }
                 const unsigned pair = m.GetPairIndex(curX, curY);
                 const auto &a = m.GetSparsePost(pair);
                 const unsigned cnt = a.m_Offsets[a.m_LX];
-                if (!batchPairs.empty() && uint64_t(edgeCount) + cnt > slotMaxEdges)
+                if (!batchPairs.empty() && std::uint64_t(edgeCount) + cnt > slotMaxEdges)
                     break;
                 if (cnt > slotMaxEdges)
                     throw std::runtime_error("Single pair exceeds consistency batch edge limit");
@@ -364,13 +315,13 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
                 }
 
                 cudaStream_t stream = st.streams[slot];
-                check(cudaMemcpyAsync(sc.ryIn[slot].ptr, sc.hostRy[slot].ptr,
-                    size_t(edgeCount) * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
-                check(cudaMemcpyAsync(sc.gxIn[slot].ptr, sc.hostGx[slot].ptr,
-                    size_t(edgeCount) * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
-                check(cudaMemcpyAsync(sc.pInOut[slot].ptr, sc.hostP[slot].ptr,
-                    size_t(edgeCount) * sizeof(float), cudaMemcpyHostToDevice, stream));
-                bytesToDevice += size_t(edgeCount) *
+                checkCuda(cudaMemcpyAsync(sc.ryIn[slot].ptr, sc.hostRy[slot].ptr,
+                    std::size_t(edgeCount) * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
+                checkCuda(cudaMemcpyAsync(sc.gxIn[slot].ptr, sc.hostGx[slot].ptr,
+                    std::size_t(edgeCount) * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+                checkCuda(cudaMemcpyAsync(sc.pInOut[slot].ptr, sc.hostP[slot].ptr,
+                    std::size_t(edgeCount) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                CudaStats().bytesToDevice += std::size_t(edgeCount) *
                     (sizeof(std::uint32_t) + sizeof(std::uint16_t) + sizeof(float));
 
                 runLargeEdgeBatch(
@@ -384,9 +335,9 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
                     sc.pInOut[slot].ptr, sc.pSorted[slot].ptr,
                     sc.ryOffsets[slot].ptr, scale, stream);
 
-                check(cudaMemcpyAsync(sc.hostP[slot].ptr, sc.pInOut[slot].ptr,
-                    size_t(edgeCount) * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                bytesToHost += size_t(edgeCount) * sizeof(float);
+                checkCuda(cudaMemcpyAsync(sc.hostP[slot].ptr, sc.pInOut[slot].ptr,
+                    std::size_t(edgeCount) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CudaStats().bytesToHost += std::size_t(edgeCount) * sizeof(float);
                 slotPending[slot] = true;
                 ++subBatchIdx;
             }
@@ -394,7 +345,7 @@ static void updateLargeSlab(MPCFlat &m, unsigned lo, unsigned hi, unsigned iter,
 
         for (unsigned slot = 0; slot < 2u; ++slot) {
             if (slotPending[slot]) {
-                check(cudaStreamSynchronize(st.streams[slot]));
+                checkCuda(cudaStreamSynchronize(st.streams[slot]));
                 unpackCompletedSlot(m, lo, hi, iter, threads,
                     slotPairs[slot], sc.hostP[slot].ptr, verify);
                 slotPending[slot] = false;
@@ -417,15 +368,15 @@ bool CudaLargeConsistency(MPCFlat &m)
                 return false;
     }
 
-    vector<unsigned> start(n + 1, 0);
-    vector<RowOffset> sizes(n, 0);
+    std::vector<unsigned> start(n + 1, 0);
+    std::vector<RowOffset> sizes(n, 0);
     unsigned longest = 0;
     for (unsigned x = 0; x < n; ++x) {
         const unsigned len = m.GetSeqLength(x);
         if (!len || len > 65535u || len > UINT_MAX - start[x])
             return false;
         start[x + 1] = start[x] + len;
-        longest = max(longest, len);
+        longest = std::max(longest, len);
     }
     const unsigned totalResidues = start.back();
     RowOffset totalNnz = 0;
@@ -437,62 +388,62 @@ bool CudaLargeConsistency(MPCFlat &m)
         sizes[ends.first] += cnt;
         sizes[ends.second] += cnt;
         totalNnz += cnt;
-        maxPairNnz = max(maxPairNnz, cnt);
+        maxPairNnz = std::max(maxPairNnz, cnt);
     }
-    const RowOffset maxSize = *max_element(sizes.begin(), sizes.end());
+    const RowOffset maxSize = *std::max_element(sizes.begin(), sizes.end());
     if (!maxSize || !totalNnz)
         return false;
     const RowOffset totalBridgeEntries = 2 * totalNnz;
 
     unsigned finished = 0;
     try {
-        workspace().releaseScratch();
-        retained.clear();
+        pairHmmWorkspace().releaseScratch();
+        retainedPosteriors().clear();
         CudaReleaseBuildPost(&m);
 
-        size_t freeBytes = 0, totalBytes = 0;
-        check(cudaMemGetInfo(&freeBytes, &totalBytes));
-        const size_t safetyMargin = max(size_t(1536ULL << 20), freeBytes / 16);
+        std::size_t freeBytes = 0, totalBytes = 0;
+        checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+        const std::size_t safetyMargin = std::max(std::size_t(1536ULL << 20), freeBytes / 16);
         if (freeBytes <= safetyMargin)
             return false;
-        const size_t budget = freeBytes - safetyMargin;
+        const std::size_t budget = freeBytes - safetyMargin;
 
-        const unsigned slotMaxEdges = max(maxPairNnz,
-            unsigned(min<RowOffset>(32ULL * 1024 * 1024, totalNnz)));
+        const unsigned slotMaxEdges = std::max(maxPairNnz,
+            unsigned(std::min<RowOffset>(32ULL * 1024 * 1024, totalNnz)));
         unsigned endBitMax = 1;
         while ((1u << endBitMax) < totalResidues)
             ++endBitMax;
-        const size_t sortBytesMax = largeSortScratchBytes(slotMaxEdges, endBitMax);
-        const size_t singleSlotBytes = size_t(slotMaxEdges) *
+        const std::size_t sortBytesMax = largeSortScratchBytes(slotMaxEdges, endBitMax);
+        const std::size_t singleSlotBytes = std::size_t(slotMaxEdges) *
             (4 * sizeof(std::uint32_t) + 2 * sizeof(std::uint16_t) + 2 * sizeof(float))
-            + sortBytesMax + (size_t(totalResidues) + 4) * sizeof(std::uint32_t);
-        const size_t edgeBufBytes = 2 * singleSlotBytes
-            + (size_t(totalResidues) + 4) * sizeof(RowOffset);
+            + sortBytesMax + (std::size_t(totalResidues) + 4) * sizeof(std::uint32_t);
+        const std::size_t edgeBufBytes = 2 * singleSlotBytes
+            + (std::size_t(totalResidues) + 4) * sizeof(RowOffset);
         if (edgeBufBytes >= budget)
             return false;
 
-        const size_t perColBytes = size_t(totalResidues) * sizeof(float);
+        const std::size_t perColBytes = std::size_t(totalResidues) * sizeof(float);
         unsigned maxBatchCols = 0;
         RowOffset slabEntries = 0;
         RowOffset outsideCapEntries = 0;
 
-        const size_t singleSlabBytes = size_t(totalBridgeEntries) * sizeof(BridgeValue);
-        const unsigned targetColsSingle = min(8192u, min(65535u, totalResidues));
-        const unsigned minColsPreferred = max(longest, min(4096u, min(65535u, totalResidues)));
+        const std::size_t singleSlabBytes = std::size_t(totalBridgeEntries) * sizeof(BridgeValue);
+        const unsigned targetColsSingle = std::min(8192u, std::min(65535u, totalResidues));
+        const unsigned minColsPreferred = std::max(longest, std::min(4096u, std::min(65535u, totalResidues)));
 
-        if (singleSlabBytes + edgeBufBytes + size_t(minColsPreferred) * perColBytes <= budget) {
+        if (singleSlabBytes + edgeBufBytes + std::size_t(minColsPreferred) * perColBytes <= budget) {
             slabEntries = totalBridgeEntries;
-            const size_t remForDense = budget - singleSlabBytes - edgeBufBytes;
-            maxBatchCols = unsigned(min<size_t>(targetColsSingle, remForDense / perColBytes));
-            maxBatchCols = max(maxBatchCols, longest);
+            const std::size_t remForDense = budget - singleSlabBytes - edgeBufBytes;
+            maxBatchCols = unsigned(std::min<std::size_t>(targetColsSingle, remForDense / perColBytes));
+            maxBatchCols = std::max(maxBatchCols, longest);
         } else {
-            outsideCapEntries = max(maxSize, min<RowOffset>(totalBridgeEntries, 64ULL * 1024 * 1024));
-            const size_t outsideBytes = size_t(outsideCapEntries) * sizeof(BridgeValue)
-                + (size_t(minColsPreferred) + 4) * sizeof(RowOffset);
+            outsideCapEntries = std::max(maxSize, std::min<RowOffset>(totalBridgeEntries, 64ULL * 1024 * 1024));
+            const std::size_t outsideBytes = std::size_t(outsideCapEntries) * sizeof(BridgeValue)
+                + (std::size_t(minColsPreferred) + 4) * sizeof(RowOffset);
             unsigned chosenCols = minColsPreferred;
-            if (edgeBufBytes + outsideBytes + size_t(chosenCols) * perColBytes + maxSize * sizeof(BridgeValue) > budget)
+            if (edgeBufBytes + outsideBytes + std::size_t(chosenCols) * perColBytes + maxSize * sizeof(BridgeValue) > budget)
                 chosenCols = longest;
-            const size_t fixedMulti = edgeBufBytes + outsideBytes + size_t(chosenCols) * perColBytes;
+            const std::size_t fixedMulti = edgeBufBytes + outsideBytes + std::size_t(chosenCols) * perColBytes;
             if (fixedMulti >= budget)
                 return false;
             slabEntries = (budget - fixedMulti) / sizeof(BridgeValue);
@@ -500,26 +451,26 @@ bool CudaLargeConsistency(MPCFlat &m)
                 return false;
             maxBatchCols = chosenCols;
         }
-        maxBatchCols = min(65535u, maxBatchCols);
+        maxBatchCols = std::min(65535u, maxBatchCols);
         if (const char *forceSlabs = getenv("MUSCLE_CUDA_FORCE_SLABS")) {
-            const int target = atoi(forceSlabs);
+            const int target = std::atoi(forceSlabs);
             if (target > 1) {
-                slabEntries = max(maxSize, (totalBridgeEntries + unsigned(target) - 1) / unsigned(target));
+                slabEntries = std::max(maxSize, (totalBridgeEntries + unsigned(target) - 1) / unsigned(target));
                 if (!outsideCapEntries)
-                    outsideCapEntries = max(maxSize, min<RowOffset>(totalBridgeEntries, 64ULL * 1024 * 1024));
+                    outsideCapEntries = std::max(maxSize, std::min<RowOffset>(totalBridgeEntries, 64ULL * 1024 * 1024));
             }
         }
         if (const char *forceCols = getenv("MUSCLE_CUDA_FORCE_BATCH_COLS")) {
-            const int cols = atoi(forceCols);
+            const int cols = std::atoi(forceCols);
             if (cols > 0)
-                maxBatchCols = max(longest, min(maxBatchCols, unsigned(cols)));
+                maxBatchCols = std::max(longest, std::min(maxBatchCols, unsigned(cols)));
         }
         if (maxBatchCols < longest)
             return false;
 
         LargeConsistencyStreams st;
         LargeConsistencyScratch sc;
-        sc.dense.reserve(size_t(totalResidues) * maxBatchCols);
+        sc.dense.reserve(std::size_t(totalResidues) * maxBatchCols);
         if (outsideCapEntries)
             sc.outsideValues.reserve(outsideCapEntries);
         for (int s = 0; s < 2; ++s) {
@@ -531,13 +482,13 @@ bool CudaLargeConsistency(MPCFlat &m)
             sc.gxSorted[s].reserve(slotMaxEdges);
             sc.pInOut[s].reserve(slotMaxEdges);
             sc.pSorted[s].reserve(slotMaxEdges);
-            sc.hostRy[s].reserve(slotMaxEdges);
-            sc.hostGx[s].reserve(slotMaxEdges);
-            sc.hostP[s].reserve(slotMaxEdges);
+            sc.hostRy[s].reserve(slotMaxEdges, false);
+            sc.hostGx[s].reserve(slotMaxEdges, false);
+            sc.hostP[s].reserve(slotMaxEdges, false);
         }
 
-        const RowOffset hostChunkEntries = max(maxSize, min<RowOffset>(slabEntries, 128ULL * 1024 * 1024));
-        sc.hostBridge.reserve(hostChunkEntries);
+        const RowOffset hostChunkEntries = std::max(maxSize, std::min<RowOffset>(slabEntries, 128ULL * 1024 * 1024));
+        sc.hostBridge.reserve(hostChunkEntries, false);
 
         const unsigned numPairs = unsigned(m.m_Pairs.size());
         for (unsigned p = 0; p < numPairs; ++p) {
@@ -553,7 +504,7 @@ bool CudaLargeConsistency(MPCFlat &m)
             dst.m_Y = a.m_Y;
         }
 
-        const unsigned threads = max(1u, GetRequestedThreadCount());
+        const unsigned threads = std::max(1u, GetRequestedThreadCount());
         const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr ||
             getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr;
 
@@ -573,13 +524,14 @@ bool CudaLargeConsistency(MPCFlat &m)
             }
             if (!verify)
                 ProgressStep(numPairs - 1, numPairs, "Consistency (%u/%u)", iter + 1, m.m_ConsistencyIterCount);
-            swap(m.m_ptrSparsePosts, m.m_ptrUpdatedSparsePosts);
+            std::swap(m.m_ptrSparsePosts, m.m_ptrUpdatedSparsePosts);
             ++finished;
+            ++CudaStats().largeConsPasses;
             Log("CUDA large consistency: %u sequences, pass %u, %u slabs\n", n, finished, slabs);
         }
         return true;
     } catch (const std::exception &e) {
-        Log("CUDA large consistency fallback after %u passes: %s\n", finished, e.what());
+        ReportCudaFallback("large consistency", e.what());
         if (!finished)
             return false;
         for (unsigned iter = finished; iter < m.m_ConsistencyIterCount; ++iter)

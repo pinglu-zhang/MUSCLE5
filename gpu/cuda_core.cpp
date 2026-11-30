@@ -1,0 +1,272 @@
+#include "cuda_core.h"
+#include "muscle.h"
+#include "mega.h"
+#include "cuda_pairs.h"
+#include "cuda_hmm_shared.h"
+#include "cuda_usorter.h"
+#include "cuda_transaln.h"
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <future>
+#include <mutex>
+#include <system_error>
+#include <unordered_set>
+
+extern bool opt_gpu, optused_gpu;
+
+#if !defined(__GNUC__) || defined(__clang__) || !defined(__AVX2__) || !defined(__FMA__) || !defined(__FAST_MATH__)
+#error "The CUDA protein backend requires the GCC AVX2/FMA fast-math CPU reference build"
+#endif
+
+namespace {
+
+int g_CudaDeviceId = 0;
+bool g_CudaDeviceEligible = false;
+std::atomic<bool> g_CudaContextStarted{false};
+std::atomic<bool> g_CudaDeviceValidated{false};
+
+std::shared_future<cudaError_t> &contextWarmup()
+{
+    static std::shared_future<cudaError_t> ready;
+    return ready;
+}
+
+std::mutex &fallbackMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_set<std::string> &warnedFallbackStages()
+{
+    static std::unordered_set<std::string> stages;
+    return stages;
+}
+
+void startCudaContextWarmup()
+{
+    if (!opt(gpu) || contextWarmup().valid())
+        return;
+    const int devId = g_CudaDeviceId;
+    try {
+        contextWarmup() = std::async(std::launch::async, [devId] {
+            int devCount = 0;
+            const auto cntStatus = cudaGetDeviceCount(&devCount);
+            if (cntStatus != cudaSuccess)
+                return cntStatus;
+            if (devId < 0 || devId >= devCount)
+                return cudaErrorInvalidDevice;
+            g_CudaDeviceValidated.store(true, std::memory_order_relaxed);
+            const auto status = cudaSetDevice(devId);
+            if (status != cudaSuccess)
+                return status;
+            g_CudaContextStarted.store(true, std::memory_order_relaxed);
+            try {
+                InitPairHmmExpTable();
+            } catch (const std::exception &) {
+                return cudaErrorMemoryAllocation;
+            }
+            return cudaSuccess;
+        }).share();
+    } catch (const std::system_error &) {
+    }
+}
+
+} // namespace
+
+double CudaClockSeconds()
+{
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool CudaForceGpuKernels()
+{
+    static const int cached = [] {
+        return (getenv("MUSCLE_CUDA_VERIFY") != nullptr ||
+            getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr ||
+            getenv("MUSCLE_CUDA_FORCE_CLUST") != nullptr ||
+            getenv("MUSCLE_CUDA_FORCE_BUILDPOST") != nullptr) ? 1 : 0;
+    }();
+    return cached != 0;
+}
+
+int GetCudaDeviceId()
+{
+    return g_CudaDeviceId;
+}
+
+void SetCudaDeviceId(int deviceId)
+{
+    g_CudaDeviceId = deviceId;
+    g_CudaDeviceValidated.store(false, std::memory_order_relaxed);
+}
+
+void EnsureCudaDeviceSelected()
+{
+    if (!g_CudaDeviceValidated.load(std::memory_order_relaxed)) {
+        int devCount = 0;
+        checkCuda(cudaGetDeviceCount(&devCount));
+        if (g_CudaDeviceId < 0 || g_CudaDeviceId >= devCount)
+            Die("Invalid -gpu_device %d (available CUDA devices: %d)", g_CudaDeviceId, devCount);
+        g_CudaDeviceValidated.store(true, std::memory_order_relaxed);
+    }
+    checkCuda(cudaSetDevice(g_CudaDeviceId));
+    g_CudaContextStarted.store(true, std::memory_order_relaxed);
+}
+
+void NoteCudaContextActive()
+{
+    g_CudaContextStarted.store(true, std::memory_order_relaxed);
+}
+
+bool CudaContextActive()
+{
+    return g_CudaContextStarted.load(std::memory_order_relaxed);
+}
+
+bool HasCudaContextWarmup()
+{
+    return contextWarmup().valid();
+}
+
+bool PollCudaContextWarmupOk()
+{
+    if (!contextWarmup().valid())
+        return true;
+    return contextWarmup().get() == cudaSuccess;
+}
+
+void WaitCudaContextWarmup()
+{
+    if (contextWarmup().valid())
+        checkCuda(contextWarmup().get());
+}
+
+bool CudaProfileEnabled()
+{
+    return opt(gpu) && !omp_in_parallel() && (optset_align || optset_super5) &&
+        (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo) && !Mega::m_Loaded;
+}
+
+bool CudaDeviceEligible()
+{
+    return CudaProfileEnabled() && g_CudaDeviceEligible;
+}
+
+bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligible)
+{
+    SetCudaDeviceId(deviceId);
+    if (!opt(gpu) || (!optset_align && !optset_super5)) {
+        g_CudaDeviceEligible = false;
+        return false;
+    }
+
+    if (explicitDevice || workloadEligible) {
+        int devCount = 0;
+        const cudaError_t st = cudaGetDeviceCount(&devCount);
+        if (st != cudaSuccess) {
+            if (explicitDevice)
+                Die("CUDA device query failed: %s", cudaGetErrorString(st));
+            g_CudaDeviceEligible = false;
+            ReportCudaFallback("device initialization", cudaGetErrorString(st));
+            return false;
+        }
+        if (deviceId < 0 || deviceId >= devCount) {
+            if (explicitDevice)
+                Die("Invalid -gpu_device %d (available CUDA devices: %d)", deviceId, devCount);
+            g_CudaDeviceEligible = false;
+            ReportCudaFallback("device initialization", "no CUDA devices available");
+            return false;
+        }
+        g_CudaDeviceValidated.store(true, std::memory_order_relaxed);
+        if (workloadEligible) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, deviceId) == cudaSuccess) {
+                const double gib = double(prop.totalGlobalMem) / double(1ULL << 30);
+                ProgressLog("GPU: CUDA device %d (%s, %.1f GiB)\n", deviceId, prop.name, gib);
+            } else {
+                cudaGetLastError();
+                ProgressLog("GPU: CUDA device %d enabled\n", deviceId);
+            }
+        }
+    }
+
+    g_CudaDeviceEligible = workloadEligible;
+    if (workloadEligible)
+        startCudaContextWarmup();
+    return g_CudaDeviceEligible;
+}
+
+CudaRuntimeStats &CudaStats()
+{
+    static CudaRuntimeStats stats;
+    return stats;
+}
+
+std::string FormatCudaBytes(std::size_t bytes)
+{
+    char buf[48];
+    if (bytes >= (1ULL << 30))
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", double(bytes) / double(1ULL << 30));
+    else if (bytes >= (1ULL << 20))
+        std::snprintf(buf, sizeof(buf), "%.1f MiB", double(bytes) / double(1ULL << 20));
+    else if (bytes >= (1ULL << 10))
+        std::snprintf(buf, sizeof(buf), "%.1f KiB", double(bytes) / double(1ULL << 10));
+    else
+        std::snprintf(buf, sizeof(buf), "%zu B", bytes);
+    return std::string(buf);
+}
+
+void ReportCudaFallback(const char *stage, const char *reason)
+{
+    const char *msg = (reason && reason[0]) ? reason : "unknown error";
+    Log("CUDA %s fallback: %s\n", stage, msg);
+    bool shouldWarn = false;
+    {
+        std::lock_guard<std::mutex> lock(fallbackMutex());
+        shouldWarn = warnedFallbackStages().emplace(stage ? stage : "runtime").second;
+    }
+    if (shouldWarn)
+        ProgressLog("GPU warning: %s fell back to CPU (%s)\n", stage, msg);
+}
+
+void ReportCudaPairs()
+{
+    if (!opt(gpu))
+        return;
+    if (contextWarmup().valid())
+        contextWarmup().wait();
+
+    CudaReleaseBuildPost(nullptr);
+    ReleasePairHmmWorkspace();
+    ReleasePProgWorkspace();
+    CudaReleaseTransAln();
+    CudaUSorterReleaseAll();
+
+    const CudaRuntimeStats &st = CudaStats();
+    if (st.usorterBatches)
+        Log("CUDA USorter word-count batches: %zu\n", st.usorterBatches);
+    if (st.score.candidates)
+        Log("CUDA score batch: %zu/%zu pairs on GPU\n", st.score.gpu, st.score.candidates);
+    if (st.buildPostCandidates)
+        Log("CUDA profile buildpost: %zu/%zu joins on GPU\n", st.buildPostCalls, st.buildPostCandidates);
+    if (st.pprogJoins)
+        Log("CUDA progressive profile joins: %zu\n", st.pprogJoins);
+    if (st.eaDistBatches)
+        Log("CUDA consensus distance batches: %zu\n", st.eaDistBatches);
+    if (st.transAlnCalls)
+        Log("CUDA transitive expansions: %zu\n", st.transAlnCalls);
+
+    const unsigned totalConsPasses = st.directConsPasses + st.blockedConsPasses + st.largeConsPasses;
+    Log("CUDA posterior batch: %zu/%zu pairs on GPU\n"
+        "CUDA center trials: %zu/%zu; band attempts=%zu, full retries=%zu\n"
+        "CUDA consistency passes: %u (direct=%u, blocked=%u, large=%u)\n"
+        "CUDA transfer bytes: H2D %zu (%s), D2H %zu (%s)\n",
+        st.post.gpu, st.post.candidates,
+        st.center.gpu, st.center.candidates, st.post.attempts, st.post.retries,
+        totalConsPasses, st.directConsPasses, st.blockedConsPasses, st.largeConsPasses,
+        st.bytesToDevice, FormatCudaBytes(st.bytesToDevice).c_str(),
+        st.bytesToHost, FormatCudaBytes(st.bytesToHost).c_str());
+}

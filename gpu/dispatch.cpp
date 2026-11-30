@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "mega.h"
 #include "mpcflat.h"
 #include <algorithm>
 #include <cstdlib>
@@ -77,10 +78,12 @@ bool ShouldActivateCudaForInput(const MultiSequence &sequences)
 void ParseBackendOptions(int argc, char **argv)
 {
     MyCmdLine(argc, argv);
-    if (optset_gpu_device)
-        optused_gpu_device = true;
-    if (opt_gpu && (optset_align || optset_super5))
-        optused_gpu = true;
+    if (optset_align || optset_super5) {
+        if (opt_gpu)
+            optused_gpu = true;
+        if (optset_gpu_device)
+            optused_gpu_device = true;
+    }
 }
 
 void FinishBackendOptions(bool all)
@@ -93,19 +96,37 @@ void FinishBackendOptions(bool all)
 void LoadBackendInput(MultiSequence &sequences)
 {
     LoadInput(sequences);
+    // When -minsuper delegates from cmd_align() to cmd_super5(), wait for the super5 load.
+    if (optset_minsuper && !optset_super5 && sequences.GetSeqCount() >= opt(minsuper))
+        return;
     if (!opt_gpu || (!optset_align && !optset_super5))
         return;
 
-    const bool useGpu = ShouldActivateCudaForInput(sequences);
-    if (!useGpu && !optset_gpu_device)
+    const int devId = optset_gpu_device ? int(opt_gpu_device) : 0;
+    if (Mega::m_Loaded) {
+        ProgressLog("GPU: skipped (-mega profile inputs use CPU)\n");
+        if (optset_gpu_device) {
+            if (!EnsureCudaRuntimeActivated())
+                Die("Cannot register CUDA runtime cleanup");
+            ConfigureCudaBackend(devId, true, false);
+        }
         return;
+    }
+
+    const bool useGpu = ShouldActivateCudaForInput(sequences);
+    if (!useGpu) {
+        ProgressLog("GPU: skipped (workload below GPU threshold, using CPU)\n");
+        if (!optset_gpu_device)
+            return;
+        if (!EnsureCudaRuntimeActivated())
+            Die("Cannot register CUDA runtime cleanup");
+        ConfigureCudaBackend(devId, true, false);
+        return;
+    }
 
     if (!EnsureCudaRuntimeActivated())
         Die("Cannot register CUDA runtime cleanup");
-    if (optset_gpu_device)
-        SetCudaDeviceId(int(opt_gpu_device));
-    ConfigureCudaWorkload(sequences);
-    if (useGpu)
+    if (ConfigureCudaBackend(devId, optset_gpu_device, true))
         g_UseCudaBackend = true;
 }
 
@@ -114,8 +135,7 @@ bool DispatchCudaMpc(MPCFlat &model, vector<byte> &done, unsigned &completed)
     const unsigned pairs = unsigned(model.m_Pairs.size());
     if (pairs < 16 || !CudaProfileEnabled())
         return false;
-    ProgressStep(0, pairs, "Calc posteriors");
-    CudaMpcPosteriors(model, done);
+    CudaMpcPosteriors(model, done, true);
     completed = unsigned(count(done.begin(), done.end(), byte(1)));
     if (completed != pairs)
         return false;
@@ -133,26 +153,13 @@ bool DispatchCudaProfile(const string &progress, const MultiSequence &left,
         return false;
     const unsigned lo = min(left.GetSeqCount(), right.GetSeqCount());
     const unsigned hi = max(left.GetSeqCount(), right.GetSeqCount());
-    ProgressStep(0, pairs, "%s [%u x %u, %u pairs]", progress.c_str(), lo, hi, pairs);
     vector<float> scores;
-    CudaProfilePosteriors(left, right, rows, columns, posts, scores, done);
+    CudaProfilePosteriors(left, right, rows, columns, posts, scores, done, progress.c_str());
     for (float score : scores)
         sumEA += score;
     completed = int(count(done.begin(), done.end(), byte(1)));
     if (unsigned(completed) != pairs)
         return false;
     ProgressStep(pairs - 1, pairs, "%s [%u x %u, %u pairs]", progress.c_str(), lo, hi, pairs);
-    return true;
-}
-
-bool CudaCentroidBatch::take(unsigned query, unsigned trial, float &score, string &path)
-{
-    if (done_.empty())
-        return false;
-    const unsigned index = offsets_[query] + trial;
-    if (!done_[index])
-        return false;
-    score = scores_[index];
-    path.swap(paths_[index]);
     return true;
 }

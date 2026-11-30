@@ -30,32 +30,35 @@ make help
 
 ---
 
-## Command-Line Options
+## Command-Line Options & Runtime Feedback
 
 CPU execution is always the default, even when GPUs are present. A CPU run does not initialize the CUDA runtime or require NVIDIA drivers.
 
 - `-gpu`: Enable bit-identical CUDA GPU acceleration for `-align` and `-super5` (supports protein, `-nt` nucleotide, `-perturb`, `-perm`, `-stratified`, `-diversified`, `-replicates`, and `-hmmin`).
 - `-gpu_device N`: Select CUDA device index `N` (default `0`; validated against `cudaGetDeviceCount`).
 
+When `-gpu` is requested (unless `-quiet` is set), MUSCLE5 prints a single startup status line to `stderr` (and `-log`) indicating either the active CUDA device (`GPU: CUDA device 0 (...)`) or the reason GPU offload was skipped (such as small/short-sequence inputs where SIMD/OpenMP CPU is faster). Any runtime CUDA error falls back to CPU with a once-per-stage `GPU warning:` diagnostic, and `-log` records per-stage GPU execution counts and human-readable `H2D`/`D2H` transfer totals.
+
 ---
 
-## Source & Integration Layout
+## Three-Layer Module Layout
 
-Tracked files in `src/` are never edited in place by the GPU backend. During a unified build, `gpu/Makefile` strips CR line endings and applies strict zero-fuzz patches (`patch --fuzz=0`) from `gpu/integration/*.patch` into private copies under `obj/muscle/integration/`:
+Tracked files in `src/` are never edited in place by the GPU backend. During a unified build, `gpu/Makefile` strips CR line endings and applies strict zero-fuzz patches (`patch --fuzz=0`) from `gpu/integration/*.patch` into private copies under `obj/muscle/integration/`. The `gpu/` sources are organized into three decoupled layers:
 
-- **Runtime Dispatch & Deferred Initialization**:
-  - `dispatch.{h,cpp}`, `integration/myopts.h`, `integration/usage.patch`: Adds `-gpu` / `-gpu_device`, estimates input DP cell workload in `LoadBackendInput`, and gates cold-start activation so tiny/short-sequence inputs run directly on CPU with zero CUDA overhead.
-  - `on_demand.ld`, `on_demand.cpp`: Isolates `gpu/*.o` and `libcudart_static.a` `.init_array`/`.fini_array` sections so fatbin registration and CUDA teardown only execute when `-gpu` activates the backend.
-- **Pair-HMM Forward-Backward & Sparse Posteriors**:
-  - `cuda_posteriors.cu`, `cuda_pairs.{h,cpp}`, `cuda_pair_types.h`, `reference_post.cpp`: Batched 32-wide diagonal wavefront and rolling-buffer pair-HMM kernels (protein and nucleotide), live HMM parameter sync for `-perturb`, `SeqTableCache`, and per-batch cell gating.
-- **Sparse Probability Consistency & Large-Scale Streaming**:
-  - `cuda_consistency.cu`, `cuda_consistency_index.cu`, `bridge_schedule.cpp`: Direct and CSR-indexed GPU consistency passes with VRAM retention (`CachedBuildPost`) calibrated by cluster sequence length.
-  - `large_consistency.{h,cu,inc}`, `large_buildpost.{h,cu,inc}`: Double-buffered multi-stream consistency and GPU sparse transpose/accumulation for large alignments (`n > 1024`).
-- **Super5 Clustering, Progressive Joins, & Transitive Alignment**:
-  - `cuda_usorter.{h,cu}`, `cuda_clustering.{h,cpp}`: Batched GPU k-mer counting/extraction (3-mer amino `8,000` words and 8-mer nucleotide `65,536` words) and `UClust` / `EACluster` acceleration with multi-domain length-guard and `RescaleMultiDomEA` parity.
-  - `cuda_small_clusters.{h,inc}`: Fused multi-cluster pair-HMM + consistency batching for small `Super4` subclusters (`2 <= n < 48`).
-  - `cuda_pprog.{h,cu,inc}`: GPU `AlignMSAsFlat`, `CalcEADistMx` (with multi-domain rescaling), and anti-diagonal wavefront `CalcAlnFlat` + refinement cross-scoring.
-  - `cuda_transaln.{h,cu}`: Double-buffered GPU transitive alignment (`TransAln` and `Super5::AlignMembers`) plus parallel buffered FASTA output.
+1. **CLI Dispatch & On-Demand Runtime Initialization (`obj/muscle/cli/`)**:
+   - `dispatch.{h,cpp}`, `integration/myopts.h`, `integration/usage.patch`: Parses `-gpu` / `-gpu_device`, evaluates input DP cell workload once in `LoadBackendInput`, and routes eligible alignments to the GPU backend while leaving small inputs on zero-overhead CPU.
+   - `on_demand.ld`, `on_demand.cpp`: Isolates `gpu/*.o` and `libcudart_static.a` `.init_array`/`.fini_array` sections so fatbin registration and CUDA teardown only execute when `-gpu` activates the backend.
+2. **CUDA Runtime Core & Host Orchestration (`obj/muscle/gpu/*_host.o` / `cuda_*.o`)**:
+   - `cuda_core.{h,cpp}`: Device selection and validation, async context warmup, unified `DeviceBuffer<T>` / `PinnedHostBuffer<T>` wrappers, unload-safe CUDA resource helpers, fallback warnings, and `ReportCudaPairs()` summary logging.
+   - `cuda_hmm_shared.h`, `cuda_pairs.{h,cpp}`, `reference_post.cpp`, `bridge_schedule.cpp`: Batched pair-HMM scheduling, `SeqTableCache`, per-batch cell cost gating, and direct/blocked/CSR-indexed consistency orchestration.
+   - `large_consistency_host.cpp`, `large_buildpost_host.cpp`: Multi-stream host slab orchestration for large consistency (`n > 1024`) and GPU sparse posterior caching/accumulation (`CachedBuildPost`).
+   - `cuda_usorter_host.cpp`, `cuda_clustering.{h,cpp}`: Host k-mer encoding/registry for `USorter` and GPU-accelerated `UClust` / `EACluster` with multi-domain length-guard and `RescaleMultiDomEA` parity.
+   - `cuda_small_clusters.{h,cpp}`, `cuda_pprog_host.cpp`, `cuda_transaln_host.cpp`: Multi-cluster `Super4` batching, progressive `AlignMSAsFlat` / `CalcEADistMx` / wavefront `AlnFlat` host drivers, transitive MSA expansion, and parallel buffered FASTA output.
+3. **Pure Device Kernels (`gpu/*.cu`, compiled without `-Isrc`)**:
+   - `cuda_posteriors.cu`, `cuda_pair_types.h`: 32-wide diagonal wavefront and rolling-buffer pair-HMM forward-backward + sparse packing kernels.
+   - `cuda_consistency.{h,cu}`, `cuda_consistency_index.cu`, `large_consistency.{h,cu}`: Direct, CSR-indexed, and CUB radix-sorted large-slab consistency kernels.
+   - `large_buildpost.{h,cu}`, `cuda_pprog.{h,cu}`: Sparse CSR transpose, dense posterior accumulation, and anti-diagonal wavefront DP + refinement cross-scoring kernels.
+   - `cuda_usorter.{h,cu}`, `cuda_transaln_kernels.h`, `cuda_transaln.cu`: Batched word-table scatter/counting/candidate-extraction and double-buffered transitive alignment kernels.
 
 ---
 
@@ -65,7 +68,7 @@ Set these environment variables alongside `-gpu` to audit bit-exactness and stag
 
 - `MUSCLE_CUDA_VERIFY=1`: Forces GPU execution across all eligible kernels (bypassing workload cost gates) and cross-checks every GPU posterior matrix, k-mer ranking, consistency pass, profile accumulation, wavefront alignment, and transitive expansion against the CPU reference implementation.
 - `MUSCLE_CUDA_VERIFY_CONS=1`: Enables per-iteration CPU vs. GPU sparse consistency verification only.
-- `MUSCLE_CUDA_TIMING=1`: Prints per-batch pair-HMM kernel, pack/transfer, and host installation timings to `stderr`.
+- `MUSCLE_CUDA_TIMING=1`: Logs per-batch pair-HMM kernel, pack/transfer, and host installation timings via `ProgressLog`.
 
 Example end-to-end exactness check comparing CPU, `-gpu`, and `MUSCLE_CUDA_VERIFY=1` runs:
 

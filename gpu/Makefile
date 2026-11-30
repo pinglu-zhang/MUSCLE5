@@ -48,11 +48,13 @@ endif
 HOST_OBJECTS := $(addprefix $(HOST)/,$(PROJECT_SOURCES:.cpp=.o))
 CPU_OBJECTS := $(addprefix $(HOST_CPU)/,$(PROJECT_SOURCES:.cpp=.o))
 CLI_OBJECTS := $(addprefix $(CLI)/,dispatch.o on_demand.o)
-GPU_OBJECTS := $(addprefix $(DEVICE)/,cuda_pairs.o cuda_posteriors.o cuda_consistency.o cuda_consistency_index.o large_consistency.o large_buildpost.o cuda_usorter.o cuda_clustering.o cuda_pprog.o cuda_transaln.o)
+GPU_HOST_OBJECTS := $(addprefix $(DEVICE)/,cuda_core.o cuda_pairs.o large_consistency_host.o large_buildpost_host.o cuda_pprog_host.o cuda_small_clusters.o cuda_usorter_host.o cuda_transaln_host.o cuda_clustering.o)
+GPU_KERNEL_OBJECTS := $(addprefix $(DEVICE)/,cuda_posteriors.o cuda_consistency.o cuda_consistency_index.o large_consistency.o large_buildpost.o cuda_pprog.o cuda_usorter.o cuda_transaln.o)
+GPU_OBJECTS := $(GPU_HOST_OBJECTS) $(GPU_KERNEL_OBJECTS)
 PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o usage.o)
 
 CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
-NVFLAGS := -O3 -lineinfo -std=c++14 -I$(SRC_DIR) -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH) -gencode arch=compute_$(CUDA_ARCH),code=compute_$(CUDA_ARCH)
+NVFLAGS := -O3 -lineinfo -std=c++14 -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH) -gencode arch=compute_$(CUDA_ARCH),code=compute_$(CUDA_ARCH)
 
 .PHONY: all clean install help FORCE
 .DELETE_ON_ERROR:
@@ -112,7 +114,7 @@ $(CLI)/%.o: $(GPU_DIR)/%.cpp | $(CLI)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
 
 # Initializers from every object in this directory are opt-in via on_demand.ld.
-$(DEVICE)/cuda_pairs.o: private CPPFLAGS += -I$(CUDA_HOME)/include
+$(DEVICE)/%.o: private CPPFLAGS += -I$(CUDA_HOME)/include
 $(DEVICE)/%.o: $(GPU_DIR)/%.cpp | $(DEVICE)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
 $(DEVICE)/%.o: $(GPU_DIR)/%.cu | $(DEVICE)
