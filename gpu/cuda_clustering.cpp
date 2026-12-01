@@ -1,6 +1,7 @@
 #include "muscle.h"
 #include "uclust.h"
 #include "eacluster.h"
+#include "domain_policy.h"
 #include "sort.h"
 #include "hmmrolling.h"
 #include "cuda_clustering.h"
@@ -303,31 +304,14 @@ inline std::uint64_t packPairKey(unsigned a, unsigned b)
     return (std::uint64_t(a) << 32) | std::uint64_t(b);
 }
 
-inline bool isUClustLenIncomp(unsigned lx, unsigned ly, unsigned med, bool tight)
-{
-    if (med == 0u)
-        return false;
-    if (!tight) {
-        return ly >= med + 60u &&
-            std::uint64_t(ly) * 5ULL > std::uint64_t(med) * 9ULL &&
-            std::uint64_t(ly) * 5ULL > std::uint64_t(lx) * 8ULL;
-    }
-    if (std::uint64_t(ly) * 20ULL <= std::uint64_t(med) * 27ULL)
-        return false;
-    if (std::uint64_t(lx) * 4ULL >= std::uint64_t(med) * 3ULL)
-        return ly >= lx + 20u && std::uint64_t(ly) * 4ULL > std::uint64_t(lx) * 5ULL;
-    return ly >= med + 25u && std::uint64_t(ly) * 4ULL > std::uint64_t(med) * 5ULL;
-}
-
 inline bool hasAnyUClustLenIncomp(
     unsigned lx,
-    unsigned med,
-    bool tight,
+    const DomainLengthPolicy &policy,
     const std::vector<const Sequence *> &seqs,
     const std::vector<unsigned> &ranked)
 {
     for (unsigned target : ranked) {
-        if (isUClustLenIncomp(lx, seqs[target]->GetLength(), med, tight))
+        if (policy.RejectCentroidAbsorption(lx, seqs[target]->GetLength()))
             return true;
     }
     return false;
@@ -335,15 +319,14 @@ inline bool hasAnyUClustLenIncomp(
 
 inline void filterUClustLenIncompAndCap(
     unsigned lx,
-    unsigned med,
-    bool tight,
+    const DomainLengthPolicy &policy,
     unsigned limit,
     const std::vector<const Sequence *> &seqs,
     std::vector<unsigned> &ranked)
 {
     unsigned out = 0u;
     for (unsigned target : ranked) {
-        if (!isUClustLenIncomp(lx, seqs[target]->GetLength(), med, tight))
+        if (!policy.RejectCentroidAbsorption(lx, seqs[target]->GetLength()))
             ranked[out++] = target;
     }
     ranked.resize(std::min(out, limit));
@@ -355,21 +338,18 @@ inline void filterEAClusterMultiDom(
     float minEA,
     std::vector<unsigned> &topSeqIndexes)
 {
-    if (!EC.m_MultiDomNorm || topSeqIndexes.size() <= 20u)
+    if (!EC.m_DomainPolicy.IsActive() || topSeqIndexes.size() < DomainLengthPolicy::kIncompProbeCount)
         return;
     auto isIncomp = [&](unsigned targetIdx) -> bool {
         const unsigned ly = EC.m_InputSeqs->GetSequence(targetIdx)->GetLength();
-        const unsigned minL = std::min(L, ly);
-        const unsigned maxL = std::max(L, ly);
-        return IsMultiDomPairIncomp(L, ly, EC.m_MedSeqLen, EC.m_TightMultiDom) &&
-            float(minL) <= minEA * float(maxL);
+        return EC.m_DomainPolicy.FailsPairEAFilter(L, ly, minEA);
     };
     unsigned incompTop = 0u;
-    for (unsigned i = 0u; i <= 20u; ++i) {
+    for (unsigned i = 0u; i < DomainLengthPolicy::kIncompProbeCount; ++i) {
         if (isIncomp(topSeqIndexes[i]))
             ++incompTop;
     }
-    if (incompTop >= 16u) {
+    if (incompTop >= DomainLengthPolicy::kIncompFilterMinHits) {
         unsigned outCount = 0u;
         const unsigned rawCount = unsigned(topSeqIndexes.size());
         for (unsigned i = 0u; i < rawCount; ++i) {
@@ -452,9 +432,8 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     } seqCacheGuard;
     const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
     const float minEE = 1.0f - U.m_MinEA;
-    const bool useLenGuard = U.m_LenGuard && U.m_MedSeqLen > 0u;
-    const unsigned medSeqLen = U.m_MedSeqLen;
-    const bool tightLenGuard = U.m_TightLenGuard;
+    const DomainLengthPolicy &policy = U.m_DomainPolicy;
+    const bool useLenGuard = policy.IsActive();
     const unsigned wideLimit = (maxRejects <= UINT_MAX / 8u) ? (maxRejects * 8u) : UINT_MAX;
     unsigned centroidCount = 0;
     unsigned memberCount = 0;
@@ -561,7 +540,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                         needFallback[j] = 1;
                         anyFallback.store(true, std::memory_order_relaxed);
                     } else if (useLenGuard && !initTried[j].empty() &&
-                               hasAnyUClustLenIncomp(queryLens[j], medSeqLen, tightLenGuard, seqs, initTried[j])) {
+                               hasAnyUClustLenIncomp(queryLens[j], policy, seqs, initTried[j])) {
                         unsigned dummyMin = 1u;
                         if (!tryRankFastFromExtracted(
                                 U.m_US, baseUSIndexSize,
@@ -572,7 +551,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                             needFallback[j] = 2;
                             anyFallback.store(true, std::memory_order_relaxed);
                         } else {
-                            filterUClustLenIncompAndCap(queryLens[j], medSeqLen, tightLenGuard, maxRejects, seqs, initTried[j]);
+                            filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
                         }
                     }
                 } else {
@@ -580,10 +559,10 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                     initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
                         maxRejects, threadOrder[tid], initTried[j]);
                     if (useLenGuard && !initTried[j].empty() &&
-                        hasAnyUClustLenIncomp(queryLens[j], medSeqLen, tightLenGuard, seqs, initTried[j])) {
+                        hasAnyUClustLenIncomp(queryLens[j], policy, seqs, initTried[j])) {
                         rankFromCounts(U.m_US, uRow, baseUSIndexSize,
                             wideLimit, threadOrder[tid], initTried[j]);
-                        filterUClustLenIncompAndCap(queryLens[j], medSeqLen, tightLenGuard, maxRejects, seqs, initTried[j]);
+                        filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
                     }
                 }
             }
@@ -601,15 +580,15 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                     initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
                         maxRejects, threadOrder[tid], initTried[j]);
                     if (useLenGuard && !initTried[j].empty() &&
-                        hasAnyUClustLenIncomp(queryLens[j], medSeqLen, tightLenGuard, seqs, initTried[j])) {
+                        hasAnyUClustLenIncomp(queryLens[j], policy, seqs, initTried[j])) {
                         rankFromCounts(U.m_US, uRow, baseUSIndexSize,
                             wideLimit, threadOrder[tid], initTried[j]);
-                        filterUClustLenIncompAndCap(queryLens[j], medSeqLen, tightLenGuard, maxRejects, seqs, initTried[j]);
+                        filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
                     }
                 } else {
                     initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
                         wideLimit, threadOrder[tid], initTried[j]);
-                    filterUClustLenIncompAndCap(queryLens[j], medSeqLen, tightLenGuard, maxRejects, seqs, initTried[j]);
+                    filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
                 }
             }
         }
@@ -640,7 +619,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                         const std::uint32_t c = row[i];
                         if (c < minReq || queryLens[i] < wordLen)
                             continue;
-                        if (useLenGuard && isUClustLenIncomp(queryLens[j], queryLens[i], medSeqLen, tightLenGuard))
+                        if (policy.RejectCentroidAbsorption(queryLens[j], queryLens[i]))
                             continue;
                         if (nCand < cap) {
                             topIntra[nCand++] = {c, i};
@@ -721,9 +700,9 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                 };
                 rankWithLimit(maxRejects);
                 if (useLenGuard && !ranked.empty() &&
-                    hasAnyUClustLenIncomp(len, medSeqLen, tightLenGuard, seqs, ranked)) {
+                    hasAnyUClustLenIncomp(len, policy, seqs, ranked)) {
                     rankWithLimit(wideLimit);
-                    filterUClustLenIncompAndCap(len, medSeqLen, tightLenGuard, maxRejects, seqs, ranked);
+                    filterUClustLenIncompAndCap(len, policy, maxRejects, seqs, ranked);
                 }
             }
 
@@ -732,9 +711,9 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                 CudaUSorterSetBypass(true);
                 U.m_US.SearchSeq(queryPtrs[j], len, refRanked, refCounts, maxRejects);
                 if (useLenGuard && !refRanked.empty() &&
-                    hasAnyUClustLenIncomp(len, medSeqLen, tightLenGuard, seqs, refRanked)) {
+                    hasAnyUClustLenIncomp(len, policy, seqs, refRanked)) {
                     U.m_US.SearchSeq(queryPtrs[j], len, refRanked, refCounts, wideLimit);
-                    filterUClustLenIncompAndCap(len, medSeqLen, tightLenGuard, maxRejects, seqs, refRanked);
+                    filterUClustLenIncompAndCap(len, policy, maxRejects, seqs, refRanked);
                 }
                 CudaUSorterSetBypass(false);
                 if (refRanked.size() > maxRejects)
@@ -1011,7 +990,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                     UINT_MAX, threadOrder[tid], topLists[j]);
             }
         }
-        if (EC.m_MultiDomNorm) {
+        if (EC.m_DomainPolicy.IsActive()) {
             for (unsigned j = 0; j < count; ++j)
                 filterEAClusterMultiDom(EC, queryLens[j], minEA, topLists[j]);
         }
@@ -1020,10 +999,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
             wordPostings, touchedBatchWords, threadCount, intraCounts);
 
         auto maybeRescaleEA = [&](unsigned idxA, unsigned idxB, float ea) -> float {
-            if (!EC.m_MultiDomNorm)
-                return ea;
-            return RescaleMultiDomEA(ea, seqs[idxA]->GetLength(), seqs[idxB]->GetLength(),
-                EC.m_MedSeqLen, EC.m_TightMultiDom);
+            return EC.m_DomainPolicy.RescalePairEA(ea, seqs[idxA]->GetLength(), seqs[idxB]->GetLength());
         };
 
         gpuPairs.clear();

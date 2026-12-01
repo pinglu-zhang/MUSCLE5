@@ -5,6 +5,7 @@
 
 class MPCFlat;
 class MultiSequence;
+struct DomainLengthPolicy;
 
 namespace gpu_pairs {
 struct Entry;
@@ -59,7 +60,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     const std::vector<unsigned> &seqIndexes1,
     const std::vector<unsigned> &seqIndexes2,
     std::vector<std::vector<float>> &distMx,
-    bool multiDomNorm = false, unsigned medSeqLen = 0, bool tightMultiDom = false);
+    const DomainLengthPolicy &policy);
 
 void CudaNotePreparedRowPosts(const MPCFlat *m, bool ready);
 bool CudaHasPreparedRowPosts(const MPCFlat *m);

@@ -58,9 +58,9 @@ public:
 
 public:
 	void SetOpts();
-	void ConfigureMultiDom(const MultiSequence &InputSeqs);
+	void ConfigureMultiDom(const DomainLengthPolicy &InputPolicy);
 	void Run(MultiSequence &InputSeqs, TREEPERM Perm);
-	void MakeCentroidSeqs(MultiSequence &InputSeqs);
+	void MakeCentroidSeqs(MultiSequence &InputSeqs, const DomainLengthPolicy &InputPolicy);
 	void SetDupeVecs();
 	void SetCentroidVecs();
 	void SetCentroidSeqsVecs();

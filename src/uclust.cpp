@@ -30,24 +30,6 @@ void UClust::AddSeqToIndex(uint SeqIndex)
 	m_US.AddSeq(ByteSeq, L, SeqIndex);
 	}
 
-
-static bool IsUClustLenIncomp(uint LX, uint LY, uint Med, bool TightLenGuard)
-	{
-	if (Med == 0)
-		return false;
-	if (!TightLenGuard)
-		{
-		return LY >= Med + 60 &&
-		  uint64(LY) * 5 > uint64(Med) * 9 &&
-		  uint64(LY) * 5 > uint64(LX) * 8;
-		}
-	if (uint64(LY) * 20 <= uint64(Med) * 27)
-		return false;
-	if (uint64(LX) * 4 >= uint64(Med) * 3)
-		return LY >= LX + 20 && uint64(LY) * 4 > uint64(LX) * 5;
-	return LY >= Med + 25 && uint64(LY) * 4 > uint64(Med) * 5;
-	}
-
 static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranked)
 	{
 	uint L;
@@ -55,13 +37,13 @@ static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranke
 	vector<uint> Counts;
 	U.m_US.SearchSeq(Seq, L, Ranked, Counts, Limit);
 	asserta(Ranked.size() == Counts.size());
-	if (U.m_LenGuard && U.m_MedSeqLen > 0 && !Ranked.empty())
+	if (U.m_DomainPolicy.IsActive() && !Ranked.empty())
 		{
 		bool HasIncomp = false;
 		for (uint i = 0; i < SIZE(Ranked); ++i)
 			{
 			const uint LY = U.m_InputSeqs->GetSeqLength(Ranked[i]);
-			if (IsUClustLenIncomp(L, LY, U.m_MedSeqLen, U.m_TightLenGuard))
+			if (U.m_DomainPolicy.RejectCentroidAbsorption(L, LY))
 				{
 				HasIncomp = true;
 				break;
@@ -75,7 +57,7 @@ static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranke
 				{
 				const uint Target = Ranked[i];
 				const uint LY = U.m_InputSeqs->GetSeqLength(Target);
-				if (!IsUClustLenIncomp(L, LY, U.m_MedSeqLen, U.m_TightLenGuard))
+				if (!U.m_DomainPolicy.RejectCentroidAbsorption(L, LY))
 					Ranked[Out++] = Target;
 				}
 			Ranked.resize(Out);

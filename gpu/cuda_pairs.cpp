@@ -65,22 +65,22 @@ const SeqTableCache *ensureSeqTableCache(PairHmmWorkspace &ws, const std::vector
     }
 }
 
-bool shouldKeepConsistencyInVram(const MPCFlat &m)
+bool shouldKeepConsistencyInVram(const MPCFlat &m, std::uint64_t nnz)
 {
-    const unsigned n = m.GetSeqCount();
-    if (n <= 192)
+    if (m.GetSeqCount() <= 192)
         return false;
     if (CudaForceGpuKernels())
         return true;
-    unsigned longest = 0;
-    std::size_t residues = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        const unsigned len = m.GetSeqLength(i);
-        longest = std::max(longest, len);
-        residues += len;
-    }
-    const std::size_t avgLen = residues / n;
-    return avgLen >= 132u || longest >= 230u || residues >= 90000u;
+    if (m.m_RefineIterCount == 0)
+        return false;
+
+    // Four million probabilities alone occupy 16 MiB. A smaller sparse bank
+    // offers little work per launch; repeated refinement amortizes its transpose.
+    constexpr std::uint64_t kMinResidentNnzPerLaunch = 4ULL * 1024 * 1024;
+    constexpr std::uint64_t kMinResidentTotalWork = 250000000ULL; // sparse entry-iterations
+    // consistencyEdgeLimit bounds both the estimated and measured nnz to 32 bits.
+    const std::uint64_t buildPostWork = nnz * m.m_RefineIterCount;
+    return nnz >= kMinResidentNnzPerLaunch && buildPostWork >= kMinResidentTotalWork;
 }
 
 std::size_t consistencyTileCells(std::size_t residues, unsigned longest, bool indexed)
@@ -102,7 +102,7 @@ std::size_t consistencyEdgeLimit(MPCFlat &m)
         }
         return 32000000;
     }
-    if (n > 1024 || GetRequestedThreadCount() < 2)
+    if (n > 1024)
         return 0;
     std::size_t residues = 0;
     unsigned longest = 0;
@@ -259,7 +259,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
     if (verify && retained.hostSkipped)
         materializeRetainedToHost(m, retained);
 
-    unsigned checked = 0, committed = 0;
+    unsigned checked = 0;
+    // A CPU retry can resume only after a result has been published to the model.
+    unsigned publishedPasses = 0;
     try {
         unsigned longest = 0;
         for (unsigned x = 0; x < n; ++x)
@@ -336,7 +338,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 cw.sortScratch.ptr, cw.sortScratch.capacity, ds.ptr);
         }
 
-        bool keepInVram = indexed && !verify && CudaDeviceEligible() && shouldKeepConsistencyInVram(m);
+        bool keepInVram = indexed && !verify && CudaDeviceEligible() && shouldKeepConsistencyInVram(m, nnz);
         if (keepInVram) {
             std::size_t freeB = 0, totalB = 0;
             const std::size_t needMore = std::size_t(nnz) * sizeof(float) +
@@ -394,11 +396,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, 2u);
 
             if (keepInVram) {
-                if (iter == 0) {
-                    ++committed;
+                if (iter == 0)
                     continue;
-                }
-                if (CudaPopulateBuildPostFromRetained(m, retained, dst.ptr, edgeBase, !retained.hostSkipped)) {
+                if (CudaPopulateBuildPostFromRetained(m, retained, dst.ptr, edgeBase)) {
                     bool weightsOne = true;
                     for (float w : m.m_Weights)
                         if (w != 1.0f)
@@ -408,7 +408,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                     CudaNotePreparedRowPosts(&m, prep);
                     retained.hostSkipped = false;
                     retained.clear();
-                    ++committed;
+                    publishedPasses = iter + 1;
                     continue;
                 }
                 if (retained.hostSkipped)
@@ -417,17 +417,15 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 download.resize(indexed ? std::min(nnz, 2u * 1024 * 1024) : nnz);
             }
 
-            if (!verify && !indexed && iter == 0) {
-                ++committed;
+            if (!verify && !indexed && iter == 0)
                 continue;
-            }
             if (verify) {
                 m.ConsIter(iter);
                 ++checked;
             }
             if (indexed) {
                 downloadIndexedPass(m, dst, edgeBase, download, iter, verify);
-                ++committed;
+                publishedPasses = iter + 1;
                 continue;
             }
             dst.download(download.data(), nnz);
@@ -445,7 +443,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 } else {
                     publishIteration(m, download, iter, true);
                 }
-                ++committed;
+                publishedPasses = iter + 1;
                 continue;
             }
             unsigned edge = 0;
@@ -473,10 +471,10 @@ bool cudaBlockedConsistency(MPCFlat &m)
             materializeRetainedToHost(m, retained);
         retained.clear();
         ReportCudaFallback("blocked consistency", e.what());
-        CudaStats().blockedConsPasses += committed;
-        if (!committed)
+        CudaStats().blockedConsPasses += publishedPasses;
+        if (!publishedPasses)
             return false;
-        for (unsigned iter = committed; iter < 2; ++iter)
+        for (unsigned iter = publishedPasses; iter < 2; ++iter)
             m.ConsIter(iter);
         return true;
     }
@@ -657,16 +655,22 @@ void CudaMpcPosteriors(MPCFlat &m, std::vector<byte> &done, bool showStartProgre
         return;
     std::vector<ResidueSpan> seqs;
     std::vector<IdPair> pairs;
-    seqs.reserve(m.GetSeqCount());
+    const unsigned n = m.GetSeqCount();
+    std::uint64_t residues = 0;
+    seqs.reserve(n);
     pairs.reserve(m.m_Pairs.size());
-    for (unsigned i = 0; i < m.GetSeqCount(); ++i)
+    for (unsigned i = 0; i < n; ++i) {
         seqs.push_back(globalSeqSpan(m.GetLabel(i)));
+        residues += seqs.back().len;
+    }
     for (auto p : m.m_Pairs)
         pairs.push_back({p.first, p.second});
     retained.edgeLimit = consistencyEdgeLimit(m);
     if (retained.edgeLimit && CudaDeviceEligible()) {
         retained.model = &m;
-        retained.skipHostDownload = shouldKeepConsistencyInVram(m);
+        // Estimate 2*(Li + Lj) entries per pair until the posterior supplies the exact count.
+        const std::uint64_t expectedNnz = 2ULL * (n - 1) * residues;
+        retained.skipHostDownload = shouldKeepConsistencyInVram(m, expectedNnz);
     }
     const unsigned pairCount = unsigned(pairs.size());
     runPairHmmBatch(

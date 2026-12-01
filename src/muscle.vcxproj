@@ -462,6 +462,7 @@
     <ClInclude Include="derep.h" />
     <ClInclude Include="diagbox.h" />
     <ClInclude Include="distcalc.h" />
+    <ClInclude Include="domain_policy.h" />
     <ClInclude Include="dpregionlist.h" />
     <ClInclude Include="dpreglist.h" />
     <ClInclude Include="eacluster.h" />

@@ -11,17 +11,28 @@
 void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
 void GetConsensusSequence(const MultiSequence &MSA, string &Seq);
 
-static uint GetMedianSeqLength(const MultiSequence &MS)
+namespace
+{
+constexpr uint kCoalesceMaxShardSeqs = 16;
+constexpr float kCoalesceMinEA = 0.55f;
+constexpr uint kCoalesceMaxPairTrials = 24;
+constexpr uint kCoalesceRequireKmerHitMinClusters = 32;
+
+enum class BucketSplitMode { Interleaved, BalancedContiguous, FixedChunks };
+
+BucketSplitMode SelectBucketSplitMode(const MultiSequence &Input, const DomainLengthPolicy &Policy,
+  bool SuperfamMode)
 	{
-	const uint N = MS.GetSeqCount();
-	if (N == 0)
-		return 0;
-	vector<uint> Ls(N);
-	for (uint i = 0; i < N; ++i)
-		Ls[i] = MS.GetSeqLength(i);
-	std::nth_element(Ls.begin(), Ls.begin() + N / 2, Ls.end());
-	return Ls[N / 2];
+	if (Policy.IsActive())
+		{
+		if (!Policy.IsTight() || Policy.IsCrossDomainPair(Policy.MedLen(), DomainLengthPolicy::MedianLength(Input)))
+			return BucketSplitMode::Interleaved;
+		}
+	else if (SuperfamMode && !optset_super4_minea2)
+		return BucketSplitMode::BalancedContiguous;
+	return BucketSplitMode::FixedChunks;
 	}
+}
 
 static void GetMedianRepSeq(const MultiSequence &MSA, string &Seq)
 	{
@@ -89,76 +100,32 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	SplitMFAs.clear();
 	const uint InputSeqCount = InputMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
-	bool UseInterleaved = m_MultiDomNorm;
-	if (UseInterleaved && m_TightMultiDom)
-		{
-		const uint ClustMed = GetMedianSeqLength(InputMFA);
-		UseInterleaved = IsMultiDomPairIncomp(m_MedSeqLen, ClustMed, m_MedSeqLen, m_TightMultiDom);
-		}
-	if (UseInterleaved)
-		{
-		const uint BucketCount = (InputSeqCount + MaxSize - 1) / MaxSize;
-		asserta(BucketCount > 1);
-		SplitMFAs.resize(BucketCount, 0);
-		for (uint b = 0; b < BucketCount; ++b)
-			{
-			SplitMFAs[b] = new MultiSequence;
-			asserta(SplitMFAs[b] != 0);
-			}
-		for (uint i = 0; i < InputSeqCount; ++i)
-			{
-			const Sequence *seq = InputMFA.GetSequence(i);
-			SplitMFAs[i % BucketCount]->AddSequence(seq, false);
-			}
-		AssertSameSeqsVec(InputMFA, SplitMFAs);
-		return;
-		}
+	const BucketSplitMode Mode = SelectBucketSplitMode(InputMFA, m_DomainPolicy, m_SuperfamMode);
+	const uint BucketCount = (InputSeqCount - 1) / MaxSize + 1;
+	asserta(BucketCount > 1);
+	SplitMFAs.resize(BucketCount);
+	for (auto &Bucket : SplitMFAs)
+		Bucket = new MultiSequence;
 
-	if (m_SuperfamMode && !m_MultiDomNorm && !optset_super4_minea2)
+	if (Mode == BucketSplitMode::Interleaved)
 		{
-		const uint BucketCount = (InputSeqCount + MaxSize - 1) / MaxSize;
-		asserta(BucketCount > 1);
+		for (uint i = 0; i < InputSeqCount; ++i)
+			SplitMFAs[i % BucketCount]->AddSequence(InputMFA.GetSequence(i), false);
+		}
+	else
+		{
 		uint Offset = 0;
 		for (uint b = 0; b < BucketCount; ++b)
 			{
-			const uint RemSeqs = InputSeqCount - Offset;
-			const uint RemBuckets = BucketCount - b;
-			const uint N = (RemSeqs + RemBuckets - 1) / RemBuckets;
-			asserta(N > 0 && N <= MaxSize);
-			MultiSequence *SplitMFA = new MultiSequence;
-			asserta(SplitMFA != 0);
-			for (uint i = 0; i < N; ++i)
-				SplitMFA->AddSequence(InputMFA.GetSequence(Offset + i), false);
-			SplitMFAs.push_back(SplitMFA);
-			Offset += N;
+			// Balanced contiguous buckets give one extra sequence to each leading bucket.
+			const uint Count = Mode == BucketSplitMode::BalancedContiguous
+			  ? InputSeqCount / BucketCount + uint(b < InputSeqCount % BucketCount)
+			  : min(MaxSize, InputSeqCount - Offset);
+			for (uint i = 0; i < Count; ++i)
+				SplitMFAs[b]->AddSequence(InputMFA.GetSequence(Offset + i), false);
+			Offset += Count;
 			}
 		asserta(Offset == InputSeqCount);
-		AssertSameSeqsVec(InputMFA, SplitMFAs);
-		return;
-		}
-
-	uint OutputSeqCount = 0;
-	for (;;)
-		{
-		asserta(OutputSeqCount <= InputSeqCount);
-		uint RemainingSeqCount = InputSeqCount - OutputSeqCount;
-		if (RemainingSeqCount == 0)
-			break;
-		
-		uint N = RemainingSeqCount;
-		if (N > MaxSize)
-			N = MaxSize;
-
-		MultiSequence *SplitMFA = new MultiSequence;
-		asserta(SplitMFA != 0);
-		for (uint i = 0; i < N; ++i)
-			{
-			const Sequence *seq = InputMFA.GetSequence(OutputSeqCount + i);
-			SplitMFA->AddSequence(seq, false);
-			}
-		SplitMFAs.push_back(SplitMFA);
-
-		OutputSeqCount += N;
 		}
 	AssertSameSeqsVec(InputMFA, SplitMFAs);
 	}
@@ -254,16 +221,12 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 			{
 			if (Parent[t] != t || t == o)
 				continue;
-			if (RootHits[t] == 0 && K > 32)
+			if (RootHits[t] == 0 && K > kCoalesceRequireKmerHitMinClusters)
 				continue;
 			if (CurSize[t] + CurSize[o] > m_MaxClusterSize)
 				continue;
 			const uint LT = RepLen[t];
-			if (LT == 0)
-				continue;
-			const uint MinL = min(LO, LT);
-			const uint MaxL = max(LO, LT);
-			if (uint64(MinL) * 6 < uint64(MaxL) * 5)
+			if (!DomainLengthPolicy::AllowSubfamilyCoalesce(LO, LT))
 				continue;
 			const uint64 Key = (uint64(RootHits[t]) << 32) | uint64(CurSize[t]);
 			Ranked.push_back(make_pair(Key, t));
@@ -279,7 +242,7 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 			});
 
 		vector<uint> Cands;
-		for (uint i = 0; i < SIZE(Ranked) && i < 24; ++i)
+		for (uint i = 0; i < SIZE(Ranked) && i < kCoalesceMaxPairTrials; ++i)
 			Cands.push_back(Ranked[i].second);
 
 		const int NC = (int) SIZE(Cands);
@@ -329,9 +292,7 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 	const uint InputSeqCount = BigMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
 
-	m_EC.m_MultiDomNorm = m_MultiDomNorm;
-	m_EC.m_TightMultiDom = m_TightMultiDom;
-	m_EC.m_MedSeqLen = m_MedSeqLen;
+	m_EC.m_DomainPolicy = m_DomainPolicy;
 	m_EC.Run(BigMFA, MinEA);
 	m_EC.GetClusterMFAs(SplitMFAs);
 	uint ClusterCount = SIZE(SplitMFAs);
@@ -359,17 +320,15 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 			}
 		}
 
-	if (m_SuperfamMode && !m_MultiDomNorm && !optset_super4_minea2)
-		CoalesceVecMFAs(SplitMFAs, 16, 0.55f);
+	if (m_SuperfamMode && !m_DomainPolicy.IsActive() && !optset_super4_minea2)
+		CoalesceVecMFAs(SplitMFAs, kCoalesceMaxShardSeqs, kCoalesceMinEA);
 
 	AssertSameSeqsVec(BigMFA, SplitMFAs);
 	}
 
 void Super4::ClusterInput()
 	{
-	m_EC.m_MultiDomNorm = m_MultiDomNorm;
-	m_EC.m_TightMultiDom = m_TightMultiDom;
-	m_EC.m_MedSeqLen = m_MedSeqLen;
+	m_EC.m_DomainPolicy = m_DomainPolicy;
 	m_EC.Run(*m_InputSeqs, m_MinEAPass1);
 	m_EC.GetClusterMFAs(m_ClusterMFAs);
 	AssertSameSeqsVec(*m_InputSeqs, m_ClusterMFAs);
@@ -476,7 +435,7 @@ void Super4::GetConsensusSeqs()
 
 		string ConsSeq;
 		GetConsensusSequence(*ClusterMSA, ConsSeq);
-		if (m_MultiDomNorm && ConsSeq.empty())
+		if (m_DomainPolicy.IsActive() && ConsSeq.empty())
 			GetMedianRepSeq(*ClusterMSA, ConsSeq);
 
 		Sequence *seq = NewSequence();
@@ -522,21 +481,21 @@ void Super4::SetOpts()
 void Super4::CalcConsensusSeqsDistMx()
 	{
 	FILE *f = 0;
-	bool UseMultiDom = m_MultiDomNorm;
-	if (UseMultiDom)
+	auto Policy = m_DomainPolicy;
+	if (Policy.IsActive())
 		{
 		uint LongClusters = 0;
 		const uint K = m_ConsensusSeqs.GetSeqCount();
 		for (uint i = 0; i < K; ++i)
 			{
 			const uint L = m_ConsensusSeqs.GetSeqLength(i);
-			if (L > 0 && IsMultiDomPairIncomp(m_MedSeqLen, L, m_MedSeqLen, m_TightMultiDom))
+			if (L > 0 && Policy.IsCrossDomainPair(Policy.MedLen(), L))
 				++LongClusters;
 			}
 		if (LongClusters < 2)
-			UseMultiDom = false;
+			Policy = Policy.Disabled();
 		}
-	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, UseMultiDom, m_MedSeqLen, m_TightMultiDom);
+	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, Policy);
 	}
 
 void Super4::CoarseAlign()

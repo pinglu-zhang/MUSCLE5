@@ -1,0 +1,194 @@
+#pragma once
+
+#include "myutils.h"
+#include "multisequence.h"
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+// lhs/rhs compared with num/den, including equality only in AtLeastRatio.
+// Each product of two 32-bit operands fits in 64 bits.
+constexpr bool ExceedsRatioStrict(std::uint32_t lhs, std::uint32_t rhs,
+  std::uint32_t num, std::uint32_t den)
+	{
+	return std::uint64_t(lhs) * den > std::uint64_t(rhs) * num;
+	}
+
+constexpr bool AtLeastRatio(std::uint32_t lhs, std::uint32_t rhs,
+  std::uint32_t num, std::uint32_t den)
+	{
+	return std::uint64_t(lhs) * den >= std::uint64_t(rhs) * num;
+	}
+
+enum class DomainRegime : std::uint8_t
+	{
+	SingleDomain = 0,
+	WideMultiDomain = 1,
+	TightCoreMultiDomain = 2
+	};
+
+struct DomainLengthPolicy
+	{
+	DomainRegime m_Regime = DomainRegime::SingleDomain;
+	std::uint32_t m_MedLen = 0;
+
+	// Filter the full EA candidate list only if at least 16 of the top 21 fail.
+	static constexpr unsigned kIncompProbeCount = 21;
+	static constexpr unsigned kIncompFilterMinHits = 16;
+
+	bool IsActive() const { return m_Regime != DomainRegime::SingleDomain && m_MedLen > 0; }
+	bool IsTight() const { return m_Regime == DomainRegime::TightCoreMultiDomain; }
+	std::uint32_t MedLen() const { return m_MedLen; }
+
+	DomainLengthPolicy WithMedian(std::uint32_t medLen) const
+		{
+		if (!IsActive() || medLen == 0)
+			return {};
+		return {m_Regime, medLen};
+		}
+
+	DomainLengthPolicy Disabled() const
+		{
+		return {DomainRegime::SingleDomain, m_MedLen};
+		}
+
+	static std::uint32_t MedianLength(const MultiSequence &seqs)
+		{
+		auto lengths = GetLengths(seqs);
+		if (lengths.empty())
+			return 0;
+		auto mid = lengths.begin() + lengths.size() / 2;
+		std::nth_element(lengths.begin(), mid, lengths.end());
+		return *mid;
+		}
+
+	static DomainLengthPolicy Analyze(const MultiSequence &inputSeqs, bool superfamMode)
+		{
+		constexpr unsigned kMinCore = 32, kMinTightCore = 256, kMinTail = 2;
+		auto lengths = GetLengths(inputSeqs);
+		const unsigned n = inputSeqs.GetSeqCount();
+		if (n == 0)
+			return {};
+		std::sort(lengths.begin(), lengths.end());
+		const auto med = lengths[n / 2];
+		if (med == 0)
+			return {};
+
+		const auto percentile = [&](unsigned p) { return lengths[(n * p) / 100]; };
+		const auto p95 = percentile(95);
+		const auto delta185 = std::max(25u, med / 2);
+		const auto delta143 = TightTailDelta(med);
+		unsigned shortCount = 0, doubleCount = 0, count185 = 0, rightTail = 0;
+		for (auto len : lengths)
+			{
+			if (len <= med)
+				++shortCount;
+			if (AtLeastRatio(len, med, 2, 1) && len >= std::uint64_t(med) + kWideGap)
+				++doubleCount;
+			if (!superfamMode)
+				continue;
+			if (AtLeastRatio(len, med, 37, 20) && len >= std::uint64_t(med) + delta185)
+				++count185;
+			if (ExceedsRatioStrict(len, med, 10, 7) && AtLeastRatio(len, p95, 5, 4) &&
+			  len >= std::uint64_t(med) + delta143)
+				++rightTail;
+			}
+
+		// A wide tail starts at 2x the median, or 37/20 = 1.85x in a superfamily.
+		bool active = shortCount >= kMinCore && (doubleCount >= kMinTail || count185 >= kMinTail);
+		if (superfamMode)
+			{
+			// Tight core: P10 >= 0.5x and P90 <= 6/5 = 1.20x the median.
+			// Its discrete tail exceeds 10/7 (~1.4286x) and reaches 5/4 = 1.25x P95.
+			const bool tightCore = AtLeastRatio(percentile(10), med, 1, 2) &&
+			  !ExceedsRatioStrict(percentile(90), med, 6, 5);
+			const bool razorCore = !ExceedsRatioStrict(percentile(99), med, 23, 20); // 1.15x
+			if (tightCore && shortCount >= kMinTightCore && rightTail >= kMinTail &&
+			  (AtLeastRatio(rightTail, n, 1, 500) || razorCore))
+				active = true;
+			if (active && tightCore)
+				return {DomainRegime::TightCoreMultiDomain, med};
+			}
+		return {active ? DomainRegime::WideMultiDomain : DomainRegime::SingleDomain, med};
+		}
+
+	// Irreversible greedy star-cluster absorption allows linker slack (+20/+25 aa).
+	bool RejectCentroidAbsorption(std::uint32_t queryLen, std::uint32_t centroidLen) const
+		{
+		if (!IsActive())
+			return false;
+		if (!IsTight())
+			return IsWideTail(queryLen, centroidLen);
+		if (!ExceedsRatioStrict(centroidLen, m_MedLen, 27, 20)) // 1.35x
+			return false;
+		if (AtLeastRatio(queryLen, m_MedLen, 3, 4))
+			return centroidLen >= std::uint64_t(queryLen) + 20 && ExceedsRatioStrict(centroidLen, queryLen, 5, 4);
+		return centroidLen >= std::uint64_t(m_MedLen) + 25 && ExceedsRatioStrict(centroidLen, m_MedLen, 5, 4);
+		}
+
+	// Pairwise posterior expected accuracy uses a symmetric, soft length penalty.
+	bool IsCrossDomainPair(std::uint32_t len1, std::uint32_t len2) const
+		{
+		if (!IsActive())
+			return false;
+		const auto lo = std::min(len1, len2), hi = std::max(len1, len2);
+		if (!IsTight())
+			return IsWideTail(lo, hi);
+		const auto delta = TightTailDelta(m_MedLen);
+		return hi >= std::uint64_t(m_MedLen) + delta && ExceedsRatioStrict(hi, m_MedLen, 10, 7) &&
+		  ExceedsRatioStrict(hi, lo, 10, 7) && hi >= std::uint64_t(lo) + delta;
+		}
+
+	bool FailsPairEAFilter(std::uint32_t len1, std::uint32_t len2, float minEA) const
+		{
+		return IsCrossDomainPair(len1, len2) &&
+		  float(std::min(len1, len2)) <= minEA * float(std::max(len1, len2));
+		}
+
+	float RescalePairEA(float ea, std::uint32_t len1, std::uint32_t len2) const
+		{
+		if (!IsActive())
+			return ea;
+		asserta(len1 > 0 && len2 > 0);
+		if (!IsCrossDomainPair(len1, len2))
+			return ea;
+		float val = (ea * float(std::min(len1, len2))) / float(std::max(len1, len2));
+		if (val < 0.0f)
+			val = 0.0f;
+		if (val > 1.0f)
+			val = 1.0f;
+		return val;
+		}
+
+	// Micro-shards enter an all-pairs MPCFlat sub-MSA directly, bypassing the
+	// progressive profile merge. Their lengths must agree to within 20%.
+	static bool AllowSubfamilyCoalesce(std::uint32_t len1, std::uint32_t len2)
+		{
+		return len1 > 0 && len2 > 0 &&
+		  !ExceedsRatioStrict(std::max(len1, len2), std::min(len1, len2), 6, 5);
+		}
+
+private:
+	static constexpr unsigned kWideGap = 60;
+
+	static std::vector<std::uint32_t> GetLengths(const MultiSequence &seqs)
+		{
+		std::vector<std::uint32_t> lengths(seqs.GetSeqCount());
+		for (unsigned i = 0; i < lengths.size(); ++i)
+			lengths[i] = seqs.GetSeqLength(i);
+		return lengths;
+		}
+
+	static std::uint32_t TightTailDelta(std::uint32_t med)
+		{
+		return std::max(24u, std::uint32_t(std::uint64_t(med) * 3 / 10));
+		}
+
+	bool IsWideTail(std::uint32_t shorter, std::uint32_t longer) const
+		{
+		// The longer sequence must exceed both 9/5 = 1.80x the median and
+		// 8/5 = 1.60x the other sequence.
+		return longer >= std::uint64_t(m_MedLen) + kWideGap &&
+		  ExceedsRatioStrict(longer, m_MedLen, 9, 5) && ExceedsRatioStrict(longer, shorter, 8, 5);
+		}
+	};

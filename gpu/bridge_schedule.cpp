@@ -3,6 +3,13 @@
 #include "../src/consflat.cpp"
 #include "cuda_pairs.h"
 
+// The schedule must follow the host's choice of blocked versus scalar consistency.
+#if !defined(__GNUC__) || defined(__clang__) || !defined(__AVX2__) || !defined(__FMA__)
+bool BuildCudaBridgeSchedule(MPCFlat &, unsigned, CudaBridgeSchedule &)
+	{
+	return false;
+	}
+#else
 static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys)
 	{
 	const uint LX=M.GetSeqLength(X);
@@ -22,13 +29,8 @@ static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys)
 // floating-point addition tree from pairs deferred to PooledPair.
 bool BuildCudaBridgeSchedule(MPCFlat &m,unsigned iter,CudaBridgeSchedule &out)
 	{
-#if __GNUC__ != 9 || __GNUC_MINOR__ != 4 || defined(__clang__) || !defined(__AVX2__) || !defined(__FMA__)
-	// GCC can reassociate the eight accumulators under -ffast-math. The
-	// device reduction matches the specific tree emitted by GCC 9.4.
-	return false;
-#else
 	const unsigned n=m.GetSeqCount();
-	if (n<48 || n>1024 || GetRequestedThreadCount()<2 || omp_in_parallel()) return false;
+	if (n<48 || n>1024 || omp_in_parallel()) return false;
 	BridgePlan plan(m,iter);
 	const unsigned blocks=(unsigned(plan.Active.size())+BridgeBlock-1)/BridgeBlock;
 	vector<uint64> need(n);
@@ -64,5 +66,5 @@ bool BuildCudaBridgeSchedule(MPCFlat &m,unsigned iter,CudaBridgeSchedule &out)
 		}
 	out.weight.swap(plan.Weight);out.mate.swap(plan.Mate);out.active.swap(plan.Active);
 	return true;
-#endif
 	}
+#endif

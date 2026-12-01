@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain_policy.h"
 #include "usorter.h"
 
 class UClust
@@ -9,9 +10,7 @@ class UClust
 public:
 	MultiSequence *m_InputSeqs = 0;
 	float m_MinEA = 0.99f;
-	bool m_LenGuard = false;
-	bool m_TightLenGuard = false;
-	uint m_MedSeqLen = 0;
+	DomainLengthPolicy m_DomainPolicy;
 	USorter m_US;
 	
 	vector<uint> m_CentroidSeqIndexes;

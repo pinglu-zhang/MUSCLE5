@@ -11,6 +11,12 @@
 class MPCFlat;
 extern bool g_UseCudaBackend;
 
+inline std::size_t AdaptiveVramReserveBytes(std::size_t totalBytes, std::size_t divisor,
+    std::size_t minMiB, std::size_t maxMiB)
+{
+    return std::max(minMiB << 20, std::min(maxMiB << 20, totalBytes / divisor));
+}
+
 inline void checkCuda(cudaError_t status)
 {
     if (status != cudaSuccess)

@@ -232,7 +232,7 @@ void verifyPairHmmResult(const ResidueSpan &x, const ResidueSpan &y, const gpu_p
     bool allowBand, bool needSparse);
 
 bool CudaPopulateBuildPostFromRetained(MPCFlat &m, const RetainedPosteriors &ret,
-    const float *d_consProbs, const std::vector<unsigned> &edgeBase, bool hostAlreadyMaterialized);
+    const float *d_consProbs, const std::vector<unsigned> &edgeBase);
 const float *CudaGetCachedBuildPostDevicePtr();
 
 struct NoopBatchStart {

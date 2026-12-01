@@ -140,7 +140,7 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
     const std::size_t needBytes = std::size_t(cache.totalEntries) * (sizeof(float) + sizeof(std::uint16_t))
         + std::size_t(totalTransRows) * sizeof(std::uint32_t)
         + std::size_t(numPairs) * (3 * sizeof(std::uint64_t) + sizeof(BpTransJob));
-    const std::size_t keepFree = 2ULL << 30;
+    const std::size_t keepFree = AdaptiveVramReserveBytes(totalBytes, 16, 256, 2048);
     if (freeBytes <= keepFree || needBytes > freeBytes - keepFree)
         return;
 
@@ -251,7 +251,7 @@ bool ensureBuildPostCache(MPCFlat &m)
         checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
         const std::size_t residentBytes = std::size_t(totalEntries) * (sizeof(float) + sizeof(std::uint16_t))
             + std::size_t(totalRows) * sizeof(std::uint32_t);
-        const std::size_t reserveForWork = 3ULL << 30;
+        const std::size_t reserveForWork = AdaptiveVramReserveBytes(totalBytes, 16, 256, 3072);
         if (freeBytes <= reserveForWork || residentBytes > freeBytes - reserveForWork) {
             pairHmmWorkspace().releaseScratch();
             consWorkspace().clear();
@@ -356,8 +356,7 @@ bool CudaPopulateBuildPostFromRetained(
     MPCFlat &m,
     const RetainedPosteriors &ret,
     const float *d_consProbs,
-    const std::vector<unsigned> &edgeBase,
-    bool hostAlreadyMaterialized)
+    const std::vector<unsigned> &edgeBase)
 {
     auto &cache = buildPostCache();
     cache.clear();
@@ -427,7 +426,8 @@ bool CudaPopulateBuildPostFromRetained(
         cache.firstData = cache.firstMx ? cache.firstMx->m_ValueVec : nullptr;
         cache.seqCount = n;
         cache.maxSeqLen = maxLen;
-        cache.hostMaterialized = hostAlreadyMaterialized;
+        // The host may have the original posteriors, but both consistency passes ran on device.
+        cache.hostMaterialized = false;
         cache.totalEntries = totalEntries;
         cache.totalRows = totalRows;
         cache.pairValBaseHost.swap(valBase);

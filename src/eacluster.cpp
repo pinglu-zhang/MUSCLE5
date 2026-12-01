@@ -1,5 +1,6 @@
 #include "muscle.h"
 #include "eacluster.h"
+#include "domain_policy.h"
 #include <queue>
 
 void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
@@ -120,21 +121,18 @@ uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 	vector<uint> TopSeqIndexes;
 	vector<uint> TopWordCounts;
 	m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
-	if (m_MultiDomNorm && SIZE(TopSeqIndexes) > 20)
+	if (m_DomainPolicy.IsActive() && SIZE(TopSeqIndexes) >= DomainLengthPolicy::kIncompProbeCount)
 		{
 		auto IsIncomp = [&](uint TargetIdx)
 			{
 			const uint LY = m_InputSeqs->GetSequence(TargetIdx)->GetLength();
-			const uint MinL = min(L, LY);
-			const uint MaxL = max(L, LY);
-			return IsMultiDomPairIncomp(L, LY, m_MedSeqLen, m_TightMultiDom) &&
-			  float(MinL) <= MinEA * float(MaxL);
+			return m_DomainPolicy.FailsPairEAFilter(L, LY, MinEA);
 			};
 		uint IncompTop = 0;
-		for (uint i = 0; i <= 20; ++i)
+		for (uint i = 0; i < DomainLengthPolicy::kIncompProbeCount; ++i)
 			if (IsIncomp(TopSeqIndexes[i]))
 				++IncompTop;
-		if (IncompTop >= 16)
+		if (IncompTop >= DomainLengthPolicy::kIncompFilterMinHits)
 			{
 			uint OutCount = 0;
 			const uint RawCount = SIZE(TopSeqIndexes);
@@ -314,8 +312,7 @@ float EACluster::AlignSeqPair(const string &Label1, const string &Label2)
 
 	string Path;
 	float EA = AlignPairFlat(Label1, Label2, Path);
-	if (m_MultiDomNorm)
-		EA = RescaleMultiDomEA(EA, Seq1->GetLength(), Seq2->GetLength(), m_MedSeqLen, m_TightMultiDom);
+	EA = m_DomainPolicy.RescalePairEA(EA, Seq1->GetLength(), Seq2->GetLength());
 	return EA;
 	}
 

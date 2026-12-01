@@ -228,9 +228,18 @@ struct PairTiles
 					asm("" : "+x"(Sum0), "+x"(Sum1), "+x"(Sum2), "+x"(Sum3),
 					  "+x"(Sum4), "+x"(Sum5), "+x"(Sum6), "+x"(Sum7));
 					}
-				Sum0 = _mm256_add_ps(
-				  _mm256_add_ps(_mm256_add_ps(Sum0,Sum1), _mm256_add_ps(Sum2,Sum3)),
-				  _mm256_add_ps(_mm256_add_ps(Sum4,Sum5), _mm256_add_ps(Sum6,Sum7)));
+				// Match the GCC 9.4 reference and the CUDA blockedEdges reduction.
+				// Materialize each level before fast-math can reassociate its adds.
+				__m256 P07 = _mm256_add_ps(Sum0, Sum7);
+				__m256 P12 = _mm256_add_ps(Sum1, Sum2);
+				__m256 P34 = _mm256_add_ps(Sum3, Sum4);
+				__m256 P56 = _mm256_add_ps(Sum5, Sum6);
+				asm("" : "+x"(P07), "+x"(P12), "+x"(P34), "+x"(P56));
+				__m256 Q0 = _mm256_add_ps(P07, P12);
+				__m256 Q1 = _mm256_add_ps(P34, P56);
+				asm("" : "+x"(Q0), "+x"(Q1));
+				Sum0 = _mm256_add_ps(Q0, Q1);
+				asm("" : "+x"(Sum0));
 				}
 			for (; k < End; ++k)
 				{
@@ -382,7 +391,7 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 	try
 	{
 	const uint N = M.GetSeqCount(), Pairs = uint(M.m_Pairs.size());
-	if (Threads < 2 || N < 48 || N > 1024 || omp_in_parallel())
+	if (N < 48 || N > 1024 || omp_in_parallel())
 		return false;
 	const BridgePlan Plan(M,Iter);
 	const uint Blocks = (uint(Plan.Active.size())+BridgeBlock-1)/BridgeBlock;

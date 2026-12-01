@@ -3,6 +3,8 @@
 #include "mpcflat.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstdint>
+#include <limits>
 
 extern bool opt_gpu, optused_gpu;
 extern uint opt_gpu_device;
@@ -34,6 +36,12 @@ bool HasForceCudaEnv()
         getenv("MUSCLE_CUDA_FORCE_BUILDPOST") != nullptr;
 }
 
+std::uint64_t mulSat64(std::uint64_t a, std::uint64_t b)
+{
+    constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+    return b && a > limit / b ? limit : a * b;
+}
+
 bool ShouldActivateCudaForInput(const MultiSequence &sequences)
 {
     const unsigned n = sequences.GetSeqCount();
@@ -42,15 +50,13 @@ bool ShouldActivateCudaForInput(const MultiSequence &sequences)
     if (HasForceCudaEnv())
         return true;
 
-    std::uint64_t totalLetters = 0;
-    unsigned maxLen = 0;
+    constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t sumPadded = 0, sumSqPadded = 0;
     for (unsigned i = 0; i < n; ++i) {
-        const unsigned len = sequences.GetSeqLength(i);
-        totalLetters += len;
-        if (len > maxLen)
-            maxLen = len;
+        const std::uint64_t padded = std::uint64_t(sequences.GetSeqLength(i)) + 1;
+        sumPadded += padded; // at most (2^32 - 1) sequences of padded length 2^32
+        sumSqPadded += std::min(mulSat64(padded, padded), limit - sumSqPadded);
     }
-    const std::uint64_t avgLen = totalLetters / n;
     const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
     std::uint64_t repMult = 1ULL;
     if (optset_replicates && opt_replicates > 0)
@@ -62,14 +68,20 @@ bool ShouldActivateCudaForInput(const MultiSequence &sequences)
     else if (optset_perm && opt_perm == "all")
         repMult = 4ULL;
 
-    const std::uint64_t cellUnit = (avgLen + 1ULL) * (avgLen + 1ULL);
     if (optset_super5) {
-        const std::uint64_t estCells = 32ULL * std::uint64_t(n) * cellUnit * repMult;
-        return n >= 32u && (estCells >= 100000000ULL * effThreads || maxLen >= 200u);
+        // Model local all-pairs DP in coarse subclusters using their effective span.
+        const std::uint64_t clusterSpan = std::min<std::uint64_t>(n, 256);
+        const std::uint64_t estCells = mulSat64(mulSat64(clusterSpan, sumSqPadded), repMult);
+        return n >= 32u && estCells >= 100000000ULL * effThreads;
     }
-    const std::uint64_t pairs = (std::uint64_t(n) * (n - 1ULL)) / 2ULL;
-    const std::uint64_t estCells = pairs * cellUnit * repMult;
-    return (n >= 12u && estCells >= 4500000ULL * effThreads) || (n >= 8u && maxLen >= 512u);
+
+    // Sum (Li+1)*(Lj+1) over i < j. The squared sum fits below 2^32 padded residues.
+    const std::uint64_t exactPairCells = sumPadded >= (1ULL << 32) ? limit :
+        (sumPadded * sumPadded - sumSqPadded) / 2;
+    const std::uint64_t pairs = std::uint64_t(n) * (n - 1) / 2;
+    // A short pair queue cannot keep every CPU worker busy through the final wave.
+    const auto effPar = std::min<std::uint64_t>(effThreads, std::max<std::uint64_t>(1, pairs / 2));
+    return n >= 8u && mulSat64(exactPairCells, repMult) >= 4500000ULL * effPar;
 }
 
 } // namespace

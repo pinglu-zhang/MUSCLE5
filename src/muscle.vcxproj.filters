@@ -826,6 +826,9 @@
     <ClInclude Include="derep.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="domain_policy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="uclust.h">
       <Filter>Header Files</Filter>
     </ClInclude>

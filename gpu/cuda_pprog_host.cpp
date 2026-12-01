@@ -1,6 +1,6 @@
 #include "cuda_hmm_shared.h"
 #include "cuda_pprog.h"
-#include "eacluster.h"
+#include "domain_policy.h"
 #include <unordered_map>
 
 namespace {
@@ -614,7 +614,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     const std::vector<unsigned> &seqIndexes1,
     const std::vector<unsigned> &seqIndexes2,
     std::vector<std::vector<float>> &distMx,
-    bool multiDomNorm, unsigned medSeqLen, bool tightMultiDom)
+    const DomainLengthPolicy &policy)
 {
     const unsigned pairCount = unsigned(seqIndexes1.size());
     if (pairCount < 8 || !CudaDeviceEligible())
@@ -658,9 +658,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
     for (unsigned p = 0; p < pairCount; ++p) {
         if (done[p]) {
             const unsigned i = seqIndexes1[p], j = seqIndexes2[p];
-            float ea = scores[p];
-            if (multiDomNorm)
-                ea = RescaleMultiDomEA(ea, seqs[i].len, seqs[j].len, medSeqLen, tightMultiDom);
+            const float ea = policy.RescalePairEA(scores[p], seqs[i].len, seqs[j].len);
             distMx[i][j] = distMx[j][i] = ea;
             sumEA += ea;
             ++completed;
@@ -684,9 +682,7 @@ bool CudaCalcEADistMx(const MultiSequence &sequences,
         for (std::size_t m = 0; m < misses.size(); ++m) {
             const unsigned p = misses[m];
             const unsigned i = seqIndexes1[p], j = seqIndexes2[p];
-            float ea = missScores[m];
-            if (multiDomNorm)
-                ea = RescaleMultiDomEA(ea, seqs[i].len, seqs[j].len, medSeqLen, tightMultiDom);
+            const float ea = policy.RescalePairEA(missScores[m], seqs[i].len, seqs[j].len);
             distMx[i][j] = distMx[j][i] = ea;
             sumEA += ea;
             ++completed;
