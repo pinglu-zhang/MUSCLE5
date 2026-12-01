@@ -123,6 +123,7 @@ void CalcPostFlat(const float *FlatFwd, const float *FlatBwd,
   uint LX, uint LY, float *Post);
 float CalcAlnFlat(const float *Post, uint LX, uint LY,
   float *DPRows, char *TB, string &Path);
+void TraceBackFlat(const char *TB, uint LX, uint LY, string &Path);
 void CalcPosteriorFlat3(const MultiSequence &MSA1,
   const MultiSequence &MSA2,
   const vector<uint> &SeqIndexes1,

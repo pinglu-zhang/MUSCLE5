@@ -1,15 +1,12 @@
 --- src/getpostpairsalignedflat.cpp
 +++ integration/getpostpairsalignedflat.cpp
-@@ -2,6 +2,7 @@
- #include "pprog.h"
+@@ -3,4 +3,5 @@
  #include "hmmrolling.h"
  #include "locallock.h"
 +#include "dispatch.h"
  
  float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
-   const MultiSequence &MSA1, const MultiSequence &MSA2,
-@@ -24,9 +25,15 @@
- 	int PairCounter = 0;
+@@ -25,7 +26,13 @@
  	uint ThreadCount = GetRequestedThreadCount();
  	float SumEA = 0;
 +	vector<byte> gpuDone;
@@ -23,4 +20,3 @@
 +			continue;
  		uint Min = min(SeqCount1, SeqCount2);
  		uint Max = max(SeqCount1, SeqCount2);
- 		Lock();

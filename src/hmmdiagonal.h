@@ -9,9 +9,10 @@ namespace diagonal_hmm {
 using V = __m256;
 const unsigned ShortLimit = 256;
 const unsigned MediumLimit = 1024;
+const unsigned LargeLimit = 16384;
 enum { M, IX, IY, JX, JY, States };
-template<unsigned Capacity>
-struct Diagonal { float s[States][Capacity + 16]; };
+template<class Row> struct Diagonal { Row s[States]; };
+using Boundary = float[2][States];
 inline V load(const float *p) { return _mm256_loadu_ps(p); }
 inline void put(float *p, V x) { _mm256_storeu_ps(p,x); }
 inline V splat(float x) { return _mm256_set1_ps(x); }
@@ -39,17 +40,18 @@ inline V logadd(V x, V y)
 	return _mm256_blendv_ps(p+lo,hi,skip);
 	}
 
-template<unsigned Capacity> struct Emissions
+template<class Indices, class Scores> struct Emissions
 	{
-	static constexpr unsigned Pitch = Capacity + 16;
-	int x[Pitch] = {}, y[Pitch] = {};
-	float ex[Pitch] = {}, ey[Pitch] = {};
-	Emissions(const byte *X,int nx,const byte *Y,int ny)
+	Indices x, y;
+	Scores ex, ey;
+	void init(const byte *X,int nx,const byte *Y,int ny)
 		{
 		for (int i=0;i<nx;++i)
 			{ byte a=X[nx-1-i]; x[i]=int(a)*256; ex[i]=PairHMM::m_InsScore[a]; }
 		for (int j=0;j<ny;++j)
 			{ byte a=Y[j]; y[j]=a; ey[j]=PairHMM::m_InsScore[a]; }
+		std::fill_n(x+nx,16,0);    std::fill_n(y+ny,16,0);
+		std::fill_n(ex+nx,16,0.f); std::fill_n(ey+ny,16,0.f);
 		}
 	V match(int i,int j) const
 		{
@@ -61,15 +63,60 @@ template<unsigned Capacity> struct Emissions
 
 template<unsigned Capacity> struct Workspace
 	{
-	Emissions<Capacity> emissions;
-	Diagonal<Capacity> ring[3] = {};
+	Emissions<int[Capacity+16], float[Capacity+16]> emissions;
+	Diagonal<float[Capacity+16]> ring[3] = {};
 
 	Workspace(const byte *x, int nx, const byte *y, int ny)
-	  : emissions(x, nx, y, ny) {}
+		{ emissions.init(x,nx,y,ny); }
 	};
 
-template<unsigned Capacity>
-inline void zeroCell(Diagonal<Capacity> &a,int j)
+// Each worker keeps its largest allocation. Only the columns of this pair,
+// including the inactive SIMD lanes, have to be initialized on reuse.
+struct DynamicWorkspace
+	{
+	std::unique_ptr<int[]> indices;
+	std::unique_ptr<float[]> scores;
+	std::unique_ptr<Boundary[]> boundary;
+	unsigned pitch = 0, boundarySize = 0;
+	Emissions<int *,float *> emissions;
+	Diagonal<float *> ring[3];
+
+	bool prepare(const byte *x,unsigned nx,const byte *y,unsigned ny,bool band)
+		{
+		const unsigned cap = (max(nx,ny)+63u) & ~63u;
+		if (cap+16 > pitch)
+			{
+			const size_t p = cap+16;
+			std::unique_ptr<int[]> ids(new (std::nothrow) int[2*p+7]);
+			std::unique_ptr<float[]> values(new (std::nothrow) float[(2+3*States)*p+7]);
+			if (!ids || !values) return false;
+			indices.swap(ids);
+			scores.swap(values);
+			pitch = unsigned(p);
+			}
+		if (band && 2*cap+2 > boundarySize)
+			{
+			std::unique_ptr<Boundary[]> edges(new (std::nothrow) Boundary[2*cap+2]);
+			if (!edges) return false;
+			boundary.swap(edges);
+			boundarySize = 2*cap+2;
+			}
+		int *ids = reinterpret_cast<int *>((uintptr_t(indices.get())+31) & ~uintptr_t(31));
+		float *values = reinterpret_cast<float *>((uintptr_t(scores.get())+31) & ~uintptr_t(31));
+		emissions = {ids, ids+pitch, values, values+pitch};
+		emissions.init(x,nx,y,ny);
+		float *rows = values+2*pitch;
+		const unsigned rowPitch = (ny+16+7) & ~7u;
+		memset(rows,0,3*States*rowPitch*sizeof(float));
+		for (auto &d : ring)
+			for (auto &s : d.s)
+				{ s = rows; rows += rowPitch; }
+		return true;
+		}
+	};
+
+template<class Row>
+inline void zeroCell(Diagonal<Row> &a,int j)
 	{ for (int k=0;k<States;++k) a.s[k][j]=LOG_ZERO; }
 
 __attribute__((optimize("no-tree-vectorize","no-associative-math")))
@@ -83,16 +130,15 @@ static void decode(float *out, const float *matches, int d,int ny,int lo,int hi,
 		}
 	}
 
-template<unsigned Capacity, int Radius = 0>
+template<int Radius, class Work>
 static bool calculate(const byte *X,int nx,const byte *Y,int ny,float *out,
-  Workspace<Capacity> &work)
+  Work &work, Boundary *boundary = nullptr)
 	{
 #include "hmmscores.h"
 	const auto &e = work.emissions;
 	auto *old = &work.ring[0], *prev = &work.ring[1], *cur = &work.ring[2];
 	// Save the five forward scores on each artificial edge. A supported
 	// escape through any match or insertion state retries the full matrix.
-	float boundary[Radius ? 2*Capacity+1 : 1][2][States];
 	auto center = [nx,ny](int d) { return (d*ny+(nx+ny)/2)/(nx+ny); };
 	if (Radius)
 		std::fill_n(out,size_t(nx)*ny,0.0f);
@@ -221,38 +267,53 @@ static bool calculate(const byte *X,int nx,const byte *Y,int ny,float *out,
 	return true;
 	}
 
-template<unsigned Capacity>
-static void calculateGuarded(const byte *x,int nx,const byte *y,int ny,float *out,
-  Workspace<Capacity> &work)
+inline bool useBand(int nx,int ny)
 	{
 	const int shorter=min(nx,ny), longer=max(nx,ny);
-	if (shorter>=160 && 5*shorter>=3*longer &&
-	  calculate<Capacity,48>(x,nx,y,ny,out,work))
+	return shorter>=160 && 5*shorter>=3*longer;
+	}
+
+template<class Work>
+static void calculateGuarded(const byte *x,int nx,const byte *y,int ny,float *out,
+  Work &work, Boundary *boundary)
+	{
+	if (calculate<48>(x,nx,y,ny,out,work,boundary))
 		return;
-	calculate<Capacity,0>(x,nx,y,ny,out,work);
+	calculate<0>(x,nx,y,ny,out,work);
 	}
 
 static void calculateShort(const byte *x, int nx, const byte *y, int ny, float *out,bool guarded)
 	{
 	Workspace<ShortLimit> work(x, nx, y, ny);
-	if (guarded) calculateGuarded(x, nx, y, ny, out, work);
-	else calculate<ShortLimit,0>(x,nx,y,ny,out,work);
+	if (guarded && useBand(nx,ny))
+		{
+		Boundary boundary[2*ShortLimit+1];
+		calculateGuarded(x,nx,y,ny,out,work,boundary);
+		}
+	else calculate<0>(x,nx,y,ny,out,work);
 	}
 
-static bool tryMedium(const byte *x, unsigned nx, const byte *y, unsigned ny, float *out,bool guarded)
+inline bool eligible(unsigned nx, unsigned ny)
 	{
-	// Very narrow diagonals leave most SIMD lanes idle. Use the rolling
-	// implementation for these shapes and for pairs above the workspace cap.
-	if (nx < 32 || ny < 32 || nx > MediumLimit || ny > MediumLimit)
+	return (nx && ny && nx <= ShortLimit && ny <= ShortLimit) ||
+	  (nx >= 32 && ny >= 32 && nx <= LargeLimit && ny <= LargeLimit);
+	}
+
+// The caller has checked eligible(). Long pairs historically used the full
+// rolling matrix, including when the profile policy requests a guard.
+static bool tryDiagonal(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out,bool guarded)
+	{
+	if (nx <= ShortLimit && ny <= ShortLimit)
+		{
+		calculateShort(x,nx,y,ny,out,guarded);
+		return true;
+		}
+	const bool band = guarded && nx <= MediumLimit && ny <= MediumLimit && useBand(nx,ny);
+	static thread_local DynamicWorkspace work;
+	if (!work.prepare(x,nx,y,ny,band))
 		return false;
-	// Keep the larger workspace off OpenMP worker stacks. A failed allocation
-	// leaves the caller's original rolling implementation available.
-	std::unique_ptr<Workspace<MediumLimit>> work(
-	  new (std::nothrow) Workspace<MediumLimit>(x, nx, y, ny));
-	if (!work)
-		return false;
-	if (guarded) calculateGuarded(x, nx, y, ny, out, *work);
-	else calculate<MediumLimit,0>(x,nx,y,ny,out,*work);
+	if (band) calculateGuarded(x,nx,y,ny,out,work,work.boundary.get());
+	else calculate<0>(x,nx,y,ny,out,work);
 	return true;
 	}
 } // namespace diagonal_hmm

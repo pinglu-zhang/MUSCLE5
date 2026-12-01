@@ -307,13 +307,18 @@ void EACluster::MakeClusterMFAs()
 
 float EACluster::AlignSeqPair(const string &Label1, const string &Label2)
 	{
-	const Sequence *Seq1 = GetSequenceByGlobalLabel(Label1);
-	const Sequence *Seq2 = GetSequenceByGlobalLabel(Label2);
-
-	string Path;
-	float EA = AlignPairFlat(Label1, Label2, Path);
-	EA = m_DomainPolicy.RescalePairEA(EA, Seq1->GetLength(), Seq2->GetLength());
-	return EA;
+	const uint L1 = GetSeqLengthByGlobalLabel(Label1), L2 = GetSeqLengthByGlobalLabel(Label2);
+	asserta(L1 > 0 && L2 > 0);
+	vector<float> Rows(2*(size_t(L2)+1));
+	float *Post = CalcPost(Label1,Label2);
+	const float Score = CalcAlnScoreFlat(Post,L1,L2,Rows.data());
+	myfree(Post);
+	// AlignPairFlat returned a rounded EA before domain rescaling. The
+	// policy uses original input lengths even when the HMM resolves a
+	// temporary consensus under the same label.
+	const volatile float EA = Score/min(L1,L2);
+	return m_DomainPolicy.RescalePairEA(EA, GetSequenceByGlobalLabel(Label1)->GetLength(),
+	  GetSequenceByGlobalLabel(Label2)->GetLength());
 	}
 
 void EACluster::Validate() const

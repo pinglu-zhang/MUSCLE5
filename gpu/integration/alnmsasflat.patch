@@ -1,15 +1,13 @@
 --- src/alnmsasflat.cpp
 +++ integration/alnmsasflat.cpp
-@@ -1,5 +1,7 @@
+@@ -1,4 +1,6 @@
  #include "muscle.h"
  #include "pprog.h"
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
+ #include "alnrowavx2.h"
  
- float PProg::AlignMSAsFlat(const string &ProgressStr,
-   const MultiSequence &MSA1, const MultiSequence &MSA2,
-@@ -23,6 +25,10 @@
- 	const uint PairCount = SIZE(SeqIndexes1);
+@@ -83,4 +85,8 @@
  	asserta(SIZE(SeqIndexes2) == PairCount);
  
 +	float gpuAvgEA = 0.0f;
@@ -18,4 +16,3 @@
 +		return gpuAvgEA;
  	vector<MySparseMx *> SparseMxs;
  	float AvgEA = GetPostPairsAlignedFlat(ProgressStr, MSA1, MSA2,
- 	  SeqIndexes1, SeqIndexes2, SparseMxs);

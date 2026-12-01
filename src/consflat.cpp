@@ -5,6 +5,7 @@
 #if defined(__GNUC__) && !defined(__clang__) && defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #include <new>
+#include <memory>
 #include "sparseposttranspose.h"
 
 namespace {
@@ -515,6 +516,142 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 	{
 	return false;
 	}
+
+using BridgeRows = vector<const MySparseMx *>;
+
+void UpdateExactTargets(MPCFlat &M, uint X, uint Lo, uint Hi,
+  const vector<BridgeRows> &Right, float *ByZ)
+	{
+	const uint N = M.GetSeqCount(), LX = M.GetSeqLength(X);
+	const uint FirstY = max(Lo,X+1);
+	static_assert(Lanes == cons_exact::Lanes, "PairTiles and bridge rows must use the same lane order");
+	BridgeRows Lower;
+	if (X < Lo)
+		{
+		Lower.resize(N);
+		for (uint z = 0; z < X; ++z)
+			Lower[z] = &M.GetUpdatedSparsePost(M.GetPairIndex(z,X));
+		for (uint z = X+1; z < N; ++z)
+			Lower[z] = &M.GetSparsePost(M.GetPairIndex(X,z));
+		}
+	const BridgeRows &Left = X < Lo ? Lower : Right[X-Lo];
+	PairTiles Targets[TargetBlock];
+	for (uint y = FirstY; y < Hi; ++y)
+		Targets[y-FirstY].Init(M.GetSparsePost(M.GetPairIndex(X,y)));
+	for (uint base = 0; base < LX; base += Lanes)
+		{
+		const uint end = min(LX,base+Lanes), t = base/Lanes;
+		for (uint z = 0; z < N; ++z)
+			{
+			const MySparseMx *A = Left[z];
+			if (!A || A->m_Offsets[base] == A->m_Offsets[end]) continue;
+			uint low, high;
+			cons_exact::Scatter(*A,base,end,ByZ,low,high);
+			for (uint y = FirstY; y < Hi; ++y)
+				{
+				const MySparseMx *B = Right[y-Lo][z];
+				if (!B) continue;
+				PairTiles &P = Targets[y-FirstY];
+				for (uint g = P.Starts[t]; g < P.Starts[t+1]; ++g)
+					{
+					SumRow &G = P.Groups[g];
+					cons_exact::Accumulate(G.Sum,G.Column,*B,ByZ);
+					}
+				}
+			cons_exact::Clear(*A,base,end,ByZ,low,high);
+			}
+		}
+	for (uint y = FirstY; y < Hi; ++y)
+		Targets[y-FirstY].Finish(M.GetUpdatedSparsePost(M.GetPairIndex(X,y)),N);
+	}
+
+bool UpdateConsistencyExact(MPCFlat &M, uint Threads, uint Iter)
+	try
+	{
+	const uint N = M.GetSeqCount(), Pairs = SIZE(M.m_Pairs);
+	if (N < 3 || !Pairs || omp_in_parallel()) return false;
+	uint Longest = 0;
+	for (uint s = 0; s < N; ++s)
+		Longest = max(Longest,M.GetSeqLength(s));
+
+	// A short alignment can fail the blocked pass's offset budget again on
+	// later iterations. Preserve the row capacities ConsPair would publish
+	// in that case, since they participate in the choice of summation tree.
+	vector<uint> LegacyRows;
+	if (N >= 48 && N <= 1024 && Longest <= MaxSeqLength)
+		LegacyRows.resize(Pairs);
+	for (uint p = 0; p < Pairs; ++p)
+		{
+		const MySparseMx &A = M.GetSparsePost(p);
+		MySparseMx &T = M.GetUpdatedSparsePost(p);
+		if (!LegacyRows.empty())
+			LegacyRows[p] = T.m_MaxLX >= A.m_LX ? T.m_MaxLX : A.m_LX + (T.m_MaxLX ? 128 : 0);
+		ReserveSparseRows(T,max(A.m_LX,A.m_LY));
+		T.AllocVec(A.m_Offsets[A.m_LX]);
+		}
+#pragma omp parallel for num_threads(Threads) schedule(static)
+	for (int64_t p = 0; p < int64_t(Pairs); ++p)
+		{
+		MySparseMx &T = M.GetUpdatedSparsePost(uint(p));
+		const uint SavedSize = T.m_VecSize;
+		TransposeSparsePost(M.GetSparsePost(uint(p)),T);
+		T.m_VecSize = SavedSize;
+		}
+
+	vector<vector<float>> Storage(Threads);
+	vector<float *> ByZ(Threads);
+	for (uint w = 0; w < Threads; ++w)
+		ByZ[w] = cons_exact::AlignedRows(Storage[w],Longest);
+	vector<vector<std::unique_ptr<MySparseMx>>> SavedTransposes(min(TargetBlock,N-1));
+	uint Completed = 0;
+	ProgressStep(0,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
+	for (uint Hi = N; Hi > 1;)
+		{
+		const uint Lo = Hi-min(TargetBlock,Hi-1);
+		vector<BridgeRows> Right(Hi-Lo,BridgeRows(N));
+		for (uint y = Lo; y < Hi; ++y)
+			{
+			auto &Saved = SavedTransposes[y-Lo];
+			Saved.resize(y);
+			for (uint z = 0; z < y; ++z)
+				{
+				const uint p = M.GetPairIndex(z,y);
+				const MySparseMx &A = M.GetSparsePost(p);
+				MySparseMx *&Slot = (*M.m_ptrUpdatedSparsePosts)[p];
+				// Rotate ownership on the caller. Readers keep the transpose
+				// for the whole wave and each writer gets independent storage.
+				if (!Saved[z]) Saved[z].reset(new MySparseMx);
+				const uint Rows = LegacyRows.empty() ? Slot->m_MaxLX : LegacyRows[p];
+				ReserveSparseRows(*Saved[z],Rows);
+				Saved[z]->AllocVec(max(A.m_VecSize,A.m_Offsets[A.m_LX]));
+				Saved[z]->m_VecSize = Slot->m_VecSize;
+				if (!LegacyRows.empty()) Saved[z]->m_MaxLX = Rows;
+				MySparseMx *Transpose = Slot;
+				Slot = Saved[z].release();
+				Saved[z].reset(Transpose);
+				Right[y-Lo][z] = Transpose;
+				}
+			for (uint z = y+1; z < N; ++z)
+				Right[y-Lo][z] = &M.GetSparsePost(M.GetPairIndex(y,z));
+			}
+		int Ready = 1;
+#pragma omp parallel for num_threads(Threads) schedule(dynamic,1) reduction(&:Ready)
+		for (int x = 0; x < int(Hi)-1; ++x)
+			{
+			try { UpdateExactTargets(M,x,Lo,Hi,Right,ByZ[omp_get_thread_num()]); }
+			catch (const std::bad_alloc &) { Ready = 0; }
+			}
+		if (!Ready) return false;
+		Completed += uint(uint64(Hi-Lo)*(uint64(Hi)+Lo-1)/2);
+		ProgressStep(Completed-1,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
+		Hi = Lo;
+		}
+	return true;
+	}
+	catch (const std::bad_alloc &)
+	{
+	return false;
+	}
 } // namespace
 #endif
 
@@ -524,7 +661,8 @@ void MPCFlat::ConsIter(uint Iter)
 	asserta(PairCount > 0);
 	unsigned ThreadCount = GetRequestedThreadCount();
 #if defined(__GNUC__) && !defined(__clang__) && defined(__AVX2__) && defined(__FMA__)
-	if (UpdateConsistencyBlocks(*this, ThreadCount, Iter))
+	if (UpdateConsistencyBlocks(*this, ThreadCount, Iter) ||
+	  UpdateConsistencyExact(*this, ThreadCount, Iter))
 		{
 		swap(m_ptrSparsePosts, m_ptrUpdatedSparsePosts);
 		return;

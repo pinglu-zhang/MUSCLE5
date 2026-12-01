@@ -1,20 +1,16 @@
 --- src/uclust.cpp
 +++ integration/uclust.cpp
-@@ -4,6 +4,8 @@
- #include "hmmrolling.h"
+@@ -5,4 +5,6 @@
  #include "hmmsimd.h"
  #include "mega.h"
 +#include "dispatch.h"
 +#include "cuda_clustering.h"
- #include <memory>
  #ifdef __linux__
  #include <sys/mman.h>
-@@ -326,6 +328,8 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA)
- #endif
+@@ -389,4 +391,6 @@
  	vector<uint> Order;
  	InputSeqs.GetLengthOrder(Order);
 +	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))
 +		return;
  #if MUSCLE_HMM_SIMD && defined(__linux__)
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
- #endif

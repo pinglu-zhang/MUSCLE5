@@ -3,18 +3,17 @@
 void TraceBackFlat(const char *TB, uint LX, uint LY, string &Path)
 	{
 	Path.clear();
-	int i = int(LX);
-	int j = int(LY);
+	int64_t i = LX, j = LY;
 	for (;;)
 		{
 		if (i == 0 && j == 0)
 			break;
 		if (i < 0 || j < 0)
 			{
-			Warning("TraceBackFlat i=%d j=%d", i, j);
+			Warning("TraceBackFlat i=%" PRId64 " j=%" PRId64, i, j);
 			return;
 			}
-		char TBChar = TB[i*(LY+1) + j];
+		char TBChar = TB[size_t(i)*(size_t(LY)+1) + size_t(j)];
 		Path.push_back(TBChar);
 
 		switch (TBChar)

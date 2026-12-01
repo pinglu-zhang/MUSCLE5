@@ -29,9 +29,8 @@ void CalcPosteriorFlat3(const MultiSequence &MSA1,
 	const uint ColCount1 = MSA1.GetColCount();
 	const uint ColCount2 = MSA2.GetColCount();
 
-	const uint FlatSize = ColCount1*ColCount2;
-	for (uint i = 0; i < FlatSize; ++i)
-		Flat[i] = 0;
+	const size_t FlatSize = size_t(ColCount1)*ColCount2;
+	std::fill_n(Flat, FlatSize, 0.0f);
 
 	vector<uint> PosToCol1;
 	vector<uint> PosToCol2;
@@ -68,7 +67,7 @@ void CalcPosteriorFlat3(const MultiSequence &MSA1,
 			uint RowSize = PostMx12.GetSize(Pos1);
 			assert(Pos1 < SIZE(PosToCol1));
 			uint Col1 = PosToCol1[Pos1];
-			uint FlatBase = Col1 * ColCount2;
+			const size_t FlatBase = size_t(Col1)*ColCount2;
 
 			for (uint k = 0; k < RowSize; ++k)
 				{
@@ -76,7 +75,7 @@ void CalcPosteriorFlat3(const MultiSequence &MSA1,
 				uint Pos2 = PostMx12.GetCol_Offset(Offset + k);
 				assert(Pos2 < SIZE(PosToCol2));
 				uint Col2 = PosToCol2[Pos2];
-				uint FlatOffset = FlatBase + Col2;
+				const size_t FlatOffset = FlatBase + Col2;
 				assert(FlatOffset < FlatSize);
 				Flat[FlatOffset] += Prob;
 				}

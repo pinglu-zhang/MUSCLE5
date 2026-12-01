@@ -25,10 +25,7 @@ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
 	const uint ColCount1 = MSA1.GetColCount();
 	const uint ColCount2 = MSA2.GetColCount();
 
-	uint Ix = 0;
-	for (uint i = 0; i < ColCount1; ++i)
-		for (uint j = 0; j < ColCount2; ++j)
-			Post[Ix++] = 0;
+	std::fill_n(Post, size_t(ColCount1)*ColCount2, 0.0f);
 
 // for each s in MSA1
 	vector<uint> PosToCol1;
@@ -78,7 +75,7 @@ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
 						uint j = Mx.GetCol_Offset(Offset);
 						++Offset;
 						uint Col2 = PosToCol2[j];
-						Post[Col1*ColCount2 + Col2] += w1*w2*P;
+						Post[size_t(Col1)*ColCount2 + Col2] += w1*w2*P;
 						}
 					}
 				}
@@ -101,7 +98,7 @@ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
 						uint j = Mx.GetCol_Offset(Offset);
 						++Offset;
 						uint Col1 = PosToCol1[j];
-						Post[Col1*ColCount2 + Col2] += w1*w2*P;
+						Post[size_t(Col1)*ColCount2 + Col2] += w1*w2*P;
 						}
 					}
 				}
@@ -140,7 +137,7 @@ bool MPCFlat::PrepareRefinementPosts()
 		if (Mx.GetLY() > Spare[p]->m_MaxLX)
 			ExtraBytes += (uint64(Mx.GetLY()) - Spare[p]->m_MaxLX)*sizeof(uint);
 		}
-	if (Entries < 500000 || ExtraBytes > 4u*1024*1024)
+	if (Entries < 500000 || ExtraBytes > 32u*1024*1024)
 		return false;
 	// Allocate serially: the allocator also updates process-wide statistics.
 	// Parallel workers below only write to already reserved, disjoint arrays.
@@ -158,7 +155,7 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 	{
 	const uint N1 = MSA1.GetSeqCount(), N2 = MSA2.GetSeqCount();
 	const uint Cols1 = MSA1.GetColCount(), Cols2 = MSA2.GetColCount();
-	vector<vector<uint> > RowStarts(N1), Map2(N2);
+	vector<vector<uint> > Map1(N1), Map2(N2);
 	vector<uint> Id2(N2);
 	for (uint j = 0; j < N2; ++j)
 		{
@@ -170,10 +167,7 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 	for (uint i = 0; i < N1; ++i)
 		{
 		const Sequence *s = MSA1.GetSequence(i);
-		s->GetPosToCol(RowStarts[i]);
-		// AllocPost checks that the number of output cells fits in uint.
-		for (uint &Column : RowStarts[i])
-			Column *= Cols2;
+		s->GetPosToCol(Map1[i]);
 		const uint Id1 = GetMyInputSeqIndex(s->m_Label);
 		for (uint j = 0; j < N2; ++j)
 			{
@@ -195,11 +189,11 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 		// Gappy profile columns vary greatly in cost. Count occupied residues
 		// before cutting the output into disjoint stripes; each cell still
 		// receives its contributions in the original sequence-pair order.
-		vector<uint64> Work(Cols1+1, 1);
+		vector<uint64> Work(size_t(Cols1)+1, 1);
 		Work[0] = 0;
-		for (const auto &Starts : RowStarts)
-			for (uint Offset : Starts)
-				++Work[Offset/Cols2+1];
+		for (const auto &Columns : Map1)
+			for (uint Col : Columns)
+				++Work[size_t(Col)+1];
 		for (uint r = 0; r < Cols1; ++r)
 			Work[r+1] += Work[r];
 		for (uint t = 1; t < Stripes; ++t)
@@ -217,17 +211,17 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 		std::fill(Post + size_t(Lo)*Cols2, Post + size_t(Hi)*Cols2, 0.0f);
 		for (uint i = 0; i < N1; ++i)
 			{
-			const auto &Starts = RowStarts[i];
-			const auto First = std::lower_bound(Starts.begin(), Starts.end(), size_t(Lo)*Cols2);
-			const uint Begin = uint(First-Starts.begin());
-			const uint End = uint(std::lower_bound(First, Starts.end(), size_t(Hi)*Cols2)-Starts.begin());
+			const auto &Columns = Map1[i];
+			const auto First = std::lower_bound(Columns.begin(), Columns.end(), Lo);
+			const uint Begin = uint(First-Columns.begin());
+			const uint End = uint(std::lower_bound(First, Columns.end(), Hi)-Columns.begin());
 			for (uint j = 0; j < N2; ++j)
 				{
 				const MySparseMx &Mx = *Matrices[size_t(i)*N2+j];
 				const auto &YMap = Map2[j];
 				for (uint x = Begin; x < End; ++x)
 					{
-					float *Row = Post + Starts[x];
+					float *Row = Post + size_t(Columns[x])*Cols2;
 					for (uint k = Mx.m_Offsets[x]; k < Mx.m_Offsets[x+1]; ++k)
 						Row[YMap[Mx.GetCol_Offset(k)]] += Mx.GetProb_Offset(k);
 					}

@@ -25,7 +25,8 @@ void CalcBwdPostStrided(const byte *X, uint LX, const byte *Y, uint LY,
 
 float *CalcProfilePost(const string &LabelX,const string &LabelY);
 
-// Uses (LX+1)*(LY+1) + (LY+1)*FWD_INSERT_FLOATS_PER_COLUMN floats.
+// Reserve (LX+1)*(LY+1) + (LY+1)*FWD_INSERT_FLOATS_PER_COLUMN floats
+// so the rolling fallback fits when per-thread diagonal scratch is unavailable.
 // The first LX*LY floats contain the dense posterior on return.
 void CalcRollingPostInPlace(const byte *X, uint LX, const byte *Y, uint LY,
   float *Fwd);

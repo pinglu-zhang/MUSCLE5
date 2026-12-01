@@ -1,16 +1,13 @@
 --- src/buildpostflat.cpp
 +++ integration/buildpostflat.cpp
-@@ -1,6 +1,8 @@
- #include "muscle.h"
+@@ -2,4 +2,6 @@
  #include "mpcflat.h"
  #include "sparseposttranspose.h"
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
  
  #define TRACE	0
- 
-@@ -19,6 +21,16 @@
- void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
+@@ -20,4 +22,14 @@
    float *Post)
  	{
 +	if (g_UseCudaBackend && CudaBuildPost(*this, MSA1, MSA2, Post))
@@ -25,9 +22,7 @@
 +		}
  	const uint SeqCount1 = MSA1.GetSeqCount();
  	const uint SeqCount2 = MSA2.GetSeqCount();
- 
-@@ -114,6 +126,10 @@
- 
+@@ -112,4 +124,8 @@
  bool MPCFlat::PrepareRefinementPosts()
  	{
 +	if (g_UseCudaBackend && CudaHasPreparedRowPosts(this))
@@ -36,9 +31,7 @@
 +		CudaEnsureHostSparsePosts(*this);
  	// Amortize the transpose over repeated, large profile comparisons.
  	// Consistency has finished, so its inactive value arrays can be reused.
- 	if (m_RefineIterCount < 8 || GetSeqCount() < 32 || GetRequestedThreadCount() < 2 ||
-@@ -156,6 +172,10 @@
- void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
+@@ -154,4 +170,8 @@
    float *Post)
  	{
 +	if (g_UseCudaBackend && CudaBuildPost(*this, MSA1, MSA2, Post))
@@ -47,4 +40,3 @@
 +		CudaEnsureHostSparsePosts(*this);
  	const uint N1 = MSA1.GetSeqCount(), N2 = MSA2.GetSeqCount();
  	const uint Cols1 = MSA1.GetColCount(), Cols2 = MSA2.GetColCount();
- 	vector<vector<uint> > RowStarts(N1), Map2(N2);

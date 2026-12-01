@@ -16,18 +16,8 @@ static float *AllocRollingFB(uint64 MatchCells, uint64 InsertFloats)
 	}
 
 #if MUSCLE_HMM_SIMD
-static void CalcRollingPostWithPolicy(const byte *X, uint LX, const byte *Y, uint LY,
-  float *Fwd,bool guarded)
+static void CalcRollingPostFallback(const byte *X, uint LX, const byte *Y, uint LY, float *Fwd)
 	{
-#if MUSCLE_HMM_SIMD && defined(__AVX2__)
-	if (LX > 0 && LY > 0 && LX <= diagonal_hmm::ShortLimit && LY <= diagonal_hmm::ShortLimit)
-		{
-		diagonal_hmm::calculateShort(X, LX, Y, LY, Fwd,guarded);
-		return;
-		}
-	if (diagonal_hmm::tryMedium(X, LX, Y, LY, Fwd,guarded))
-		return;
-#endif
 	const size_t Cells = (size_t(LX) + 1)*(size_t(LY) + 1);
 	float *Work = Fwd + Cells;
 	float FwdEnd[HMMSTATE_COUNT];
@@ -46,6 +36,17 @@ static void CalcRollingPostWithPolicy(const byte *X, uint LX, const byte *Y, uin
 	for (uint i = 0; i < LX; ++i)
 		memmove(Fwd + size_t(i)*LY, Fwd + (size_t(i)+1)*Width+1, size_t(LY)*sizeof(float));
 	}
+
+static void CalcRollingPostWithPolicy(const byte *X, uint LX, const byte *Y, uint LY,
+  float *Fwd, bool guarded)
+	{
+#ifdef __AVX2__
+	if (diagonal_hmm::eligible(LX, LY) && diagonal_hmm::tryDiagonal(X,LX,Y,LY,Fwd,guarded))
+		return;
+#endif
+	CalcRollingPostFallback(X,LX,Y,LY,Fwd);
+	}
+
 void CalcRollingPostInPlace(const byte *X, uint LX, const byte *Y, uint LY,
   float *Fwd)
 	{ CalcRollingPostWithPolicy(X,LX,Y,LY,Fwd,false); }
@@ -78,11 +79,20 @@ static float *CalcPostWithPolicy(const string &LabelX, const string &LabelY,bool
 		{
 		const byte *X = GetGlobalByteSeqByLabel(LabelX);
 		const byte *Y = GetGlobalByteSeqByLabel(LabelY);
+#if MUSCLE_HMM_SIMD && defined(__AVX2__)
+		if (diagonal_hmm::eligible(LX, LY))
+			{
+			Post = AllocPost(LX, LY);
+			if (diagonal_hmm::tryDiagonal(X,LX,Y,LY,Post,guarded))
+				return Post;
+			myfree(Post);
+			}
+#endif
 		const uint64 Width = uint64(LY) + 1;
 		const uint64 Cells = (uint64(LX) + 1)*Width;
 		Fwd = AllocRollingFB(Cells, Width*FWD_INSERT_FLOATS_PER_COLUMN);
 #if MUSCLE_HMM_SIMD
-		CalcRollingPostWithPolicy(X, LX, Y, LY, Fwd,guarded);
+		CalcRollingPostFallback(X,LX,Y,LY,Fwd);
 		return Fwd;
 #else
 		Bwd = AllocFB(LX, LY);

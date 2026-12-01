@@ -7,11 +7,11 @@ void RelaxOnSupport(const MySparseMx &XZ, const MySparseMx &YZ,
 #if defined(__GNUC__) && !defined(__clang__) && defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #include <new>
+#include "sparseposttranspose.h"
 
 namespace {
-constexpr uint Lanes = 8;
-constexpr uint MaxLength = 1024;
-constexpr size_t ScratchLimit = 512*1024;
+using cons_exact::Lanes;
+constexpr size_t ScratchLimit = 32u*1024*1024;
 
 struct OutputGroup
 	{
@@ -34,28 +34,25 @@ bool RelaxLaterBridges(MPCFlat &M, uint X, uint Y, const MySparseMx &XY, float *
 	{
 	const uint N = M.GetSeqCount(), LX = XY.GetLX(), LY = XY.GetLY();
 	const uint BridgeCount = N-Y-1;
-	if (BridgeCount < 8 || LX < Lanes || LX > MaxLength || LY == 0 || LY > MaxLength)
+	if (BridgeCount < 8 || LX < Lanes || LY == 0)
 		return false;
 	const uint Tiles = (LX+Lanes-1)/Lanes;
 	const uint Entries = XY.m_Offsets[LX];
-	const uint64 Bytes = uint64(BridgeCount)*sizeof(BridgePair) +
-	  uint64(Entries)*sizeof(OutputGroup) + size_t(LY+Tiles+1)*sizeof(uint) +
-	  size_t(MaxLength)*Lanes*sizeof(float);
-	if (Bytes > ScratchLimit)
-		return false;
-
 	vector<BridgePair> Bridges;
 	Bridges.reserve(BridgeCount);
 	uint Longest = 0;
 	for (uint Z = Y+1; Z < N; ++Z)
 		{
 		const MySparseMx &XZ = M.GetSparsePost(M.GetPairIndex(X,Z));
-		if (XZ.GetLY() > MaxLength)
-			return false;
 		Longest = max(Longest, XZ.GetLY());
 		Bridges.push_back({&XZ, &M.GetSparsePost(M.GetPairIndex(Y,Z))});
 		}
 
+	const uint64 Bytes = uint64(BridgeCount)*sizeof(BridgePair) +
+	  uint64(Entries)*sizeof(OutputGroup) + (uint64(LY)+Tiles+1)*sizeof(uint) +
+	  (uint64(Longest)+1)*Lanes*sizeof(float);
+	if (Bytes > ScratchLimit)
+		return false;
 	vector<OutputGroup> Groups;
 	Groups.reserve(Entries);
 	vector<uint> Starts(Tiles+1), Slot(LY,0);
@@ -81,8 +78,8 @@ bool RelaxLaterBridges(MPCFlat &M, uint X, uint Y, const MySparseMx &XY, float *
 		}
 	Starts[Tiles] = uint(Groups.size());
 
-	alignas(32) float ByZ[MaxLength*Lanes];
-	std::fill_n(ByZ, size_t(Longest)*Lanes, 0.0f);
+	static thread_local vector<float> Storage;
+	float *ByZ = cons_exact::AlignedRows(Storage,Longest);
 	// Limit the number of source matrices revisited for each tile. Missing
 	// left entries multiply the nonnegative posterior probabilities by zero.
 	for (size_t First = 0; First < Bridges.size(); First += 16)
@@ -96,26 +93,14 @@ bool RelaxLaterBridges(MPCFlat &M, uint X, uint Y, const MySparseMx &XY, float *
 				const MySparseMx &A = *Bridges[j].XZ, &B = *Bridges[j].YZ;
 				if (A.m_Offsets[Base] == A.m_Offsets[End])
 					continue;
-				for (uint x = Base; x < End; ++x)
-					for (uint k = A.m_Offsets[x]; k < A.m_Offsets[x+1]; ++k)
-						ByZ[A.GetCol_Offset(k)*Lanes + x-Base] = A.GetProb_Offset(k);
+				uint Low, High;
+				cons_exact::Scatter(A,Base,End,ByZ,Low,High);
 				for (uint g = Starts[t]; g < Starts[t+1]; ++g)
 					{
 					OutputGroup &G = Groups[g];
-					__m256 Sum = _mm256_loadu_ps(G.Sum);
-					for (uint k = B.m_Offsets[G.Column]; k < B.m_Offsets[G.Column+1]; ++k)
-						{
-						const __m256 Left = _mm256_load_ps(ByZ+B.GetCol_Offset(k)*Lanes);
-						const __m256 Right = _mm256_set1_ps(B.GetProb_Offset(k));
-						Sum += Left*Right;
-						// Use the scalar recurrence's contraction setting, then retain its rounding.
-						asm("" : "+x"(Sum));
-						}
-					_mm256_storeu_ps(G.Sum,Sum);
+					cons_exact::Accumulate(G.Sum,G.Column,B,ByZ);
 					}
-				for (uint x = Base; x < End; ++x)
-					for (uint k = A.m_Offsets[x]; k < A.m_Offsets[x+1]; ++k)
-						ByZ[A.GetCol_Offset(k)*Lanes + x-Base] = 0.0f;
+				cons_exact::Clear(A,Base,End,ByZ,Low,High);
 				}
 			}
 		}

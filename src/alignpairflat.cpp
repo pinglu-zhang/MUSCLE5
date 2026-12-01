@@ -11,9 +11,9 @@ float AlignPairFlat_SparsePost(const string &Label1, const string &Label2,
 	float Score = CalcAlnFlat(Post, L1, L2, DPRows, TB, Path);
 	if (SparsePost != 0)
 		SparsePost->FromPost(Post, L1, L2);
-	delete Post;
-	delete DPRows;
-	delete TB;
+	myfree(Post);
+	myfree(DPRows);
+	myfree(TB);
 
 	asserta(L1 > 0 && L2 > 0);
 	float EA = Score/min(L1, L2);

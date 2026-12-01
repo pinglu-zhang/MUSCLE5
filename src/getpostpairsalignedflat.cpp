@@ -80,14 +80,14 @@ float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
 
 		string Path;
 		float Score = CalcAlnFlat(Post, L1, L2, DPRows, TB, Path);
-		delete DPRows;
-		delete TB;
+		myfree(DPRows);
+		myfree(TB);
 
 		MySparseMx *SparsePost = new MySparseMx;
 		asserta(SparsePost);
 		SparsePost->FromPost(Post, L1, L2);
 		SparsePosts[PairIndex] = SparsePost;
-		delete Post;
+		myfree(Post);
 
 		float EA = Score/min(L1, L2);
 		Lock();
