@@ -164,10 +164,11 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 #endif
 
 	const uint JoinCount = m_LeafCount - 1;
+	const bool ShowProgress = !omp_in_parallel();
 	for (m_InternalNodeIndex = 0; m_InternalNodeIndex < JoinCount;
 	  ++m_InternalNodeIndex)
 		{
-		ProgressStep(m_InternalNodeIndex, JoinCount, "UPGMA5");
+		if (ShowProgress) ProgressStep(m_InternalNodeIndex, JoinCount, "UPGMA5");
 #if	TRACE
 		Log("\n");
 		Log("Internal node index %5u\n", m_InternalNodeIndex);

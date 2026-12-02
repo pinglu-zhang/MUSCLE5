@@ -7,7 +7,16 @@
 +#include "cuda_clustering.h"
  #include "hmmsimd.h"
  #include "mega.h"
-@@ -378,4 +380,6 @@
+@@ -71,1 +73,7 @@
+-	vector<uint> Counts, Words;
++	if (g_UseCudaBackend && !Cached)
++		{
++		vector<uint> topCounts;
++		FilterCentroidRanks(U,L,Limit,Ranked,[&](uint n) { U.m_US.SearchSeq(Seq,L,Ranked,topCounts,n); });
++		return;
++		}
++	vector<uint> Counts, Words;
+@@ -427,4 +435,6 @@
  	vector<uint> Order;
  	InputSeqs.GetLengthOrder(Order);
 +	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))

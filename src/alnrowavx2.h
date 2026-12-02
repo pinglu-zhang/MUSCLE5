@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "best3.h"
 
@@ -19,6 +20,8 @@ struct SparsePostBuf
 	std::vector<Triple> revTriples;
 	std::vector<std::uint32_t> Offsets, Cols;
 	std::vector<float> Probs, RowScratch;
+	struct TraceSlice { unsigned lo, hi; size_t offset; };
+	std::vector<TraceSlice> TraceSlices;
 
 	void BuildRows(unsigned NX)
 		{
@@ -173,23 +176,48 @@ inline float ScoreSparse(unsigned NX, unsigned NY, SparsePostBuf &Buf)
 	{
 	const size_t Width = size_t(NY)+1;
 	Buf.RowScratch.resize(Width+NY);
-	float *Row = Buf.RowScratch.data(), *DiagCand = Row+Width;
-	std::fill_n(Row, Width, 0.0f);
+	float *Tree = Buf.RowScratch.data(), *DiagCand = Tree+Width;
+	std::fill_n(Tree, Width, 0.0f);
+	// Row[0] is always zero. A hit in column c raises point c+1.
+	auto prefixMax = [Tree](size_t u) {
+		float best = 0;
+		for (; u; u &= u-1) best = std::max(best,Tree[u]);
+		return best;
+		};
 	for (unsigned i = 0; i < NX; ++i)
 		{
 		const auto begin = Buf.Offsets[i], end = Buf.Offsets[i+1];
-		// All diagonal predecessors belong to the old row. Zero columns
-		// can only propagate a new left maximum along the nondecreasing row.
+		// Query the entire old row before publishing any hit on this row.
 		for (auto k = begin; k < end; ++k)
-			DiagCand[k-begin] = Row[Buf.Cols[k]] + Buf.Probs[k];
+			DiagCand[k-begin] = prefixMax(Buf.Cols[k]) + Buf.Probs[k];
 		for (auto k = begin; k < end; ++k)
 			{
 			const float cand = DiagCand[k-begin];
-			for (unsigned j = Buf.Cols[k]; j < NY && Row[j+1] < cand; ++j)
-				Row[j+1] = cand;
+			// Each ancestor contains this bucket and dominates its maximum.
+			for (size_t u = size_t(Buf.Cols[k])+1; u < Width && Tree[u] < cand; u += u & -u)
+				Tree[u] = cand;
 			}
 		}
-	return Row[NY];
+	return prefixMax(NY);
+	}
+
+// TB[1..hi-lo] corresponds to the cells with posterior columns [lo,hi).
+inline void StepSparseTrace(const SparsePostBuf &Buf, unsigned i, unsigned lo, unsigned hi,
+  float *Row, float *PostRow, char *TB)
+	{
+	const auto begin = Buf.Offsets[i], end = Buf.Offsets[i+1];
+	if (begin == end)
+		{
+		StepZeroRow<true>(hi-lo, Row+lo, TB, Row[lo]);
+		return;
+		}
+	const unsigned first = Buf.Cols[begin], last = Buf.Cols[end-1]+1;
+	for (auto k = begin; k < end; ++k) PostRow[Buf.Cols[k]] = Buf.Probs[k];
+	const float oldFirst = Row[first], oldLast = Row[last];
+	StepZeroRow<true>(first-lo, Row+lo, TB, Row[lo]);
+	StepSegment<true,false>(PostRow+first, last-first, Row+first, TB+(first-lo), oldFirst, Row[first]);
+	StepZeroRow<true>(hi-last, Row+last, TB+(last-lo), oldLast);
+	for (auto k = begin; k < end; ++k) PostRow[Buf.Cols[k]] = 0.0f;
 	}
 
 inline float ScoreWithTraceSparse(unsigned NX, unsigned NY, SparsePostBuf &Buf, char *TB)
@@ -203,21 +231,70 @@ inline float ScoreWithTraceSparse(unsigned NX, unsigned NY, SparsePostBuf &Buf, 
 		{
 		TB += Width;
 		TB[0] = 'X';
-		const auto begin = Buf.Offsets[i], end = Buf.Offsets[i+1];
-		if (begin == end)
-			{
-			StepZeroRow<true>(NY, Row, TB);
-			continue;
-			}
-		const unsigned lo = Buf.Cols[begin], hi = Buf.Cols[end-1]+1;
-		for (auto k = begin; k < end; ++k) PostRow[Buf.Cols[k]] = Buf.Probs[k];
-		const float oldLo = Row[lo], oldHi = Row[hi];
-		StepZeroRow<true>(lo, Row, TB);
-		StepSegment<true,false>(PostRow+lo, hi-lo, Row+lo, TB+lo, oldLo, Row[lo]);
-		StepZeroRow<true>(NY-hi, Row+hi, TB+hi, oldHi);
-		for (auto k = begin; k < end; ++k) PostRow[Buf.Cols[k]] = 0.0f;
+		StepSparseTrace(Buf,i,0,NY,Row,PostRow,TB);
 		}
 	return Row[NY];
+	}
+
+inline bool TryScoreWithTraceSparseBanded(unsigned NX, unsigned NY, SparsePostBuf &Buf,
+  std::vector<char> &CompactTB, std::string &Path)
+	{
+	if (!NX || !NY) return false;
+	auto center = [=](unsigned i) { return unsigned((uint64_t(i)*NY+NX/2)/NX); };
+	unsigned radius = 128;
+	for (unsigned i = 0; i < NX; ++i)
+		{
+		const auto begin = Buf.Offsets[i], end = Buf.Offsets[i+1];
+		if (begin == end) continue;
+		// CSR columns are sorted. The endpoints bound every hit in this row.
+		const unsigned mid = center(i), first = Buf.Cols[begin], last = Buf.Cols[end-1];
+		const unsigned dist = std::max(mid-std::min(mid,first), std::max(mid,last)-mid);
+		if (dist > 264) return false;
+		if (dist > 104) radius = 288;
+		}
+	Buf.TraceSlices.resize(NX);
+	size_t cells = 0;
+	for (unsigned i = 0; i < NX; ++i)
+		{
+		const unsigned mid = center(i);
+		const unsigned lo = mid - std::min(mid,radius);
+		const unsigned hi = i+1 == NX ? NY : mid + std::min(NY-mid,radius+1);
+		Buf.TraceSlices[i] = {lo,hi,cells};
+		cells += hi-lo;
+		}
+	// One leading byte keeps the first segment's 1-based TB pointer in bounds.
+	CompactTB.resize(cells+1);
+	const size_t width = size_t(NY)+1;
+	Buf.RowScratch.assign(width+NY,0.0f);
+	float *Row = Buf.RowScratch.data(), *PostRow = Row+width;
+	unsigned validHi = 0;
+	for (unsigned i = 0; i < NX; ++i)
+		{
+		const auto &slice = Buf.TraceSlices[i];
+		// Both edges advance monotonically. The unmaterialized right tail
+		// is constant and zero columns before lo leave the old row intact.
+		std::fill(Row+validHi+1,Row+slice.hi+1,Row[validHi]);
+		validHi = slice.hi;
+		StepSparseTrace(Buf,i,slice.lo,slice.hi,Row,PostRow,CompactTB.data()+slice.offset);
+		}
+	Path.clear();
+	unsigned i = NX, j = NY;
+	while (i && j)
+		{
+		const auto &slice = Buf.TraceSlices[i-1];
+		const unsigned c = j-1;
+		if (c < slice.lo || c >= slice.hi || (slice.lo && c == slice.lo) ||
+		  (slice.hi < NY && j == slice.hi))
+			{ Path.clear(); return false; }
+		const char dir = CompactTB[slice.offset+1+(c-slice.lo)];
+		Path.push_back(dir);
+		if (dir != 'Y') --i;
+		if (dir != 'X') --j;
+		}
+	Path.append(i,'X');
+	Path.append(j,'Y');
+	std::reverse(Path.begin(),Path.end());
+	return true;
 	}
 
 inline void ZeroOutsideSpans(float *Post, unsigned NX, unsigned NY, const RowSpan *Spans)

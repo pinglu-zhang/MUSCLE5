@@ -27,13 +27,10 @@ void UClust::AddSeqToIndex(uint SeqIndex)
 	m_US.AddSeq(ByteSeq, L, SeqIndex);
 	}
 
-static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranked)
+template<class Rank>
+static void FilterCentroidRanks(UClust &U, uint L, uint Limit, vector<uint> &Ranked, Rank rank)
 	{
-	uint L;
-	const byte *Seq = U.m_InputSeqs->GetByteSeq(Query, L);
-	vector<uint> Counts;
-	U.m_US.SearchSeq(Seq, L, Ranked, Counts, Limit);
-	asserta(Ranked.size() == Counts.size());
+	rank(Limit);
 	if (U.m_DomainPolicy.IsActive() && !Ranked.empty())
 		{
 		bool HasIncomp = false;
@@ -48,7 +45,7 @@ static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranke
 			}
 		if (HasIncomp)
 			{
-			U.m_US.SearchSeq(Seq, L, Ranked, Counts, Limit * 8);
+			rank(Limit*8);
 			uint Out = 0;
 			for (uint i = 0; i < SIZE(Ranked); ++i)
 				{
@@ -63,6 +60,24 @@ static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranke
 	if (Ranked.size() > Limit)
 		Ranked.resize(Limit);
 	}
+
+static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranked,
+  const vector<uint> *Cached = nullptr)
+	{
+	uint L;
+	const byte *Seq = U.m_InputSeqs->GetByteSeq(Query, L);
+	if (L < U.m_US.m_WordLength || U.m_US.m_IndexSeqIndexes.empty())
+		{ Ranked.clear(); return; }
+	vector<uint> Counts, Words;
+	if (!Cached)
+		{
+		U.m_US.EncodeWords(Seq,L,Words);
+		U.m_US.CountWords(Words,Counts);
+		Cached = &Counts;
+		}
+	FilterCentroidRanks(U,L,Limit,Ranked,[&](uint n) { U.m_US.RankFromCounts(*Cached,n,Ranked); });
+	}
+
 
 #if MUSCLE_HMM_SIMD
 static constexpr float RetryScore = ClusteringHmmScratch::RetryScore;
@@ -140,6 +155,7 @@ class CentroidQueryBatch
 	struct Trial
 		{
 		vector<uint> Tried, Deferred;
+		vector<uint> Words, WordCounts;
 		uint Hit;
 		string Path;
 		};
@@ -152,11 +168,13 @@ class CentroidQueryBatch
 	vector<ClusteringHmmScratch> WorkerScratch;
 	uint Threads = 0;
 	uint Start = 0, End = 0, IndexSize = 0;
+	uint USIndexSize = 0;
 
 	void Prepare(uint First)
 		{
 		Start = First;
 		IndexSize = SIZE(U.m_CentroidSeqIndexes);
+		USIndexSize = SIZE(U.m_US.m_IndexSeqIndexes);
 		uint TargetBatch = uint(Trials.size());
 		if (IndexSize < Threads)
 			TargetBatch = min(TargetBatch, max(8u, 2u*IndexSize));
@@ -167,7 +185,11 @@ class CentroidQueryBatch
 			{
 			const uint Q = Order[First+j];
 			Trial &T = Trials[j];
-			RankCentroids(U,Q,Limit,T.Tried);
+			uint L;
+			const byte *Seq = U.m_InputSeqs->GetByteSeq(Q,L);
+			U.m_US.EncodeWords(Seq,L,T.Words);
+			U.m_US.CountWords(T.Words,T.WordCounts);
+			RankCentroids(U,Q,Limit,T.Tried,&T.WordCounts);
 			T.Hit = UINT_MAX;
 			T.Deferred.clear();
 			T.Path.clear();
@@ -193,6 +215,22 @@ class CentroidQueryBatch
 		for (auto &Work : WorkerScratch) Work.Trim();
 		}
 
+	template<class Counter>
+	void AppendCentroidCounts(uint First, const vector<uint> &Words, vector<vector<uint>> *Ranked)
+		{
+		vector<Counter> multiplicity(U.m_US.m_DictSize,0);
+		for (uint w : Words) ++multiplicity[w];
+#pragma omp parallel for num_threads(Threads) if(End-First > 2) schedule(static)
+		for (int s = 0; s < int(End-First); ++s)
+			{
+			Trial &T = Trials[First+s-Start];
+			uint hits = 0;
+			for (uint w : T.Words) hits += multiplicity[w];
+			T.WordCounts.push_back(hits);
+			if (Ranked) RankCentroids(U,Order[First+s],Limit,(*Ranked)[s],&T.WordCounts);
+			}
+		}
+
 	void RefreshFrom(uint First)
 		{
 		struct Delta
@@ -201,13 +239,25 @@ class CentroidQueryBatch
 			float EA;
 			string Path;
 			};
+		IndexSize = SIZE(U.m_CentroidSeqIndexes);
+		const uint current = SIZE(U.m_US.m_IndexSeqIndexes);
+		if (USIndexSize == current) return; // A short centroid added no postings.
 		const uint Count = End-First;
 		vector<vector<uint>> Ranked(Count);
 		vector<size_t> Starts(Count+1);
 		vector<Delta> Tasks;
-#pragma omp parallel for num_threads(Threads) if(Count > 2) schedule(static)
-		for (int s = 0; s < (int) Count; ++s)
-			RankCentroids(U,Order[First+s],Limit,Ranked[s]);
+		// Short centroids never enter the word index. All remaining trials
+		// share the same indexed prefix, independent of the centroid count.
+		vector<uint> Words;
+		for (; USIndexSize < current; ++USIndexSize)
+			{
+			uint L;
+			const byte *Seq = U.m_InputSeqs->GetByteSeq(U.m_US.m_IndexSeqIndexes[USIndexSize],L);
+			U.m_US.EncodeWords(Seq,L,Words);
+			auto *ranks = USIndexSize+1 == current ? &Ranked : nullptr;
+			if (Words.size() <= UINT16_MAX) AppendCentroidCounts<uint16_t>(First,Words,ranks);
+			else AppendCentroidCounts<uint>(First,Words,ranks);
+			}
 		for (uint s = 0; s < Count; ++s)
 			{
 			const uint Q = Order[First+s];
@@ -270,7 +320,6 @@ class CentroidQueryBatch
 				}
 			if (T.Hit == UINT_MAX) T.Path.clear();
 			}
-		IndexSize = SIZE(U.m_CentroidSeqIndexes);
 		}
 
 public:

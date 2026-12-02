@@ -22,6 +22,7 @@ public:
 
 // m_MyInputSeqs are unique seqs after derep of m_OriginalInputSeqs
 	MultiSequence *m_MyInputSeqs = 0;
+	MultiSequence m_UniqueInputSeqs;
 
 	MultiSequence *m_MSA = 0;
 
@@ -37,6 +38,18 @@ public:
 
 	ClustalWeights m_CW;
 	vector<float> m_Weights;
+	vector<byte> m_PrecomputedRefineBits;
+	size_t m_RefineBitPos = 0;
+	vector<float> m_AlnPost, m_AlnDPRows;
+	vector<char> m_AlnTB;
+	struct AlnEntry
+		{
+		uint column;
+		float prob;
+		AlnEntry(uint c, float p, float) : column(c), prob(p) {}
+		void AddTo(float *row) const { row[column] += prob; }
+		};
+	vector<vector<AlnEntry>> m_AlnBuckets;
 
 	vector<vector<float> > m_DistMx;
 	vector<pair<uint, uint> > m_Pairs;
@@ -56,7 +69,13 @@ public:
 		}
 
 	void Clear();
-	void Run(MultiSequence *InputSeqs);
+	void Run(MultiSequence *InputSeqs, const vector<byte> *RefineBits = nullptr);
+	bool NextRefineGroup()
+		{
+		if (m_RefineBitPos < m_PrecomputedRefineBits.size())
+			return m_PrecomputedRefineBits[m_RefineBitPos++] == 0;
+		return rand()%2 == 0;
+		}
 	uint GetSeqCount() const;
 	void Run_Super4(MultiSequence *InputSeqs);
 
@@ -112,6 +131,8 @@ public:
 	};
 
 float *AllocFB(uint LX, uint LY);
+uint64 GetPostSize(uint LX, uint LY);
+uint64 GetTBSize(uint LX, uint LY);
 float *AllocPost(uint LX, uint LY);
 float *AllocDPRows(uint LX, uint LY);
 char *AllocTB(uint LX, uint LY);

@@ -83,6 +83,27 @@ double mylog10(double x)
 	return log(x)/LOG10;
 	}
 
+#ifdef __MINGW32__
+unsigned long NewWorkerSlot(void (__stdcall *destroy)(void *))
+	{
+	const DWORD slot = FlsAlloc(destroy);
+	if (slot == FLS_OUT_OF_INDEXES) throw std::bad_alloc();
+	return slot;
+	}
+
+void *GetWorkerValue(unsigned long slot, size_t bytes, size_t alignment, void (*init)(void *))
+	{
+	void *p = FlsGetValue(slot);
+	if (p) return p;
+	p = _aligned_malloc(bytes,alignment);
+	if (!p) throw std::bad_alloc();
+	if (!FlsSetValue(slot,p)) { _aligned_free(p); throw std::bad_alloc(); }
+	try { init(p); }
+	catch (...) { FlsSetValue(slot,nullptr); _aligned_free(p); throw; }
+	return p;
+	}
+#endif
+
 unsigned GetRequestedThreadCount()
 	{
 	static unsigned N = 1;

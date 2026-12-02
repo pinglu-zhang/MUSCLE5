@@ -1,19 +1,15 @@
 --- src/super4.cpp
 +++ integration/super4.cpp
-@@ -1,5 +1,7 @@
- #include "muscle.h"
- #include "super4.h"
+@@ -3,1 +3,3 @@
+-#include "sequence.h"
 +#include "dispatch.h"
 +#include "cuda_small_clusters.h"
- #include "sequence.h"
- #include "multisequence.h"
- #include "usorter.h"
-@@ -382,6 +384,8 @@ void Super4::ClusterInput()
- 
- void Super4::AlignClusters()
- 	{
++#include "sequence.h"
+@@ -385,1 +387,3 @@
+-	const uint ClusterCount = SIZE(m_ClusterMFAs);
 +	if (g_UseCudaBackend && CudaProfileEnabled() && CudaAlignClusters(*this))
 +		return;
- 	m_ClusterMSAs.clear();
- 
- 	uint ClusterCount = SIZE(m_ClusterMFAs);
++	const uint ClusterCount = SIZE(m_ClusterMFAs);
+@@ -389,1 +393,1 @@
+-	if (Threads < 2 || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||
++	if (g_UseCudaBackend || Threads < 2 || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||

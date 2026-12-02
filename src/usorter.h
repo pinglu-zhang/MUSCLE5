@@ -12,6 +12,10 @@ public:
 public:
 	void Init();
 	void AddSeq(const byte *Seq, uint L, uint SeqIndex);
+	void EncodeWords(const byte *Seq, uint L, vector<uint> &Words) const;
+	void CountWords(const vector<uint> &Words, vector<uint> &Counts) const;
+	void RankFromCounts(const vector<uint> &Counts, uint Limit, vector<uint> &TopSeqIndexes,
+	  vector<uint> *TopWordCounts = nullptr) const;
 	uint CharsToWord(const byte *Chars) const;
 	uint CharsToWord_Nucleo(const byte *Chars) const;
 	uint CharsToWord_Amino(const byte *Chars) const;

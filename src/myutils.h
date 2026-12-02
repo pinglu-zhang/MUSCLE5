@@ -8,6 +8,10 @@
 #endif
 
 #include <cstddef>
+#ifdef __MINGW32__
+#include <malloc.h>
+#include <new>
+#endif
 #include "myalloc.h"
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__arm64__) || defined(__aarch64__) || defined(__LP64__)
@@ -388,6 +392,30 @@ void RevCompSeq(const byte *Seq, unsigned L, byte *RCSeq);
 
 void LogAllocs();
 unsigned GetRequestedThreadCount();
+
+// MinGW's emulated C++ TLS can release the backing block before running its
+// destructors when libgomp retires a worker. Give each workspace type its own
+// Windows FLS slot so the object lives until its cleanup callback.
+#ifdef __MINGW32__
+unsigned long NewWorkerSlot(void (__stdcall *destroy)(void *));
+void *GetWorkerValue(unsigned long slot, size_t bytes, size_t alignment, void (*init)(void *));
+template<class T> void __stdcall DestroyWorkerValue(void *p)
+	{
+	if (p) { static_cast<T *>(p)->~T(); _aligned_free(p); }
+	}
+#endif
+
+template<class T> T &ThreadWorkspace()
+	{
+#ifdef __MINGW32__
+	static const unsigned long slot = NewWorkerSlot(DestroyWorkerValue<T>);
+	return *static_cast<T *>(GetWorkerValue(slot,sizeof(T),alignof(T),[](void *p) { new(p) T(); }));
+#else
+	static thread_local T value;
+	return value;
+#endif
+	}
+
 void Dirize(string &Dir);
 
 inline char mytoupper(char c) { return c & (~0x20); }

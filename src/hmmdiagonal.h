@@ -27,13 +27,12 @@ inline V logadd(V x, V y)
 	// more than the cutoff. With two sentinels, adding the d=0 correction
 	// rounds back to LOG_ZERO in binary32.
 	V skip = _mm256_cmp_ps(delta,splat(LOG_UNDERFLOW_THRESHOLD),_CMP_GE_OQ);
-	if (_mm256_movemask_ps(skip) == 255)
-		return hi;
 	V d = _mm256_min_ps(delta,splat(LOG_UNDERFLOW_THRESHOLD));
 	auto gt = [d](float edge) { return _mm256_castps_si256(_mm256_cmp_ps(d,splat(edge),_CMP_GT_OQ)); };
-	__m256i idx = _mm256_sub_epi32(_mm256_setzero_si256(),_mm256_add_epi32(gt(1),_mm256_add_epi32(gt(2.5f),gt(4.5f))));
+	// The low two bits of 0, -1, -2, -3 select slots 0, 3, 2, 1.
+	__m256i idx = _mm256_add_epi32(gt(1),_mm256_add_epi32(gt(2.5f),gt(4.5f)));
 	auto coeff = [idx](float a,float b,float c,float e) {
-		return _mm256_permutevar_ps(_mm256_setr_ps(a,b,c,e,a,b,c,e),idx); };
+		return _mm256_permutevar_ps(_mm256_setr_ps(a,e,c,b,a,e,c,b),idx); };
 	V p = coeff(-0.009350833524763f,-0.014532321752540f,-0.004605031767994f,-0.000458661602210f);
 	p = _mm256_fmadd_ps(p,d,coeff(0.130659527668286f,0.139942324101744f,0.063427417320019f,0.009695946122598f));
 	p = _mm256_fmadd_ps(p,d,coeff(0.498799810682272f,0.495635523139337f,0.695956496475118f,0.930734667215156f));
@@ -45,20 +44,42 @@ template<class Indices, class Scores> struct Emissions
 	{
 	Indices x, y;
 	Scores ex, ey;
+	alignas(32) float compact[32*32];
+	const float *table;
 	void init(const byte *X,int nx,const byte *Y,int ny)
 		{
+		byte map[256] = {}, raw[256] = {};
+		unsigned count = 1; // Include byte zero, also used for the SIMD tail.
+		auto encode = [&](byte a) {
+			if (a && !map[a])
+				{ raw[count] = a; map[a] = byte(count++); }
+			return int(map[a]);
+			};
 		for (int i=0;i<nx;++i)
-			{ byte a=X[nx-1-i]; x[i]=int(a)*256; ex[i]=PairHMM::m_InsScore[a]; }
+			{ byte a=X[nx-1-i]; x[i]=encode(a)*32; ex[i]=PairHMM::m_InsScore[a]; }
 		for (int j=0;j<ny;++j)
-			{ byte a=Y[j]; y[j]=a; ey[j]=PairHMM::m_InsScore[a]; }
+			{ byte a=Y[j]; y[j]=encode(a); ey[j]=PairHMM::m_InsScore[a]; }
+		if (count <= 32)
+			{
+			for (unsigned r = 0; r < count; ++r)
+				for (unsigned c = 0; c < count; ++c)
+					compact[r*32+c] = PairHMM::m_MatchScore[raw[r]][raw[c]];
+			table = compact;
+			}
+		else
+			{
+			for (int i = 0; i < nx; ++i) x[i] = int(X[nx-1-i])*256;
+			for (int j = 0; j < ny; ++j) y[j] = Y[j];
+			table = &PairHMM::m_MatchScore[0][0];
+			}
 		std::fill_n(x+nx,16,0);    std::fill_n(y+ny,16,0);
 		std::fill_n(ex+nx,16,0.f); std::fill_n(ey+ny,16,0.f);
 		}
 	V match(int i,int j) const
 		{
-		__m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x+i));
-		__m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(y+j));
-		return _mm256_i32gather_ps(&PairHMM::m_MatchScore[0][0],_mm256_add_epi32(a,b),4);
+		const int *a = x+i, *b = y+j;
+		return _mm256_setr_ps(table[a[0]+b[0]],table[a[1]+b[1]],table[a[2]+b[2]],table[a[3]+b[3]],
+		  table[a[4]+b[4]],table[a[5]+b[5]],table[a[6]+b[6]],table[a[7]+b[7]]);
 		}
 	};
 
@@ -127,7 +148,8 @@ struct DynamicWorkspace
 			}
 		int *ids = reinterpret_cast<int *>((uintptr_t(indices.get())+31) & ~uintptr_t(31));
 		float *values = reinterpret_cast<float *>((uintptr_t(scores.get())+31) & ~uintptr_t(31));
-		emissions = {ids, ids+pitch, values, values+pitch};
+		emissions.x = ids;     emissions.y = ids+pitch;
+		emissions.ex = values; emissions.ey = values+pitch;
 		emissions.init(x,nx,y,ny);
 		resetRing(ny);
 		return true;
@@ -363,8 +385,7 @@ enum class BandResult { Accepted, Escaped, Unavailable };
 
 static DynamicWorkspace &dynamicWorkspace()
 	{
-	static thread_local DynamicWorkspace work;
-	return work;
+	return ThreadWorkspace<DynamicWorkspace>();
 	}
 
 static Output calculateDense(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out)

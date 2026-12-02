@@ -123,6 +123,9 @@ float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint 
 			const float EA = alnrow::ScoreSparse(LX,LY,SparseBuf)/min(LX,LY);
 			if (Path && EA >= MinEA)
 				{
+				if (uint64(LX)*LY > 256u*256u &&
+				  alnrow::TryScoreWithTraceSparseBanded(LX,LY,SparseBuf,CompactTB,*Path))
+					return EA;
 				if (!ReserveScratch(TB,TBCapacity,Cells)) return RetryScore;
 				alnrow::ScoreWithTraceSparse(LX,LY,SparseBuf,TB);
 				TraceBackFlat(TB,LX,LY,*Path);
@@ -250,8 +253,7 @@ float CalcClusteringEA(const Sequence &X, const Sequence &Y, bool guarded, Clust
 #if MUSCLE_HMM_SIMD
 	if (!Mega::m_Loaded)
 		{
-		static thread_local ClusteringHmmScratch Local;
-		ClusteringHmmScratch &Scratch = WorkerScratch ? *WorkerScratch : Local;
+		ClusteringHmmScratch &Scratch = WorkerScratch ? *WorkerScratch : ThreadWorkspace<ClusteringHmmScratch>();
 		const float EA = Scratch.Score(X,Y,guarded,0,nullptr);
 		if (!WorkerScratch) Scratch.Trim();
 		if (EA != ClusteringHmmScratch::RetryScore) return EA;

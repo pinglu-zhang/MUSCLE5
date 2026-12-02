@@ -382,33 +382,124 @@ void Super4::ClusterInput()
 
 void Super4::AlignClusters()
 	{
-	m_ClusterMSAs.clear();
-
-	uint ClusterCount = SIZE(m_ClusterMFAs);
-	for (uint ClusterIndex = 0; ClusterIndex < ClusterCount; ++ClusterIndex)
+	const uint ClusterCount = SIZE(m_ClusterMFAs);
+	const uint Threads = GetRequestedThreadCount();
+	// Random chain trees draw from shared state. Guide-tree output exits
+	// during the first eligible cluster, and monitored -align can stop refining early.
+	if (Threads < 2 || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||
+	  (optset_align && !optset_super5))
 		{
-		MultiSequence *ClusterMFA = m_ClusterMFAs[ClusterIndex];
-		AssertSameLabels(*ClusterMFA);
-		const uint SeqCount = ClusterMFA->GetSeqCount();
-
-		if (SeqCount == 1)
-			Progress("Align cluster %u / %u (1 seq)\n",
-			  ClusterIndex + 1, ClusterCount);
-		else
+		m_ClusterMSAs.clear();
+		for (uint ClusterIndex = 0; ClusterIndex < ClusterCount; ++ClusterIndex)
 			{
-			Progress("\n");
-			Progress("Align cluster %u / %u (%u seqs)\n",
-			  ClusterIndex + 1, ClusterCount, SeqCount);
-			Progress("\n");
-			}
+			MultiSequence *ClusterMFA = m_ClusterMFAs[ClusterIndex];
+			AssertSameLabels(*ClusterMFA);
+			const uint SeqCount = ClusterMFA->GetSeqCount();
 
-		m_MPC.m_TreePerm = TP_None;
-		m_MPC.Run(ClusterMFA);
-		MultiSequence *ClusterMSA = new MultiSequence;
-		asserta(ClusterMSA != 0);
-		ClusterMSA->Copy(*m_MPC.m_MSA);
-		AssertSameLabels(*ClusterMSA);
-		m_ClusterMSAs.push_back(ClusterMSA);
+			if (SeqCount == 1)
+				Progress("Align cluster %u / %u (1 seq)\n",
+				  ClusterIndex + 1, ClusterCount);
+			else
+				{
+				Progress("\n");
+				Progress("Align cluster %u / %u (%u seqs)\n",
+				  ClusterIndex + 1, ClusterCount, SeqCount);
+				Progress("\n");
+				}
+
+			m_MPC.m_TreePerm = TP_None;
+			m_MPC.Run(ClusterMFA);
+			MultiSequence *ClusterMSA = new MultiSequence;
+			asserta(ClusterMSA != 0);
+			ClusterMSA->Copy(*m_MPC.m_MSA);
+			AssertSameLabels(*ClusterMSA);
+			m_ClusterMSAs.push_back(ClusterMSA);
+			}
+		return;
+		}
+
+	m_ClusterMSAs.assign(ClusterCount,nullptr);
+	m_MPC.m_TreePerm = TP_None;
+	auto align = [&](uint c, MPCFlat &model, const vector<byte> *bits)
+		{
+		MultiSequence &input = *m_ClusterMFAs[c];
+		AssertSameLabels(input);
+		model.Run(&input,bits);
+		m_ClusterMSAs[c] = new MultiSequence;
+		m_ClusterMSAs[c]->Copy(*model.m_MSA);
+		AssertSameLabels(*m_ClusterMSAs[c]);
+		};
+	vector<uint> small;
+	vector<uint64> pairs(ClusterCount), cost(ClusterCount);
+	vector<vector<byte>> refineBits(ClusterCount);
+	vector<uint> uniques(ClusterCount);
+	vector<bool> outerParallel(ClusterCount,false);
+	uint candSmall = 0;
+	for (uint c = 0; c < ClusterCount; ++c)
+		{
+		Derep d;
+		d.m_Disable = m_MPC.m_D.m_Disable;
+		d.Run(*m_ClusterMFAs[c],false);
+		const uint n = uniques[c] = SIZE(d.m_RepSeqIndexes);
+		if (n >= 3)
+			{
+			auto &bits = refineBits[c];
+			bits.resize(size_t(n)*m_MPC.m_RefineIterCount);
+			for (byte &bit : bits) bit = byte(rand()%2);
+			}
+		pairs[c] = uint64(n)*(n > 0 ? n-1 : 0)/2;
+		if (n > 1 && n < 32) ++candSmall;
+		}
+	const uint64 maxOuterPairs = candSmall <= 3
+	  ? uint64(Threads) : UINT64_MAX;
+	for (uint c = 0; c < ClusterCount; ++c)
+		{
+		const uint n = uniques[c];
+		if (n > 1 && n < 32 && pairs[c] < maxOuterPairs)
+			{
+			small.push_back(c);
+			cost[c] = pairs[c]*m_ClusterMFAs[c]->GetMaxSeqLength();
+			}
+		}
+	std::stable_sort(small.begin(),small.end(),[&](uint a,uint b) { return cost[a] > cost[b]; });
+	size_t firstSmall = 0;
+	while (small.size()-firstSmall > 0 && small.size()-firstSmall <= 2 &&
+	  pairs[small[firstSmall]] >= 6)
+		++firstSmall;
+	for (size_t k = firstSmall; k < small.size(); ++k)
+		outerParallel[small[k]] = true;
+
+	uint completed = 0;
+	for (uint c = 0; c < ClusterCount; ++c)
+		{
+		if (uniques[c] == 1)
+			{
+			AssertSameLabels(*m_ClusterMFAs[c]);
+			m_ClusterMSAs[c] = new MultiSequence;
+			m_ClusterMSAs[c]->Copy(*m_ClusterMFAs[c]);
+			}
+		else if (!outerParallel[c]) align(c,m_MPC,&refineBits[c]);
+		else continue;
+		ProgressStep(completed++,ClusterCount,"Align clusters");
+		}
+	if (firstSmall == small.size()) return;
+	// opt() records usage in process-wide flags. Workers read the values.
+	opt(randomchaintree);
+	opt(input_order);
+	if (!opt_input_order) opt(tree_order);
+	const uint remSmall = uint(small.size()-firstSmall);
+	const uint team = min(Threads,remSmall);
+#pragma omp parallel for num_threads(team) if(team > 1) schedule(dynamic,1)
+	for (int k = 0; k < int(remSmall); ++k)
+		{
+		const uint c = small[firstSmall+size_t(k)];
+		MPCFlat model;
+		model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
+		model.m_RefineIterCount = m_MPC.m_RefineIterCount;
+		model.m_D.m_Disable = m_MPC.m_D.m_Disable;
+		align(c,model,&refineBits[c]);
+#pragma omp critical(super4_cluster_progress)
+		ProgressStep(completed++,ClusterCount,"Align clusters");
 		}
 	}
 

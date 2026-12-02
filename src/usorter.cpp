@@ -37,8 +37,7 @@ uint USorter::CharsToWord_Amino(const byte *Chars) const
 	uint Word = 0;
 	for (uint i = 0; i < m_WordLength; ++i)
 		{
-		char c = Chars[i];
-		uint Letter = g_CharToLetter[c];
+		uint Letter = g_CharToLetter[Chars[i]];
 		if (Letter >= 20)
 			return UINT_MAX;
 		Word = Word*20 + Letter;
@@ -51,8 +50,7 @@ uint USorter::CharsToWord_Nucleo(const byte *Chars) const
 	uint Word = 0;
 	for (uint i = 0; i < m_WordLength; ++i)
 		{
-		char c = Chars[i];
-		uint Letter = g_CharToLetter[c];
+		uint Letter = g_CharToLetter[Chars[i]];
 		if (Letter >= 4)
 			return UINT_MAX;
 		Word = Word*4 + Letter;
@@ -108,7 +106,41 @@ void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
 			U[TargetSeqIndex] += 1;
 			}
 		}
-	uint *Order = myalloc(uint, IndexSize);
+	RankFromCounts(U,Limit,TopSeqIndexes,&TopWordCounts);
+	}
+
+void USorter::EncodeWords(const byte *Seq, uint L, vector<uint> &Words) const
+	{
+	Words.clear();
+	if (L < m_WordLength) return;
+	const uint wordCount = L-m_WordLength+1;
+	Words.reserve(wordCount);
+	for (uint i = 0; i < wordCount; ++i)
+		{
+		const uint w = CharsToWord(Seq+i);
+		if (w < m_DictSize) Words.push_back(w);
+		}
+	}
+
+void USorter::CountWords(const vector<uint> &Words, vector<uint> &Counts) const
+	{
+	Counts.assign(m_IndexSeqIndexes.size(),0);
+	for (uint w : Words)
+		for (uint idx : m_Rows[w])
+			++Counts[idx];
+	}
+
+void USorter::RankFromCounts(const vector<uint> &U, uint Limit, vector<uint> &TopSeqIndexes,
+  vector<uint> *TopWordCounts) const
+	{
+	TopSeqIndexes.clear();
+	if (TopWordCounts) TopWordCounts->clear();
+	const uint IndexSize = SIZE(U);
+	assert(U.size() == m_IndexSeqIndexes.size());
+	if (!IndexSize || !Limit) return;
+	auto &Buffer = ThreadWorkspace<vector<uint>>();
+	Buffer.resize(IndexSize);
+	uint *Order = Buffer.data();
 	const uint Count=min(IndexSize,Limit);
 	if (Count==IndexSize) QuickSortOrderDesc(U.data(),IndexSize,Order);
 	else RankPrefixDescending(U.data(),IndexSize,Count,Order);
@@ -128,9 +160,8 @@ void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
 			break;
 		uint SeqIndex = m_IndexSeqIndexes[Index];
 		TopSeqIndexes.push_back(SeqIndex);
-		TopWordCounts.push_back(WordCount);
+		if (TopWordCounts) TopWordCounts->push_back(WordCount);
 		}
-	myfree(Order);
 	}
 
 void cmd_usorter()

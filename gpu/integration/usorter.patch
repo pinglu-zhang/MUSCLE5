@@ -17,7 +17,7 @@
  	}
  
  uint USorter::CharsToWord(const byte *Chars) const
-@@ -74,6 +77,8 @@
+@@ -72,6 +75,8 @@
  			m_Rows[Word].push_back(Index);
  		}
  	m_IndexSeqIndexes.push_back(SeqIndex);
@@ -26,7 +26,7 @@
  	}
  
  void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
-@@ -92,6 +97,10 @@
+@@ -90,6 +95,10 @@
  
  	if (L < m_WordLength)
  		return;

@@ -14,16 +14,14 @@ void Sequence::LogNewDeleteCounts()
 Sequence *Sequence::_NewSequence()
 	{
 	Sequence *Seq = new Sequence;
-#pragma omp critical
-	++g_NewCount;
+	IncrementObjectCount(g_NewCount);
 
 	return Seq;
 	}
 
 void Sequence::_DeleteSequence(const Sequence *Seq)
 	{
-#pragma omp critical
-	++g_DeleteCount;
+	IncrementObjectCount(g_DeleteCount);
 
 	delete Seq;
 	}

@@ -21,31 +21,26 @@ public:
 public:
 	MultiSequence()
 		{
-		//Clear();
-#pragma omp critical
-		++m_NewCount;
+		IncrementObjectCount(m_NewCount);
 		}
 
 	MultiSequence(FileBuffer& infile)
 		{
 		LoadMFA(infile);
-#pragma omp critical
-		++m_NewCount;
+		IncrementObjectCount(m_NewCount);
 		}
 
 	MultiSequence(const string& filename)
 		{
 		LoadMFA(filename);
-#pragma omp critical
-		++m_NewCount;
+		IncrementObjectCount(m_NewCount);
 		}
 
 	void Clear();
 	~MultiSequence()
 		{ 
 		Clear();
-#pragma omp critical
-		++m_DeleteCount;
+		IncrementObjectCount(m_DeleteCount);
 		}
 
 	void FromStrings(const vector<string> &Labels, const vector<string> &Seqs);

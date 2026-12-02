@@ -579,7 +579,8 @@ bool UpdateConsistencyExact(MPCFlat &M, uint Threads, uint Iter)
 	try
 	{
 	const uint N = M.GetSeqCount(), Pairs = SIZE(M.m_Pairs);
-	if (N < 3 || !Pairs || omp_in_parallel()) return false;
+	if (N < 3 || !Pairs) return false;
+	const bool ShowProgress = !omp_in_parallel();
 	uint Longest = 0;
 	for (uint s = 0; s < N; ++s)
 		Longest = max(Longest,M.GetSeqLength(s));
@@ -599,7 +600,7 @@ bool UpdateConsistencyExact(MPCFlat &M, uint Threads, uint Iter)
 		ReserveSparseRows(T,max(A.m_LX,A.m_LY));
 		T.AllocVec(A.m_Offsets[A.m_LX]);
 		}
-#pragma omp parallel for num_threads(Threads) schedule(static)
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(static)
 	for (int64_t p = 0; p < int64_t(Pairs); ++p)
 		{
 		MySparseMx &T = M.GetUpdatedSparsePost(uint(p));
@@ -614,7 +615,7 @@ bool UpdateConsistencyExact(MPCFlat &M, uint Threads, uint Iter)
 		ByZ[w] = cons_exact::AlignedRows(Storage[w],Longest);
 	vector<vector<std::unique_ptr<MySparseMx>>> SavedTransposes(min(TargetBlock,N-1));
 	uint Completed = 0;
-	ProgressStep(0,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
+	if (ShowProgress) ProgressStep(0,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
 	for (uint Hi = N; Hi > 1;)
 		{
 		const uint Lo = Hi-min(TargetBlock,Hi-1);
@@ -645,7 +646,7 @@ bool UpdateConsistencyExact(MPCFlat &M, uint Threads, uint Iter)
 				Right[y-Lo][z] = &M.GetSparsePost(M.GetPairIndex(y,z));
 			}
 		int Ready = 1;
-#pragma omp parallel for num_threads(Threads) schedule(dynamic,1) reduction(&:Ready)
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(dynamic,1) reduction(&:Ready)
 		for (int x = 0; x < int(Hi)-1; ++x)
 			{
 			try { UpdateExactTargets(M,x,Lo,Hi,Right,ByZ[omp_get_thread_num()]); }
@@ -653,7 +654,7 @@ bool UpdateConsistencyExact(MPCFlat &M, uint Threads, uint Iter)
 			}
 		if (!Ready) return false;
 		Completed += uint(uint64(Hi-Lo)*(uint64(Hi)+Lo-1)/2);
-		ProgressStep(Completed-1,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
+		if (ShowProgress) ProgressStep(Completed-1,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
 		Hi = Lo;
 		}
 	return true;
@@ -669,7 +670,8 @@ void MPCFlat::ConsIter(uint Iter)
 	{
 	uint PairCount = SIZE(m_Pairs);
 	asserta(PairCount > 0);
-	unsigned ThreadCount = GetRequestedThreadCount();
+	const bool ShowProgress = !omp_in_parallel();
+	const uint ThreadCount = ShowProgress ? GetRequestedThreadCount() : 1u;
 #if defined(__GNUC__) && !defined(__clang__) && defined(__AVX2__) && defined(__FMA__)
 	if (UpdateConsistencyBlocks(*this, ThreadCount, Iter) ||
 	  UpdateConsistencyExact(*this, ThreadCount, Iter))
@@ -679,13 +681,16 @@ void MPCFlat::ConsIter(uint Iter)
 		}
 #endif
 	uint PairCounter = 0;
-#pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
+#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
 		{
-		Lock();
-		ProgressStep(PairCounter++, PairCount, "Consistency (%u/%u)",
-		  Iter+1, m_ConsistencyIterCount);
-		Unlock();
+		if (ShowProgress)
+			{
+			Lock();
+			ProgressStep(PairCounter++, PairCount, "Consistency (%u/%u)",
+			  Iter+1, m_ConsistencyIterCount);
+			Unlock();
+			}
 
 		ConsPair(PairIndex);
 		}

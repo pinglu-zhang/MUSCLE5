@@ -65,7 +65,7 @@
  
  #if	TRACE
  	Log("Initial state:\n");
-@@ -503,6 +547,24 @@ void UPGMA5::ReadDistMx2(const string &FileName)
+@@ -504,6 +548,24 @@ void UPGMA5::ReadDistMx2(const string &FileName)
  
  void UPGMA5::FixEADistMx()
  	{

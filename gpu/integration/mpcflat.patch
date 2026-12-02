@@ -9,7 +9,7 @@
  #include "hmmrolling.h"
  
  void MPCFlat::Clear()
-@@ -20,6 +22,11 @@
+@@ -27,6 +29,11 @@
  	m_JoinIndexes1.clear();
  	m_JoinIndexes2.clear();
  	m_Weights.clear();
@@ -21,7 +21,7 @@
  	FreeSparsePosts();
  	FreeProgMSAs();
  	}
-@@ -175,6 +182,8 @@
+@@ -182,6 +189,8 @@
  	if (SeqCount < 3)
  		return;
  
@@ -30,20 +30,18 @@
  	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
  		ConsIter(Iter);
  	}
-@@ -243,7 +252,12 @@
- #endif
- 	uint PairCounter = 0;
+@@ -253,1 +262,4 @@
+-#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
 +	vector<byte> gpuDone;
 +	if (g_UseCudaBackend && DispatchCudaMpc(*this, gpuDone, PairCounter))
 +		return;
- #pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
- 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
- 		{
++#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
+@@ -256,1 +268,3 @@
+-		if (ShowProgress)
 +		if (!gpuDone.empty() && gpuDone[PairIndex])
 +			continue;
- 		Lock();
- 		ProgressStep(PairCounter++, PairCount, "Calc posteriors");
-@@ -354,6 +368,8 @@
++		if (ShowProgress)
+@@ -370,6 +384,8 @@
  
  	Consistency();
  	CalcJoinOrder();

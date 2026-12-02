@@ -57,6 +57,7 @@ class ClusteringHmmScratch
 	char *TB = nullptr;
 	size_t FloatCapacity = 0, TBCapacity = 0;
 	alnrow::SparsePostBuf SparseBuf;
+	vector<char> CompactTB;
 	float Compute(const byte *X, uint LX, const byte *Y, uint LY, bool guarded,
 	  float MinEA, string *Path, MySparseMx *SparseOut);
 public:

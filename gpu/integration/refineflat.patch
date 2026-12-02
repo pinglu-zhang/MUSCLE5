@@ -20,7 +20,7 @@
 +		ids1.reserve(SeqCount);
 +		ids2.reserve(SeqCount);
 +		for (uint SeqIndex = 0; SeqIndex < SeqCount; ++SeqIndex)
-+			if (rand()%2 == 0)
++			if (model.NextRefineGroup())
 +				ids1.push_back(SeqIndex);
 +			else
 +				ids2.push_back(SeqIndex);

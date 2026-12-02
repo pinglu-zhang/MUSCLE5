@@ -78,7 +78,7 @@ bool RelaxLaterBridges(MPCFlat &M, uint X, uint Y, const MySparseMx &XY, float *
 		}
 	Starts[Tiles] = uint(Groups.size());
 
-	static thread_local vector<float> Storage;
+	auto &Storage = ThreadWorkspace<vector<float>>();
 	float *ByZ = cons_exact::AlignedRows(Storage,Longest);
 	// Limit the number of source matrices revisited for each tile. Missing
 	// left entries multiply the nonnegative posterior probabilities by zero.

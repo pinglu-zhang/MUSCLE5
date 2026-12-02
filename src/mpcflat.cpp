@@ -8,6 +8,13 @@
 void MPCFlat::Clear()
 	{
 	m_MyInputSeqs = 0;
+	m_UniqueInputSeqs.Clear();
+	m_PrecomputedRefineBits.clear();
+	m_RefineBitPos = 0;
+	vector<float>().swap(m_AlnPost);
+	vector<float>().swap(m_AlnDPRows);
+	vector<char>().swap(m_AlnTB);
+	vector<vector<AlnEntry>>().swap(m_AlnBuckets);
 	if (m_MSA != 0)
 		delete m_MSA;
 	m_MSA = 0;
@@ -181,7 +188,7 @@ void MPCFlat::Consistency()
 
 void MPCFlat::CalcGuideTree()
 	{
-	if (opt(randomchaintree))
+	if (omp_in_parallel() ? opt_randomchaintree : opt(randomchaintree))
 		{
 		CalcGuideTree_RandomChain();
 		return;
@@ -237,17 +244,21 @@ void MPCFlat::CalcPosteriors()
 
 	uint PairCount = SIZE(m_Pairs);
 	asserta(PairCount > 0);
-	unsigned ThreadCount = GetRequestedThreadCount();
+	const bool ShowProgress = !omp_in_parallel();
+	const uint ThreadCount = ShowProgress ? GetRequestedThreadCount() : 1u;
 #if MUSCLE_HMM_SIMD
 	vector<ClusteringHmmScratch> WorkerScratch(Mega::m_Loaded ? 0 : ThreadCount);
 #endif
 	uint PairCounter = 0;
-#pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
+#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
 		{
-		Lock();
-		ProgressStep(PairCounter++, PairCount, "Calc posteriors");
-		Unlock();
+		if (ShowProgress)
+			{
+			Lock();
+			ProgressStep(PairCounter++, PairCount, "Calc posteriors");
+			Unlock();
+			}
 
 		ClusteringHmmScratch *Scratch = nullptr;
 #if MUSCLE_HMM_SIMD
@@ -265,13 +276,14 @@ void MPCFlat::Refine()
 	if (SeqCount < 3)
 		return;
 	const bool UseRowPosts = PrepareRefinementPosts();
-	const bool watch=optset_align && !optset_super5 && !optset_refineiters && !optset_hmmin &&
+	const bool ShowProgress = !omp_in_parallel();
+	const bool watch=ShowProgress && optset_align && !optset_super5 && !optset_refineiters && !optset_hmmin &&
 	  g_Alpha==ALPHA_Amino && (!optset_perturb || opt_perturb==0) && !opt(stratified) &&
 	  !opt(diversified) && !optset_replicates && SeqCount>=128 && UseRowPosts;
 	unsigned quiet=0;
 	for (uint Iter = 0; Iter < m_RefineIterCount; ++Iter)
 		{
-		ProgressStep(Iter, m_RefineIterCount, "Refining");
+		if (ShowProgress) ProgressStep(Iter, m_RefineIterCount, "Refining");
 		if (!watch)
 			RefineIter(UseRowPosts);
 		else
@@ -309,18 +321,22 @@ void MPCFlat::Run_Super4(MultiSequence *ConsensusSeqs)
 	CalcGuideTree();
 	}
 
-void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
+void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBits)
 	{
 	assert(OriginalInputSeqs != 0);
 	Clear();
 
-	m_D.Run(*OriginalInputSeqs);
+	m_D.Run(*OriginalInputSeqs,!omp_in_parallel());
 	m_D.Validate();
 	
-	MultiSequence *UniqueSeqs = new MultiSequence;
-	m_D.GetUniqueSeqs(*UniqueSeqs);
+	m_D.GetUniqueSeqs(m_UniqueInputSeqs);
 
-	const uint SeqCount = UniqueSeqs->GetSeqCount();
+	const uint SeqCount = m_UniqueInputSeqs.GetSeqCount();
+	if (RefineBits)
+		{
+		asserta(RefineBits->size() == (SeqCount < 3 ? 0 : size_t(m_RefineIterCount)*SeqCount));
+		m_PrecomputedRefineBits = *RefineBits;
+		}
 	if (SeqCount == 1)
 		{
 		m_MSA = new MultiSequence;
@@ -334,7 +350,7 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 	const uint PairCount = (SeqCount*(SeqCount-1))/2;
 	AllocPairCount(PairCount);
 
-	InitSeqs(UniqueSeqs);
+	InitSeqs(&m_UniqueInputSeqs);
 	InitPairs();
 	InitDistMx();
 	CalcPosteriors();
@@ -365,11 +381,11 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs)
 
 void MPCFlat::SortMSA()
 	{
-	if (opt(input_order))
+	if (omp_in_parallel() ? opt_input_order : opt(input_order))
 		SortMSA_ByInputOrder();
 	else
 		{
-		opt(tree_order);
+		if (!omp_in_parallel()) opt(tree_order);
 		SortMSA_ByGuideTree();
 		}
 	}

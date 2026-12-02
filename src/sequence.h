@@ -8,6 +8,18 @@
 #include <cctype>
 #include <cstdlib>
 #include "filebuffer.h"
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+inline void IncrementObjectCount(uint &count)
+	{
+#ifdef _MSC_VER
+	_InterlockedIncrement(reinterpret_cast<volatile long *>(&count));
+#else
+	__atomic_fetch_add(&count,1u,__ATOMIC_RELAXED);
+#endif
+	}
 
 //static const char LEFT_TERM_PAD_CHAR = '<';
 //static const char RIGHT_TERM_PAD_CHAR = '>';

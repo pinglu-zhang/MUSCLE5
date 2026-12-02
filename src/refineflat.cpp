@@ -26,7 +26,7 @@ double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track)
 
 	// create two separate groups
 	for (uint SeqIndex = 0; SeqIndex < SeqCount; SeqIndex++)
-		if (rand()%2 == 0)
+		if (model.NextRefineGroup())
 			SeqIndexes1.insert(SeqIndex);
 		else
 			SeqIndexes2.insert(SeqIndex);
