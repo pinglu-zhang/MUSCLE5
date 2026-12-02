@@ -8,19 +8,6 @@
 #include "treeperm.h"
 #include "hmmrolling.h"
 #include <algorithm>
-#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
-#include <xmmintrin.h>
-static inline uint CaptureMxcsr() { return _mm_getcsr(); }
-static inline void SyncMxcsr(uint ctl)
-	{
-	const uint cur = _mm_getcsr();
-	if ((cur ^ ctl) & 0xffc0u)
-		_mm_setcsr((cur & 0x003fu) | (ctl & 0xffc0u));
-	}
-#else
-static inline uint CaptureMxcsr() { return 0; }
-static inline void SyncMxcsr(uint) {}
-#endif
 
 void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
 void GetConsensusSequence(const MultiSequence &MSA, string &Seq);
@@ -413,7 +400,7 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 			}
 		}
 
-	if (m_SuperfamMode && !m_DomainPolicy.IsActive() && !optset_super4_minea2)
+	if (m_SuperfamMode && (m_MillionScale || !m_DomainPolicy.IsActive()) && !optset_super4_minea2)
 		CoalesceVecMFAs(SplitMFAs, kCoalesceMaxShardSeqs, kCoalesceMinEA);
 
 	AssertSameSeqsVec(BigMFA, SplitMFAs);
@@ -473,11 +460,16 @@ void Super4::ClusterInput()
 
 void Super4::AlignClusters()
 	{
+	const bool fastConv = m_MillionScale && !optset_refineiters && !optset_hmmin &&
+	  (!optset_perturb || opt_perturb == 0);
+	m_MPC.m_AllowFastConvergence = fastConv;
 	const uint ClusterCount = SIZE(m_ClusterMFAs);
 	const uint Threads = GetRequestedThreadCount();
 	// Random chain trees draw from shared state. Guide-tree output exits
 	// during the first eligible cluster, and monitored -align can stop refining early.
-	if (Threads < 2 || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||
+	// Early stopping consumes a variable number of random splits. Pre-sample the
+	// same full stream in cluster order on a single worker as on a parallel team.
+	if ((Threads < 2 && !fastConv) || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||
 	  (optset_align && !optset_super5))
 		{
 		m_ClusterMSAs.clear();
@@ -591,6 +583,7 @@ void Super4::AlignClusters()
 		{
 		SyncMxcsr(parentMxcsr);
 		MPCFlat model;
+		model.m_AllowFastConvergence = fastConv;
 		model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
 		model.m_RefineIterCount = m_MPC.m_RefineIterCount;
 		model.m_D.m_Disable = m_MPC.m_D.m_Disable;
@@ -650,6 +643,7 @@ void Super4::GetConsensusSeqs()
 		}
 	if (optset_calnout)
 		{
+		m_MPC.m_AllowFastConvergence = false;
 		m_MPC.Run(&m_ConsensusSeqs);
 		m_MPC.m_MSA->WriteMFA(opt(calnout));
 		}
@@ -666,6 +660,7 @@ void Super4::InitPP()
 		}
 
 	m_PP.m_TargetPairCount = m_TargetPairCount;
+	m_PP.m_ScaleSpinePairs = m_MillionScale && !optset_paircount;
 	m_PP.SetMSAs(MSAs, m_ClusterLabels);
 	}
 
@@ -699,6 +694,104 @@ void Super4::CalcConsensusSeqsDistMx()
 	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, Policy);
 	}
 
+static void GetSparseConsensusEdges(const MultiSequence &Seqs, const DomainLengthPolicy &Policy,
+  vector<SparseDistEdge> &Edges)
+	{
+	const uint K = Seqs.GetSeqCount();
+	asserta(K >= 2 && K <= UINT_MAX/2);
+	vector<uint> Length(K), Order(K), Anchors;
+	USorter US;
+	US.Init();
+	for (uint i = 0; i < K; ++i)
+		{
+		Order[i] = i;
+		const Sequence &seq = *Seqs.GetSequence(i);
+		Length[i] = seq.GetLength();
+		US.AddSeq(seq.GetBytePtr(), Length[i], i);
+		}
+	std::sort(Order.begin(), Order.end(), [&](uint a, uint b)
+	  { return Length[a] == Length[b] ? a < b : Length[a] < Length[b]; });
+	const uint AnchorCount = min(32u, K);
+	for (uint a = 0; a < AnchorCount; ++a)
+		Anchors.push_back(Order[uint64(a)*(K-1)/(AnchorCount-1)]);
+
+	vector<vector<uint>> Rows(K);
+	const uint Threads = min(K, GetRequestedThreadCount()), ParentMxcsr = CaptureMxcsr();
+#pragma omp parallel num_threads(Threads)
+		{
+		SyncMxcsr(ParentMxcsr);
+		vector<uint> Ranked, Counts;
+#pragma omp for schedule(dynamic, 1)
+		for (int i = 0; i < int(K); ++i)
+			{
+			US.SearchSeq(Seqs.GetSequence(i)->GetBytePtr(), Length[i], Ranked, Counts, 256);
+			Ranked.erase(std::remove(Ranked.begin(), Ranked.end(), uint(i)), Ranked.end());
+			if (Ranked.size() > 128)
+				{
+				std::stable_partition(Ranked.begin(), Ranked.end(),
+				  [&](uint j) { return !Policy.IsCrossDomainPair(Length[i], Length[j]); });
+				Ranked.resize(128);
+				}
+			auto &row = Rows[i];
+			row.reserve(Ranked.size() + Anchors.size());
+			row.assign(Ranked.begin(), Ranked.end());
+			for (uint a : Anchors) if (a != uint(i)) row.push_back(a);
+			}
+		}
+	// Move backward edges to the earlier row, then sort and deduplicate locally.
+	for (uint i = 0; i < K; ++i)
+		{
+		auto &row = Rows[i];
+		for (uint j : row) if (j < i) Rows[j].push_back(i);
+		row.erase(std::remove_if(row.begin(), row.end(), [&](uint j) { return j < i; }), row.end());
+		}
+	size_t count = 0;
+	for (auto &row : Rows)
+		{
+		std::sort(row.begin(), row.end());
+		row.erase(std::unique(row.begin(), row.end()), row.end());
+		count += row.size();
+		}
+	Edges.clear();
+	Edges.reserve(count);
+	for (uint i = 0; i < K; ++i)
+		for (uint j : Rows[i]) Edges.push_back({i, j, 1.0f});
+	}
+
+void Super4::MakeSparseGuideTree()
+	{
+	m_DistMx.clear();
+	vector<SparseDistEdge> Edges;
+	GetSparseConsensusEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
+	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), m_ConsensusSeqs.GetSeqCount());
+	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+#pragma omp parallel num_threads(Threads)
+		{
+		SyncMxcsr(ParentMxcsr);
+		ClusteringHmmScratch *scratch = nullptr;
+#if MUSCLE_HMM_SIMD
+		ClusteringHmmScratch work;
+		scratch = &work;
+#endif
+#pragma omp for schedule(dynamic, 8)
+		for (int64_t k = 0; k < int64_t(Edges.size()); ++k)
+			{
+			SparseDistEdge &edge = Edges[k];
+			const Sequence &X = *m_ConsensusSeqs.GetSequence(edge.Lo);
+			const Sequence &Y = *m_ConsensusSeqs.GetSequence(edge.Hi);
+			const uint LX = X.GetLength(), LY = Y.GetLength();
+			if (LX == 0 || LY == 0) continue;
+			float EA = CalcClusteringEA(X, Y, ClusteringGuardedHmmPolicy(LX, LY), scratch);
+			EA = m_DomainPolicy.RescalePairEA(EA, LX, LY);
+			edge.Dist = max(0.0f, min(1.0f, 1.0f - EA));
+#if MUSCLE_HMM_SIMD
+			work.Trim();
+#endif
+			}
+		}
+	RunSparseBiasedUPGMA(m_ClusterLabels, Edges, m_GuideTree_None);
+	}
+
 void Super4::CoarseAlign()
 	{
 	AssertSameLabels(*m_InputSeqs);
@@ -707,8 +800,13 @@ void Super4::CoarseAlign()
 	if (SIZE(m_ClusterMSAs) <= 1)
 		return;
 	GetConsensusSeqs();
-	CalcConsensusSeqsDistMx();
-	MakeGuideTree();
+	if (m_MillionScale && !optset_calnout && m_ConsensusSeqs.GetSeqCount() >= 1024)
+		MakeSparseGuideTree();
+	else
+		{
+		CalcConsensusSeqsDistMx();
+		MakeGuideTree();
+		}
 	InitPP();
 	}
 

@@ -3,7 +3,7 @@
 @@ -2,0 +3,2 @@
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
-@@ -42,5 +44,13 @@
+@@ -30,5 +32,13 @@
 -	AlignMSAsByPath(MSA1, MSA2, Path, *MSA12);
 -	AssertSeqsEq(MSA1, *MSA12);
 -	AssertSeqsEq(MSA2, *MSA12);
@@ -22,6 +22,6 @@
 +		AssertSameSeqsJoin(MSA1, MSA2, *MSA12);
 +		AssertSameLabels(*MSA12);
 +		}
-@@ -152 +162 @@
+@@ -141 +151 @@
 -	if (Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel())
 +	if (!g_UseCudaBackend && Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel())

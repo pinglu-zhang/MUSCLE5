@@ -1,5 +1,19 @@
 #pragma once
 
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+static inline uint CaptureMxcsr() { return _mm_getcsr(); }
+static inline void SyncMxcsr(uint ctl)
+	{
+	const uint cur = _mm_getcsr();
+	if ((cur ^ ctl) & 0xffc0u)
+		_mm_setcsr((cur & 0x003fu) | (ctl & 0xffc0u));
+	}
+#else
+static inline uint CaptureMxcsr() { return 0; }
+static inline void SyncMxcsr(uint) {}
+#endif
+
 #if defined(__GNUC__) && !defined(__clang__) && defined(__FAST_MATH__) && defined(__AVX__) && defined(__FMA__)
 #include <immintrin.h>
 

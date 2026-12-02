@@ -1,6 +1,13 @@
 #include "muscle.h"
 #include "pprog.h"
 
+uint PProg::EffectiveTargetPairs(uint N1, uint N2) const
+	{
+	if (!m_ScaleSpinePairs) return m_TargetPairCount;
+	const uint64 cap = std::max<uint64>(192u, 96ull * std::min(N1, N2));
+	return uint(std::min<uint64>(m_TargetPairCount, cap));
+	}
+
 void ReadStringsFromFile(const string &FileName,
   vector<string> &Strings)
 	{

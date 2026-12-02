@@ -113,8 +113,8 @@ bool MPCFlat::PrepareRefinementPosts()
 	{
 	// Amortize the transpose over repeated, large profile comparisons.
 	// Consistency has finished, so its inactive value arrays can be reused.
-	if (m_RefineIterCount < 8 || GetSeqCount() < 32 || GetRequestedThreadCount() < 2 ||
-	  m_ConsistencyIterCount == 0)
+	if (m_RefineIterCount < 8 || m_ConsistencyIterCount == 0 ||
+	  (m_AllowFastConvergence ? GetSeqCount() < 8 : (GetSeqCount() < 32 || GetRequestedThreadCount() < 2)))
 		return false;
 	for (float Weight : m_Weights)
 		if (Weight != 1.0f)
@@ -137,7 +137,7 @@ bool MPCFlat::PrepareRefinementPosts()
 		if (Mx.GetLY() > Spare[p]->m_MaxLX)
 			ExtraBytes += (uint64(Mx.GetLY()) - Spare[p]->m_MaxLX)*sizeof(uint);
 		}
-	if (Entries < 500000 || ExtraBytes > 32u*1024*1024)
+	if ((!m_AllowFastConvergence && Entries < 500000) || ExtraBytes > 32u*1024*1024)
 		return false;
 	// Allocate serially: the allocator also updates process-wide statistics.
 	// Parallel workers below only write to already reserved, disjoint arrays.

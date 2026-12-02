@@ -272,8 +272,6 @@ void MPCFlat::CalcPosteriors()
 		}
 	}
 
-double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track);
-
 void MPCFlat::Refine()
 	{
 	const uint SeqCount = GetSeqCount();
@@ -288,7 +286,21 @@ void MPCFlat::Refine()
 	for (uint Iter = 0; Iter < m_RefineIterCount; ++Iter)
 		{
 		if (ShowProgress) ProgressStep(Iter, m_RefineIterCount, "Refining");
-		if (!watch)
+		if (m_AllowFastConvergence && UseRowPosts && SeqCount >= 8)
+			{
+			bool didSplit;
+			const double gain = RunMeasuredRefinement(*this, UseRowPosts, true, &didSplit);
+			if (didSplit)
+				{
+				quiet = gain <= 8.0 * std::numeric_limits<float>::epsilon() ? quiet + 1 : 0;
+				if (Iter + 1 >= 16 && quiet >= 6)
+					{
+					if (ShowProgress) ProgressLog("Sub-cluster refinement converged after %u iterations\n", Iter + 1);
+					break;
+					}
+				}
+			}
+		else if (!watch)
 			RefineIter(UseRowPosts);
 		else
 			{

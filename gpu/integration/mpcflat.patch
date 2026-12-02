@@ -37,7 +37,7 @@
 +		if (!gpuDone.empty() && gpuDone[PairIndex])
 +			continue;
 +		if (ShowProgress)
-@@ -374,6 +388,8 @@
+@@ -386,6 +400,8 @@
  
  	Consistency();
  	CalcJoinOrder();

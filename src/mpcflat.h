@@ -28,6 +28,7 @@ public:
 
 	uint m_ConsistencyIterCount = DEFAULT_CONSISTENCY_ITERS_FLAT;
 	uint m_RefineIterCount = DEFAULT_REFINE_ITERS_FLAT;
+	bool m_AllowFastConvergence = false;
 	TREEPERM m_TreePerm = TP_None;
 	vector<string> m_Labels;
 	unordered_map<string, uint> m_LabelToIndex;
@@ -150,3 +151,5 @@ void RelaxFlat_ZX_ZY(const MySparseMx &XZ, const MySparseMx &YZ,
   float WeightZ, float *Post);
 void RelaxFlat_XZ_YZ(const MySparseMx &XZ, const MySparseMx &YZ,
   float WeightZ, float *Post);
+
+double RunMeasuredRefinement(MPCFlat &model, bool UseRowPosts, bool track, bool *ptrDidSplit = nullptr);

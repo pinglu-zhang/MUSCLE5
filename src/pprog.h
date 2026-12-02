@@ -24,6 +24,8 @@ public:
 	uint m_JoinCount = 0;
 	uint m_NodeCount = 0;
 	uint m_TargetPairCount = DEFAULT_TARGET_PAIR_COUNT;
+	bool m_ScaleSpinePairs = false;
+	uint EffectiveTargetPairs(uint N1, uint N2) const;
 	uint m_MaxCoarseSeqs = DEFAULT_MAX_COARSE_SEQS;
 
 	unordered_map<string, uint> m_MSALabelToIndex;

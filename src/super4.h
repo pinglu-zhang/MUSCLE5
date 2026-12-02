@@ -19,6 +19,7 @@ public:
 	float m_MinEAPass2 = DEFAULT_MIN_EA_SUPER4_PASS2;
 	bool m_SuperfamMode = false;
 	bool m_LargeScale = false;
+	bool m_MillionScale = false;
 	DomainLengthPolicy m_DomainPolicy;
 
 	MultiSequence *m_InputSeqs = 0;
@@ -70,5 +71,6 @@ public:
 	void GetConsensusSeqs();
 	void CalcConsensusSeqsDistMx();
 	void MakeGuideTree();
+	void MakeSparseGuideTree();
 	void DeleteClusterMSAs();
 	};

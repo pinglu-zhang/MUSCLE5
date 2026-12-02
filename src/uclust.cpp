@@ -543,6 +543,181 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *Quer
 		}
 	}
 
+void ComposePWPaths(const string &PathAB, const string &PathBC, uint LA, uint LC, string &PathAC)
+	{
+	string Out;
+	Out.reserve(max(PathAB.size(), PathBC.size()));
+	size_t i = 0, j = 0;
+	while (i < PathAB.size() || j < PathBC.size())
+		{
+		// Fresh inserts precede target inserts at the same backbone boundary.
+		if (i < PathAB.size() && PathAB[i] == 'X')
+			{ Out += 'X'; ++i; }
+		else if (j < PathBC.size() && PathBC[j] == 'Y')
+			{ Out += 'Y'; ++j; }
+		else
+			{
+			asserta(i < PathAB.size() && j < PathBC.size());
+			const char ab = PathAB[i++], bc = PathBC[j++];
+			asserta((ab == 'B' || ab == 'Y') && (bc == 'B' || bc == 'X'));
+			if (ab == 'B') Out += bc;
+			else if (bc == 'B') Out += 'Y';
+			}
+		}
+	asserta(i == PathAB.size() && j == PathBC.size());
+	asserta(Out.size() - std::count(Out.begin(), Out.end(), 'Y') == LA);
+	asserta(Out.size() - std::count(Out.begin(), Out.end(), 'X') == LC);
+	PathAC.swap(Out);
+	}
+
+static bool IsProtectedCoreSeq(uint Rank, uint L, const DomainLengthPolicy &Policy)
+	{
+	return Rank < 1024 || (Rank < 8192 && Policy.IsActive() && ExceedsRatioStrict(L, Policy.MedLen(), 27, 20));
+	}
+
+void UClust::ClusterShard(const vector<uint> &Queries, const vector<uint> &CoreRank,
+  uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
+	{
+	USorter Index;
+	Index.Init();
+	vector<uint> Ranked, WordCounts;
+	vector<float> Scores(MAX_REJECTS);
+	vector<string> Paths(MAX_REJECTS);
+	for (size_t k = First; k < Queries.size(); k += Stride)
+		{
+		const uint q = Queries[k];
+		const Sequence &X = *m_InputSeqs->GetSequence(q);
+		const uint L = X.GetLength();
+		const float MinEA = IsProtectedCoreSeq(CoreRank[q], L, m_DomainPolicy) ? m_MinEA : RoundMinEA;
+		const bool Relaxed = MinEA < m_MinEA;
+		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*8 : MAX_REJECTS;
+		Index.SearchSeq(X.GetBytePtr(), L, Ranked, WordCounts, Probe);
+		uint Count = 0;
+		for (uint t : Ranked)
+			{
+			const uint LT = m_InputSeqs->GetSeqLength(t);
+			if (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
+			  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))) continue;
+			Ranked[Count++] = t;
+			if (Count == MAX_REJECTS) break;
+			}
+
+		auto score = [&](uint t, string &path)
+			{
+#if MUSCLE_HMM_SIMD
+			if (!Mega::m_Loaded)
+				{
+				auto &work = ThreadWorkspace<ClusteringHmmScratch>();
+				const float ea = ScoreCentroid(X, *m_InputSeqs->GetSequence(t), work, MinEA, path);
+				work.Trim();
+				if (ea != RetryScore) return ea;
+				}
+#endif
+			return AlignSeqPair(q, t, path);
+			};
+		string &Path = m_SeqIndexToPath[q];
+		uint Hit = q;
+		if (ScoreThreads > 1 && Count > 1)
+			{
+			const uint Team = min(ScoreThreads, Count);
+#pragma omp parallel num_threads(Team)
+				{
+				SyncMxcsr(ParentMxcsr);
+#pragma omp for schedule(static)
+				for (int r = 0; r < int(Count); ++r)
+					Scores[r] = score(Ranked[r], Paths[r]);
+				}
+			for (uint r = 0; r < Count; ++r)
+				if (Scores[r] >= MinEA)
+					{ Hit = Ranked[r]; Path.swap(Paths[r]); break; }
+			}
+		else
+			{
+			for (uint r = 0; r < Count; ++r)
+				if (score(Ranked[r], Path) >= MinEA)
+					{ Hit = Ranked[r]; break; }
+			}
+		m_SeqIndexToCentroidSeqIndex[q] = Hit;
+		if (Hit == q)
+			{
+			Path.clear();
+			Index.AddSeq(X.GetBytePtr(), L, q);
+			}
+		}
+	}
+
+void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint> &Order)
+	{
+	const uint ShardTarget = 20480u, TargetMaxCentroids = 20000u;
+	const uint CoreCount = SIZE(Order), InputCount = InputSeqs.GetSeqCount();
+	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+	m_InputSeqs = &InputSeqs;
+	m_MinEA = MinEA;
+	m_SeqIndexToCentroidSeqIndex.assign(InputCount, UINT_MAX);
+	m_SeqIndexToPath.assign(InputCount, string());
+	vector<uint> CoreRank(InputCount, UINT_MAX);
+	for (uint k = 0; k < CoreCount; ++k)
+		{
+		const uint q = Order[k];
+		asserta(q < InputCount && CoreRank[q] == UINT_MAX);
+		CoreRank[q] = k;
+		}
+	m_CentroidSeqIndexes = Order;
+	auto pass = [&](uint Shards, float Threshold)
+		{
+		auto &Roots = m_CentroidSeqIndexes;
+		if (Shards == 1)
+			ClusterShard(Roots, CoreRank, 0, 1, Threshold, Threads, ParentMxcsr);
+		else
+			{
+			const uint Team = min(Threads, Shards);
+#pragma omp parallel num_threads(Team)
+				{
+				SyncMxcsr(ParentMxcsr);
+#pragma omp for schedule(dynamic, 1)
+				for (int s = 0; s < int(Shards); ++s)
+					ClusterShard(Roots, CoreRank, uint(s), Shards, Threshold, 1, ParentMxcsr);
+				}
+			}
+		const uint N = SIZE(Roots);
+		Roots.erase(std::remove_if(Roots.begin(), Roots.end(),
+		  [&](uint q) { return m_SeqIndexToCentroidSeqIndex[q] != q; }), Roots.end());
+		ProgressLog("UCLUST %u core candidates, %u shards, min EA %.2f, %u centroids\n",
+		  N, Shards, Threshold, SIZE(Roots));
+		};
+	auto shards = [&](uint n) { return 1 + (n-1)/ShardTarget; };
+	float ShardMinEA = MinEA;
+	if (!optset_super5_minea1 && CoreCount >= 400000)
+		ShardMinEA = min(MinEA, CoreCount >= 1200000 ? 0.93f : 0.96f);
+	if (CoreCount > 0) pass(shards(CoreCount), ShardMinEA);
+	for (float Threshold : {0.92f, 0.87f})
+		{
+		if (optset_super5_minea1 || m_CentroidSeqIndexes.size() <= TargetMaxCentroids) break;
+		if (m_CentroidSeqIndexes.size() > 32768)
+			pass(shards(SIZE(m_CentroidSeqIndexes)), Threshold);
+		if (m_CentroidSeqIndexes.size() > TargetMaxCentroids && m_CentroidSeqIndexes.size() <= 32768)
+			pass(1, Threshold);
+		}
+
+	// Earlier parents have already been flattened. Compose in place so a
+	// million members never require a second array of traceback strings.
+	auto &Parent = m_SeqIndexToCentroidSeqIndex;
+	for (uint q : Order)
+		{
+		const uint p = Parent[q];
+		if (q == p) continue;
+		asserta(CoreRank[p] < CoreRank[q]);
+		const uint root = Parent[p];
+		if (p == root) continue;
+		ComposePWPaths(m_SeqIndexToPath[q], m_SeqIndexToPath[p], InputSeqs.GetSeqLength(q),
+		  InputSeqs.GetSeqLength(root), m_SeqIndexToPath[q]);
+		Parent[q] = root;
+		}
+	m_US.m_IndexSeqIndexes.clear();
+	m_US.Init();
+	for (uint root : m_CentroidSeqIndexes) AddSeqToIndex(root);
+	}
+
 void UClust::GetCentroidSeqs(MultiSequence &CentroidSeqs) const
 	{
 	const uint CentroidCount = SIZE(m_CentroidSeqIndexes);

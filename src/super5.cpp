@@ -50,7 +50,7 @@ void Super5::ClusterLargeScale()
 			CoreSeqs.AddSequence(m_UniqueSeqs->GetSequence(i), false);
 			}
 		}
-	if (CoreSeqs.GetSeqCount() < 256 || FragIndexes.empty())
+	if (CoreSeqs.GetSeqCount() < 256 || (FragIndexes.empty() && !m_S4.m_MillionScale))
 		{
 		m_U.m_DomainPolicy = DomainLengthPolicy::AnalyzeLargeScale(*m_UniqueSeqs);
 		m_U.Run(*m_UniqueSeqs, m_MinEAPass1);
@@ -63,8 +63,12 @@ void Super5::ClusterLargeScale()
 		vector<uint> Order;
 		CoreSeqs.GetLengthOrder(Order);
 		for (uint &i : Order) i = CoreIndexes[i];
-		m_U.Run(*m_UniqueSeqs, m_MinEAPass1, &Order);
-		m_U.ClusterFragments(FragIndexes);
+		if (m_S4.m_MillionScale && Order.size() >= 32768)
+			m_U.RunStrided(*m_UniqueSeqs, m_MinEAPass1, Order);
+		else
+			m_U.Run(*m_UniqueSeqs, m_MinEAPass1, &Order);
+		if (!FragIndexes.empty())
+			m_U.ClusterFragments(FragIndexes);
 		}
 	m_S4.m_DomainPolicy = m_U.m_DomainPolicy;
 	}
@@ -83,7 +87,10 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	const uint UniqueCount = m_UniqueSeqs->GetSeqCount();
 	const uint LargeScaleMinSeqs = optset_largescale_min_seqs ? opt(largescale_min_seqs) : 25000u;
 	const bool LargeScaleMode = UniqueCount >= LargeScaleMinSeqs;
+	const uint MillionScaleMinSeqs = optset_millionscale_min_seqs ? opt(millionscale_min_seqs) : 100000u;
+	const bool MillionScaleMode = LargeScaleMode && UniqueCount >= MillionScaleMinSeqs;
 	m_S4.m_LargeScale = LargeScaleMode;
+	m_S4.m_MillionScale = MillionScaleMode;
 	if (LargeScaleMode)
 		ClusterLargeScale();
 	else

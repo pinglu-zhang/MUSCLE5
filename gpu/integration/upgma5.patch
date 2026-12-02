@@ -1,15 +1,14 @@
 --- src/upgma5.cpp
 +++ integration/upgma5.cpp
-@@ -2,6 +2,7 @@
- #include "upgma5.h"
- #include "textfile.h"
+@@ -4,6 +4,7 @@
  #include "tree.h"
+ #include <queue>
+ #include <tuple>
 +#include "dispatch.h"
  
  // UPGMA clustering in O(N^2) time and space.
  
-@@ -130,6 +131,48 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
- // Store minimum distance for each full (not triangular) row.
+@@ -135,4 +136,46 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
  // Loop from 1, not 0, because "row" is 0, 1 ... i-1,
  // so nothing to do when i=0.
 +	if (g_UseCudaBackend && m_LeafCount >= 256)
@@ -18,7 +17,7 @@
 +#pragma omp parallel for num_threads(threads) schedule(dynamic, 16) if(threads > 1)
 +		for (int i = 1; i < int(m_LeafCount); ++i)
 +			{
-+			uint Base = (uint(i) * uint(i - 1)) / 2;
++			size_t Base = TriangleSubscript(uint(i), 0);
 +			for (int j = 0; j < i; ++j)
 +				{
 +				float d = m_DistMx[i][j];
@@ -37,7 +36,7 @@
 +			float bestD = FLT_MAX;
 +			uint bestIdx = UINT_MAX;
 +			const uint uk = uint(k);
-+			const uint rowBase = (uk * (uk - 1)) / 2;
++			const size_t rowBase = TriangleSubscript(uk, 0);
 +			for (uint j = 0; j < uk; ++j)
 +				{
 +				const float d = m_Dist[rowBase + j];
@@ -45,7 +44,7 @@
 +				}
 +			for (uint i = uk + 1; i < m_LeafCount; ++i)
 +				{
-+				const float d = m_Dist[(i * (i - 1)) / 2 + uk];
++				const float d = m_Dist[TriangleSubscript(i, uk)];
 +				if (d < bestD) { bestD = d; bestIdx = i; }
 +				}
 +			m_MinDist[uk] = bestD;
@@ -56,8 +55,7 @@
 +		{
  	for (uint i = 1; i < m_LeafCount; ++i)
  		{
- 		uint Base = TriangleSubscript(i, 0);
-@@ -157,6 +200,7 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
+@@ -161,6 +204,7 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
  			}
  		asserta(Base <= m_TriangleSize);
  		}
@@ -65,7 +63,7 @@
  
  #if	TRACE
  	Log("Initial state:\n");
-@@ -504,6 +548,24 @@ void UPGMA5::ReadDistMx2(const string &FileName)
+@@ -623,6 +667,24 @@ void UPGMA5::ReadDistMx2(const string &FileName)
  
  void UPGMA5::FixEADistMx()
  	{

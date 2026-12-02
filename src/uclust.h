@@ -3,9 +3,13 @@
 #include "domain_policy.h"
 #include "usorter.h"
 
+void ComposePWPaths(const string &PathAB, const string &PathBC, uint LA, uint LC, string &PathAC);
+
 class UClust
 	{
 	const uint MAX_REJECTS = 8;
+	void ClusterShard(const vector<uint> &Queries, const vector<uint> &CoreRank,
+	  uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr);
 
 public:
 	MultiSequence *m_InputSeqs = 0;
@@ -19,6 +23,7 @@ public:
 
 public:
 	void Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *QueryOrder = nullptr);
+	void RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint> &Order);
 	void ClusterFragments(const vector<uint> &FragIndexes);
 	uint Search(uint SeqIndex, string &Path);
 	void AddSeqToIndex(uint SeqIndex);

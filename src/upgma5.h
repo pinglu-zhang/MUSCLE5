@@ -1,10 +1,19 @@
 #pragma once
 
+struct SparseDistEdge
+	{
+	uint Lo, Hi;
+	float Dist;
+	};
+
+// Edges are unique, in (Lo, Hi) order with Lo < Hi. Missing distances are one.
+void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistEdge> &Edges, Tree &tree);
+
 class UPGMA5
 	{
 public:
 	uint m_LeafCount = 0;
-	uint m_TriangleSize = 0;
+	size_t m_TriangleSize = 0;
 	uint m_InternalNodeCount = 0;
 	uint m_InternalNodeIndex = 0;
 
@@ -61,14 +70,11 @@ public:
 	void AddLabel(const string &Label);
 	uint GetLabelIndex(const string &Label) const;
 
-	uint TriangleSubscript(uint uIndex1, uint uIndex2) const
+	size_t TriangleSubscript(uint i, uint j) const
 		{
-		uint v;
-		if (uIndex1 >= uIndex2)
-			v = uIndex2 + (uIndex1*(uIndex1 - 1))/2;
-		else
-			v = uIndex1 + (uIndex2*(uIndex2 - 1))/2;
-		assert(v < (m_LeafCount*(m_LeafCount - 1))/2);
-		return v;
+		const uint hi = max(i, j), lo = min(i, j);
+		const uint64 v = uint64(hi)*(hi-1)/2 + lo;
+		assert(v < uint64(m_LeafCount)*(m_LeafCount-1)/2);
+		return size_t(v);
 		}
 	};

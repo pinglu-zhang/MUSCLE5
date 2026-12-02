@@ -7,10 +7,7 @@
  
  void MPCFlat::RefineIter()
  	{
-@@ -18,6 +19,93 @@ void MPCFlat::RefineIter(bool UseRowPosts)
- 
- double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track)
- 	{
+@@ -20,3 +21,91 @@ void MPCFlat::RefineIter(bool UseRowPosts)
 +	if (g_UseCudaBackend && CudaProfileEnabled())
 +		{
 +		const uint SeqCount = model.GetSeqCount();
@@ -26,6 +23,7 @@
 +				ids2.push_back(SeqIndex);
 +		if (ids1.empty() || ids2.empty())
 +			return 0.0;
++		if (ptrDidSplit) *ptrDidSplit = true;
 +		const uint cols = model.m_MSA->GetColCount();
 +		vector<byte> keep1(cols, 0), keep2(cols, 0);
 +		for (uint row : ids1)

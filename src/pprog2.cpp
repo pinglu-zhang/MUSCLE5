@@ -1,18 +1,6 @@
 #include "muscle.h"
 #include "pprog.h"
-#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
-#include <xmmintrin.h>
-static inline uint CaptureMxcsr() { return _mm_getcsr(); }
-static inline void SyncMxcsr(uint ctl)
-	{
-	const uint cur = _mm_getcsr();
-	if ((cur ^ ctl) & 0xffc0u)
-		_mm_setcsr((cur & 0x003fu) | (ctl & 0xffc0u));
-	}
-#else
-static inline uint CaptureMxcsr() { return 0; }
-static inline void SyncMxcsr(uint) {}
-#endif
+#include "hmmsimd.h"
 
 void ReadStringsFromFile(const string &FileName,
   vector<string> &Strings);
@@ -36,7 +24,7 @@ void PProg::Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs)
 	if (Pairs)
 		AlignMSAsFlat(ProgressStr, MSA1, MSA2, *Pairs, Path);
 	else
-		AlignMSAsFlat(ProgressStr, MSA1, MSA2, m_TargetPairCount, Path);
+		AlignMSAsFlat(ProgressStr, MSA1, MSA2, EffectiveTargetPairs(MSA1.GetSeqCount(), MSA2.GetSeqCount()), Path);
 
 	MultiSequence *MSA12 = new MultiSequence;
 	AlignMSAsByPath(MSA1, MSA2, Path, *MSA12);
@@ -85,7 +73,8 @@ void PProg::RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Index
 		{
 		const uint a = Indexes1[j], b = Indexes2[j];
 		SeqCounts[m_InputMSACount+j] = SeqCounts[a] + SeqCounts[b];
-		GetPairs(SeqCounts[a], SeqCounts[b], m_TargetPairCount, Pairs[j].First, Pairs[j].Second);
+		GetPairs(SeqCounts[a], SeqCounts[b], EffectiveTargetPairs(SeqCounts[a], SeqCounts[b]),
+		  Pairs[j].First, Pairs[j].Second);
 		Parent[a] = Parent[b] = j;
 		Pending[j] = uint(a >= m_InputMSACount) + uint(b >= m_InputMSACount);
 		if (Pending[j] == 0) makeReady(j);

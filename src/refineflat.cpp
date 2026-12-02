@@ -9,15 +9,14 @@ void MPCFlat::RefineIter()
 MultiSequence *AlignRefinementScored(MPCFlat &M, const MultiSequence &MSA1,
   const MultiSequence &MSA2, float *ptrScore, bool UseRowPosts, const string *OldPath, double *Gain);
 
-double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track);
-
 void MPCFlat::RefineIter(bool UseRowPosts)
 	{
 	RunMeasuredRefinement(*this,UseRowPosts,false);
 	}
 
-double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track)
+double RunMeasuredRefinement(MPCFlat &model, bool UseRowPosts, bool track, bool *ptrDidSplit)
 	{
+	if (ptrDidSplit) *ptrDidSplit = false;
 	set<int> SeqIndexes1, SeqIndexes2;
 
 	const uint SeqCount = model.GetSeqCount();
@@ -33,6 +32,7 @@ double RunMeasuredRefinement(MPCFlat &model,bool UseRowPosts,bool track)
 
 	if (SeqIndexes1.empty() || SeqIndexes2.empty())
 		return 0.0;
+	if (ptrDidSplit) *ptrDidSplit = true;
 
 	string merged;
 	if (track)

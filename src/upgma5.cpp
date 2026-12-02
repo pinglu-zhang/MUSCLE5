@@ -2,6 +2,8 @@
 #include "upgma5.h"
 #include "textfile.h"
 #include "tree.h"
+#include <queue>
+#include <tuple>
 
 // UPGMA clustering in O(N^2) time and space.
 
@@ -37,7 +39,7 @@ void UPGMA5::LogMe() const
 				Log("       ");
 			else
 				{
-				uint v = TriangleSubscript(i, j);
+				size_t v = TriangleSubscript(i, j);
 				Log("%5.2g  ", m_Dist[v]);
 				}
 			}
@@ -91,7 +93,9 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 	for (uint i = 0; i < m_LeafCount; ++i)
 		asserta(SIZE(m_DistMx[i]) == m_LeafCount);
 
-	m_TriangleSize = (m_LeafCount*(m_LeafCount - 1))/2;
+	const uint64 TriangleSize = uint64(m_LeafCount)*(m_LeafCount - 1)/2;
+	asserta(TriangleSize <= SIZE_MAX/sizeof(float));
+	m_TriangleSize = size_t(TriangleSize);
 	m_InternalNodeCount = m_LeafCount - 1;
 
 	m_Dist = myalloc(float, m_TriangleSize);
@@ -132,7 +136,7 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 // so nothing to do when i=0.
 	for (uint i = 1; i < m_LeafCount; ++i)
 		{
-		uint Base = TriangleSubscript(i, 0);
+		size_t Base = TriangleSubscript(i, 0);
 		//float *Row = m_Dist + Base;
 		for (uint j = 0; j < i; ++j)
 			{
@@ -219,8 +223,8 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 			if (UINT_MAX == m_NodeIndex[j])
 				continue;
 
-			const uint vL = TriangleSubscript(Lmin, j);
-			const uint vR = TriangleSubscript(Rmin, j);
+			const size_t vL = TriangleSubscript(Lmin, j);
+			const size_t vR = TriangleSubscript(Rmin, j);
 			const float dL = m_Dist[vL];
 			const float dR = m_Dist[vR];
 			float dtNewDist = 0;
@@ -274,7 +278,7 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 		assert(m_InternalNodeIndex < m_LeafCount - 1 || FLT_MAX != dtNewMinDist);
 		assert(m_InternalNodeIndex < m_LeafCount - 1 || UINT_MAX != uNewNearestNeighbor);
 
-		const uint v = TriangleSubscript(Lmin, Rmin);
+		const size_t v = TriangleSubscript(Lmin, Rmin);
 		const float dLR = m_Dist[v];
 		const float dHeightNew = dLR/2;
 		const uint uLeft = m_NodeIndex[Lmin];
@@ -347,6 +351,121 @@ void UPGMA5::Clear()
 	m_Labels.clear();
 	m_DistMx.clear();
 	m_LabelToIndex.clear();
+	}
+
+namespace {
+struct RowMinimum
+	{
+	float Dist;
+	uint Row, Neighbor, RowNode, NeighborNode;
+	auto Key() const -> std::tuple<float, uint, uint>
+		{ return std::make_tuple(Dist, min(Row, Neighbor), max(Row, Neighbor)); }
+	bool operator>(const RowMinimum &other) const { return Key() > other.Key(); }
+	};
+}
+
+void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistEdge> &Edges, Tree &tree)
+	{
+	const uint K = SIZE(Labels);
+	asserta(K >= 2 && K <= UINT_MAX/2);
+	using Neighbor = pair<uint, float>;
+	vector<vector<Neighbor>> Adj(K);
+	for (const SparseDistEdge &e : Edges)
+		{
+		asserta(e.Lo < e.Hi && e.Hi < K && e.Dist >= 0 && e.Dist <= 1);
+		if (e.Dist < 1)
+			{
+			Adj[e.Lo].emplace_back(e.Hi, e.Dist);
+			Adj[e.Hi].emplace_back(e.Lo, e.Dist);
+			}
+		}
+
+	vector<uint> Node(K), Ids(K), Left, Right;
+	vector<float> Height(K, 0), LeftLength, RightLength;
+	vector<char *> Names(K);
+	std::priority_queue<RowMinimum, vector<RowMinimum>, std::greater<RowMinimum>> Heap;
+	auto queueMinimum = [&](uint row)
+		{
+		const auto &neighbors = Adj[row];
+		if (neighbors.empty()) return;
+		// Neighbors are in row order, so equal distances select the smaller index.
+		const auto best = std::min_element(neighbors.begin(), neighbors.end(),
+		  [](const Neighbor &a, const Neighbor &b) { return a.second < b.second; });
+		Heap.push({best->second, row, best->first, Node[row], Node[best->first]});
+		};
+	for (uint i = 0; i < K; ++i)
+		{
+		Node[i] = Ids[i] = i;
+		Names[i] = const_cast<char *>(Labels[i].c_str()); // Tree::Create copies each name.
+		}
+	for (uint i = 0; i < K; ++i) queueMinimum(i);
+	auto join = [&](uint l, uint r, float dist)
+		{
+		const float height = dist*0.5f;
+		const uint newNode = K + SIZE(Left);
+		Left.push_back(Node[l]);
+		Right.push_back(Node[r]);
+		LeftLength.push_back(height - Height[l]);
+		RightLength.push_back(height - Height[r]);
+		Node[l] = newNode;
+		Node[r] = UINT_MAX;
+		Height[l] = height;
+		};
+	auto byRow = [](const Neighbor &edge, uint row) { return edge.first < row; };
+	while (!Heap.empty())
+		{
+		const RowMinimum best = Heap.top();
+		Heap.pop();
+		if (Node[best.Row] != best.RowNode) continue;
+		if (Node[best.Neighbor] != best.NeighborNode)
+			{
+			queueMinimum(best.Row);
+			continue;
+			}
+		const uint l = min(best.Row, best.Neighbor), r = max(best.Row, best.Neighbor);
+		join(l, r, best.Dist);
+		const auto &a = Adj[l], &b = Adj[r];
+		vector<Neighbor> merged;
+		merged.reserve(a.size() + b.size());
+		size_t i = 0, k = 0;
+		while (i < a.size() || k < b.size())
+			{
+			const uint ja = i < a.size() ? a[i].first : UINT_MAX;
+			const uint jb = k < b.size() ? b[k].first : UINT_MAX;
+			const uint j = min(ja, jb);
+			const float dl = ja == j ? a[i++].second : 1.0f;
+			const float dr = jb == j ? b[k++].second : 1.0f;
+			if (j == l || j == r) continue;
+			const float d = 0.1f*AVG(dl, dr) + 0.9f*min(dl, dr);
+			auto &row = Adj[j];
+			if (jb == j)
+				row.erase(std::lower_bound(row.begin(), row.end(), r, byRow));
+			auto pos = std::lower_bound(row.begin(), row.end(), l, byRow);
+			if (d < 1)
+				{
+				merged.emplace_back(j, d);
+				if (ja == j) pos->second = d;
+				else row.insert(pos, {l, d});
+				}
+			else if (ja == j)
+				row.erase(pos);
+			}
+		Adj[l].swap(merged);
+		vector<Neighbor>().swap(Adj[r]);
+		// The new row represents every changed edge. For each surviving edge,
+		// its newer endpoint's queued minimum still bounds it from below, even
+		// if that minimum now points to a retired node. Refresh it only on pop.
+		queueMinimum(l);
+		}
+	uint root = UINT_MAX;
+	for (uint i = 0; i < K; ++i)
+		if (Node[i] != UINT_MAX)
+			{
+			if (root == UINT_MAX) root = i;
+			else join(root, i, 1.0f);
+			}
+	asserta(Left.size() == K-1);
+	tree.Create(K, K-2, Left.data(), Right.data(), LeftLength.data(), RightLength.data(), Ids.data(), Names.data());
 	}
 
 void UPGMA5::Init(const vector<string> &Labels,
