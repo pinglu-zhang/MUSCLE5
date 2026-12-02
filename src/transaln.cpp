@@ -42,9 +42,10 @@ void TransAln::LogMe() const
 		{
 		const Sequence &FreshSeq = GetFreshSeq(FreshIndex);
 		const uint MSAIndex = GetMSAIndex(FreshIndex);
-		const Sequence &UngappedMSASeq = GetUngappedMSASeq(MSAIndex);
+		Sequence *UngappedMSASeq = GetMSASeq(MSAIndex).CopyDeleteGaps();
 		const string &PWPath = GetPWPath(FreshIndex);
-		LogAln(FreshSeq, UngappedMSASeq, PWPath);
+		LogAln(FreshSeq, *UngappedMSASeq, PWPath);
+		DeleteSequence(UngappedMSASeq);
 		}
 
 	Log("\n");
@@ -52,7 +53,8 @@ void TransAln::LogMe() const
 	const uint MSACount = GetMSACount();
 	for (uint MSAIndex = 0; MSAIndex < MSACount; ++MSAIndex)
 		{
-		const string &MSAPath = GetMSAPath(MSAIndex);
+		string MSAPath;
+		MakeMSAPath(MSAIndex, MSAPath);
 		const string &MSALabel = GetMSALabel(MSAIndex);
 		Log("%s", MSAPath.c_str());
 		Log("  >%s", MSALabel.c_str());
@@ -77,23 +79,25 @@ void TransAln::LogMe() const
 
 	Log("\n");
 	Log("TPaths1:\n");
-	for (uint i = 0; i < SIZE(m_TPaths1); ++i)
+	for (uint i = 0; i < FreshCount; ++i)
 		{
-		const string &Path1 = m_TPaths1[i];
+		string Path1;
+		MakeTPath1(i, Path1);
 		const string &FreshLabel = GetFreshLabel(i);
 		Log("%s", Path1.c_str());
 		Log("  >%s", FreshLabel.c_str());
 		Log("\n");
 		}
 
-	for (uint i = 0; i < SIZE(m_TPaths1); ++i)
+	for (uint i = 0; i < FreshCount; ++i)
 		LogTPath1Aln(i);
 
 	Log("\n");
 	Log("TPaths2:\n");
-	for (uint i = 0; i < SIZE(m_TPaths2); ++i)
+	for (uint i = 0; i < FreshCount; ++i)
 		{
-		const string &Path2 = m_TPaths2[i];
+		string Path2;
+		MakeTPath2(i, Path2);
 		const string &FreshLabel = GetFreshLabel(i);
 		Log("%s", Path2.c_str());
 		Log("  >%s", FreshLabel.c_str());
@@ -101,22 +105,23 @@ void TransAln::LogMe() const
 		}
 	Log("\n");
 	Log("MPath\n");
-	Log("%s\n", m_MPath.c_str());
+	string MPath;
+	MakeMPath(MPath);
+	Log("%s\n", MPath.c_str());
 
-	for (uint i = 0; i < SIZE(m_TPaths2); ++i)
+	for (uint i = 0; i < FreshCount; ++i)
 		LogTPath2Aln(i, true);
 
 	Log("\n");
 	for (uint i = 0; i < MSACount; ++i)
 		LogMPathAln(i, false);
-	for (uint i = 0; i < SIZE(m_TPaths2); ++i)
+	for (uint i = 0; i < FreshCount; ++i)
 		LogTPath2Aln(i, false);
 	}
 
 uint TransAln::GetFreshCount() const
 	{
-	asserta(m_FreshSeqs != 0);
-	return m_FreshSeqs->GetSeqCount();
+	return SIZE(m_FreshRows);
 	}
 
 uint TransAln::GetMSACount() const
@@ -127,36 +132,14 @@ uint TransAln::GetMSACount() const
 
 uint TransAln::GetMSAIndex(uint FreshIndex) const
 	{
-	asserta(m_FreshIndexToMSAIndex != 0);
-	asserta(FreshIndex < SIZE(*m_FreshIndexToMSAIndex));
-	uint MSAIndex = (*m_FreshIndexToMSAIndex)[FreshIndex];
-	return MSAIndex;
+	asserta(FreshIndex < GetFreshCount());
+	return m_FreshRows[FreshIndex].MSAIndex;
 	}
 
 const string &TransAln::GetPWPath(uint FreshIndex) const
 	{
-	asserta(m_PWPaths != 0);
-	asserta(FreshIndex < SIZE(*m_PWPaths));
-	const string &Path = (*m_PWPaths)[FreshIndex];
-	return Path;
-	}
-
-const string &TransAln::GetMSAPath(uint FreshIndex) const
-	{
-	asserta(FreshIndex < SIZE(m_MSAPaths));
-	return m_MSAPaths[FreshIndex];
-	}
-
-const string &TransAln::GetTPath1(uint FreshIndex) const
-	{
-	asserta(FreshIndex < SIZE(m_TPaths1));
-	return m_TPaths1[FreshIndex];
-	}
-
-const string &TransAln::GetTPath2(uint FreshIndex) const
-	{
-	asserta(FreshIndex < SIZE(m_TPaths2));
-	return m_TPaths2[FreshIndex];
+	asserta(FreshIndex < GetFreshCount());
+	return *m_FreshRows[FreshIndex].Path;
 	}
 
 const string &TransAln::GetMSALabel(uint MSAIndex) const
@@ -179,27 +162,15 @@ const Sequence &TransAln::GetMSASeq(uint MSAIndex) const
 	return *Seq;
 	}
 
-const Sequence &TransAln::GetUngappedMSASeq(uint MSAIndex) const
-	{
-	asserta(MSAIndex < SIZE(m_UngappedMSASeqs));
-	const Sequence *Seq = m_UngappedMSASeqs[MSAIndex];
-	asserta(Seq != 0);
-	return *Seq;
-	}
-
 const Sequence &TransAln::GetFreshSeq(uint FreshIndex) const
 	{
-	asserta(m_FreshSeqs != 0);
-	const Sequence *Seq = m_FreshSeqs->GetSequence(FreshIndex);
-	asserta(Seq != 0);
-	return *Seq;
+	asserta(FreshIndex < GetFreshCount());
+	return *m_FreshRows[FreshIndex].Seq;
 	}
 
 uint TransAln::GetUngappedMSASeqLength(uint MSAIndex) const
 	{
-	const Sequence &Seq = GetUngappedMSASeq(MSAIndex);
-	const uint L = Seq.GetLength();
-	return L;
+	return SIZE(m_PosToCol[MSAIndex]);
 	}
 
 uint TransAln::GetFreshSeqLength(uint FreshIndex) const
@@ -216,7 +187,8 @@ void TransAln::MakeTPath1(uint FreshIndex, string &Path1) const
 	const uint MSAColCount = GetMSAColCount();
 	const uint MSAIndex = GetMSAIndex(FreshIndex);
 	const string &PWPath = GetPWPath(FreshIndex);
-	const string &MSAPath = GetMSAPath(MSAIndex);
+	string MSAPath;
+	MakeMSAPath(MSAIndex, MSAPath);
 	const uint FreshL = GetFreshSeqLength(FreshIndex);
 	const uint UL = GetUngappedMSASeqLength(MSAIndex);
 
@@ -311,110 +283,102 @@ void TransAln::Init(const MultiSequence &MSA,
   const vector<uint> &FreshIndexToMSAIndex,
   const vector<string> &PWPaths)
 	{
-	m_MSAPaths.clear();
-	m_TPaths1.clear();
-	m_TPaths2.clear();
-	m_UngappedMSASeqs.clear();
-
-	m_MSA = &MSA;
+	const uint FreshCount = FreshSeqs.GetSeqCount();
+	asserta(FreshIndexToMSAIndex.size() == FreshCount && PWPaths.size() == FreshCount);
 	m_FreshSeqs = &FreshSeqs;
 	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
 	m_PWPaths = &PWPaths;
-	m_MSAColCount = MSA.GetColCount();
+	vector<FreshRow> Rows;
+	Rows.reserve(FreshCount);
+	for (uint i = 0; i < FreshCount; ++i)
+		Rows.push_back({FreshSeqs.GetSequence(i), FreshIndexToMSAIndex[i], &PWPaths[i]});
+	InitProjection(MSA, std::move(Rows));
+	}
 
-	const uint MSASeqCount = MSA.GetSeqCount();
-	for (uint MSAIndex = 0; MSAIndex < MSASeqCount; ++MSAIndex)
+// X consumes fresh letters at the boundary after the last consumed backbone
+// residue, before even the first gap preceding the next residue.
+template<class Match, class Insert>
+static void WalkFreshPath(const TransAln::FreshRow &Row, const vector<uint> &Columns,
+  uint MSACols, Match match, Insert insert)
+	{
+	const string &Path = *Row.Path;
+	uint RefPos = 0, FreshPos = 0, Boundary = 0, Gaps = 0;
+	for (size_t p = 0; p < Path.size();)
 		{
-		string MSAPath;
-		MakeMSAPath(MSAIndex, MSAPath);
-		m_MSAPaths.push_back(MSAPath);
-
-		const Sequence *Seq = MSA.GetSequence(MSAIndex);
-		Sequence *UngappedSeq = Seq->CopyDeleteGaps();
-		m_UngappedMSASeqs.push_back(UngappedSeq);
+		const char op = Path[p++];
+		if (op == 'X')
+			{
+			const size_t Begin = p-1;
+			while (p < Path.size() && Path[p] == 'X') ++p;
+			const uint Count = uint(p-Begin);
+			insert(Boundary, FreshPos, Count);
+			FreshPos += Count;
+			}
+		else
+			{
+			asserta((op == 'B' || op == 'Y') && RefPos < Columns.size());
+			const uint Col = Columns[RefPos++];
+			Gaps += Col-Boundary;
+			Boundary = Col+1;
+			if (op == 'B') match(Col, FreshPos++);
+			}
 		}
+	Gaps += MSACols-Boundary;
+	// RefPos = NF+NG, FreshPos = NF+NI, and Gaps includes trailing MSA gaps.
+	asserta(RefPos+Gaps == MSACols && FreshPos == Row.Seq->GetLength() && RefPos == Columns.size());
+	}
 
-	const uint FreshSeqCount = FreshSeqs.GetSeqCount();
-	m_TPaths1.resize(FreshSeqCount);
-	for (uint FreshIndex = 0; FreshIndex < FreshSeqCount; ++FreshIndex)
-		MakeTPath1(FreshIndex, m_TPaths1[FreshIndex]);
-
+void TransAln::InitProjection(const MultiSequence &MSA, vector<FreshRow> Rows)
+	{
+	m_MSA = &MSA;
+	m_ExtendedMSA = nullptr;
+	m_MSAColCount = MSA.GetColCount();
+	m_FreshRows = std::move(Rows);
+	const uint N = MSA.GetSeqCount();
+	m_PosToCol.resize(N);
+	const uint Threads = omp_in_parallel() ? 1u : GetRequestedThreadCount();
+#pragma omp parallel for num_threads(Threads) if(Threads > 1 && N >= 256) schedule(static)
+	for (int64_t i = 0; i < N; ++i)
+		{
+		const Sequence &Seq = *MSA.GetSequence(uint(i));
+		asserta(Seq.GetLength() == m_MSAColCount);
+		Seq.GetPosToCol(m_PosToCol[i]);
+		}
 	SetMaxInserts();
-
-	m_TPaths2.resize(FreshSeqCount);
-	for (uint FreshIndex = 0; FreshIndex < FreshSeqCount; ++FreshIndex)
-		MakeTPath2(FreshIndex, m_TPaths2[FreshIndex]);
-	MakeMPath(m_MPath);
 	}
 
 void TransAln::SetMaxInserts()
 	{
-	const uint FreshCount = GetFreshCount();
-	asserta(SIZE(m_TPaths1) == FreshCount);
-	m_MSAColToMaxInserts.clear();
-	m_MSAColToMaxInserts.resize(m_MSAColCount+1, 0);
-	for (const string &Path : m_TPaths1)
+	const uint N = GetFreshCount();
+	const uint Threads = omp_in_parallel() ? 1u : min(GetRequestedThreadCount(), max(1u, N));
+	const size_t Bounds = size_t(m_MSAColCount)+1;
+	vector<vector<uint>> Local(Threads);
+#pragma omp parallel num_threads(Threads) if(Threads > 1)
 		{
-		// Every other symbol consumes one backbone column. Only actual runs
-		// of I can change the maximum at a boundary.
-		size_t Inserts = 0;
-		size_t Start = Path.find('I');
-		while (Start != string::npos)
+		auto &MaxIns = Local[omp_get_thread_num()];
+		MaxIns.assign(Bounds, 0);
+#pragma omp for schedule(static)
+		for (int64_t i = 0; i < N; ++i)
 			{
-			size_t End = Start+1;
-			while (End < Path.size() && Path[End] == 'I')
-				++End;
-			const size_t Col = Start - Inserts;
-			asserta(Col <= m_MSAColCount);
-			const uint Count = uint(End - Start);
-			m_MSAColToMaxInserts[Col] = max(m_MSAColToMaxInserts[Col], Count);
-			Inserts += Count;
-			Start = Path.find('I', End);
-			}
-		asserta(Path.size() - Inserts == m_MSAColCount);
-		}
-
-	m_ExtendedMSAColCount = 0;
-	for (uint MSACol = 0; MSACol <= m_MSAColCount; ++MSACol)
-		{
-		uint Ins = m_MSAColToMaxInserts[MSACol];
-		m_ExtendedMSAColCount += Ins;
-		if (MSACol < m_MSAColCount)
-			++m_ExtendedMSAColCount;
-		}
-	}
-
-void TransAln::MakeMSAColToInserts(uint FreshIndex,
-  vector<uint> &MSAColToInserts) const
-	{
-	MSAColToInserts.clear();
-	const string &TPath1 = GetTPath1(FreshIndex);
-	uint MSACol = 0;
-	MSAColToInserts.resize(m_MSAColCount + 1, 0);
-	const uint n = SIZE(TPath1);
-
-	for (uint i = 0; i < n; ++i)
-		{
-		char c = TPath1[i];
-		switch (c)
-			{
-		case 'F':
-		case 'G':
-		case 'g':
-			++MSACol;
-			break;
-
-		case 'I':
-			asserta(MSACol <= m_MSAColCount);
-			MSAColToInserts[MSACol] += 1;
-			break;
-
-		default:
-			asserta(false);
+			const auto &Row = m_FreshRows[i];
+			asserta(Row.MSAIndex < m_PosToCol.size());
+			WalkFreshPath(Row, m_PosToCol[Row.MSAIndex], m_MSAColCount, [](uint, uint) {},
+			  [&](uint col, uint, uint count) { MaxIns[col] = max(MaxIns[col], count); });
 			}
 		}
-
-	asserta(MSACol == m_MSAColCount);
+	m_MSAColToMaxInserts.swap(Local[0]);
+	for (uint t = 1; t < Threads; ++t)
+		for (size_t c = 0; c < Local[t].size(); ++c)
+			m_MSAColToMaxInserts[c] = max(m_MSAColToMaxInserts[c], Local[t][c]);
+	m_InsertStart.resize(Bounds);
+	uint64 End = 0;
+	for (size_t c = 0; c < Bounds; ++c)
+		{
+		m_InsertStart[c] = uint(End);
+		End += uint64(m_MSAColToMaxInserts[c]) + (c < m_MSAColCount);
+		asserta(End <= UINT_MAX);
+		}
+	m_ExtendedMSAColCount = uint(End);
 	}
 
 void TransAln::MakeTPath2(uint FreshIndex, string &Path2) const
@@ -422,7 +386,8 @@ void TransAln::MakeTPath2(uint FreshIndex, string &Path2) const
 	Path2.clear();
 	Path2.reserve(m_ExtendedMSAColCount);
 	asserta(SIZE(m_MSAColToMaxInserts) == m_MSAColCount + 1);
-	const string &Path1 = GetTPath1(FreshIndex);
+	string Path1;
+	MakeTPath1(FreshIndex, Path1);
 	uint MSACol = 0;
 	uint InsertCount = 0;
 	for (char c : Path1)
@@ -455,16 +420,17 @@ void TransAln::MakeTPath2(uint FreshIndex, string &Path2) const
 
 void TransAln::LogTPath1Aln(uint FreshIndex) const
 	{
-	const string &TPath1 = GetTPath1(FreshIndex);
+	string TPath1;
+	MakeTPath1(FreshIndex, TPath1);
 	const uint MSAIndex = GetMSAIndex(FreshIndex);
 	const Sequence &F = GetFreshSeq(FreshIndex);
-	const Sequence &U = GetUngappedMSASeq(MSAIndex);
+	Sequence *U = GetMSASeq(MSAIndex).CopyDeleteGaps();
 	const uint FL = F.GetLength();
-	const uint UL = U.GetLength();
+	const uint UL = U->GetLength();
 	const string &FLabel = GetFreshLabel(FreshIndex);
 	const string &ULabel = GetMSALabel(MSAIndex);
 	const byte *Fb = F.GetBytePtr();
-	const byte *Ub = U.GetBytePtr();
+	const byte *Ub = U->GetBytePtr();
 	const uint ColCount = SIZE(TPath1);
 	uint FPos = 0;
 	uint UPos = 0;
@@ -518,20 +484,22 @@ void TransAln::LogTPath1Aln(uint FreshIndex) const
 	Log("%s  >%s\n", URow.c_str(), ULabel.c_str());
 	asserta(FPos == FL);
 	asserta(UPos == UL);
+	DeleteSequence(U);
 	}
 
 void TransAln::LogTPath2Aln(uint FreshIndex, bool WithPath) const
 	{
-	const string &TPath2 = GetTPath2(FreshIndex);
+	string TPath2;
+	MakeTPath2(FreshIndex, TPath2);
 	const uint MSAIndex = GetMSAIndex(FreshIndex);
 	const Sequence &F = GetFreshSeq(FreshIndex);
-	const Sequence &U = GetUngappedMSASeq(MSAIndex);
+	Sequence *U = GetMSASeq(MSAIndex).CopyDeleteGaps();
 	const uint FL = F.GetLength();
-	const uint UL = U.GetLength();
+	const uint UL = U->GetLength();
 	const string &FLabel = GetFreshLabel(FreshIndex);
 	const string &ULabel = GetMSALabel(MSAIndex);
 	const byte *Fb = F.GetBytePtr();
-	const byte *Ub = U.GetBytePtr();
+	const byte *Ub = U->GetBytePtr();
 	const uint ColCount = SIZE(TPath2);
 	uint FPos = 0;
 	uint UPos = 0;
@@ -595,19 +563,22 @@ void TransAln::LogTPath2Aln(uint FreshIndex, bool WithPath) const
 	Log("%s  [U] >%s\n", URow.c_str(), ULabel.c_str());
 	asserta(FPos == FL);
 	asserta(UPos == UL);
+	DeleteSequence(U);
 	}
 
 void TransAln::LogMPathAln(uint MSAIndex, bool WithPath) const
 	{
 	const Sequence &M = GetMSASeq(MSAIndex);
 	const byte *Mb = M.GetBytePtr();
-	const uint ColCount = SIZE(m_MPath);
+	string MPath;
+	MakeMPath(MPath);
+	const uint ColCount = SIZE(MPath);
 	const string &MLabel = GetMSALabel(MSAIndex);
 	uint MSACol = 0;
 	string MRow;
 	for (uint Col = 0; Col < ColCount; ++Col)
 		{
-		char c = m_MPath[Col];
+		char c = MPath[Col];
 		switch (c)
 			{
 		case 'M':
@@ -627,108 +598,76 @@ void TransAln::LogMPathAln(uint MSAIndex, bool WithPath) const
 	if (WithPath)
 		{
 		Log("\n");
-		Log("%s\n", m_MPath.c_str());
+		Log("%s\n", MPath.c_str());
 		}
 	Log("%s  [M] >%s\n", MRow.c_str(), MLabel.c_str());
 	asserta(MSACol == m_MSAColCount);
 	}
 
+void TransAln::RenderRow(uint RowIndex, uint FirstCol, uint ColCount, char *Dest, bool Wrap) const
+	{
+	asserta(FirstCol <= m_ExtendedMSAColCount && ColCount <= m_ExtendedMSAColCount-FirstCol);
+	if (ColCount == 0) return;
+	const size_t Lines = Wrap ? (size_t(ColCount)+79)/80 : 0;
+	std::fill_n(Dest, size_t(ColCount)+Lines, '-');
+	for (size_t line = 0; line < Lines; ++line)
+		Dest[min(size_t(ColCount), (line+1)*80)+line] = '\n';
+
+	auto put = [&](uint Col, char Letter)
+		{
+		const uint i = Col-FirstCol;
+		if (i < ColCount) Dest[size_t(i) + (Wrap ? i/80 : 0)] = Letter;
+		};
+	auto backbone = [&](uint col) { return m_InsertStart[col] + m_MSAColToMaxInserts[col]; };
+	const uint N = GetMSACount();
+	if (RowIndex < N)
+		{
+		const char *Seq = GetMSASeq(RowIndex).GetCharPtr();
+		for (uint col : m_PosToCol[RowIndex]) put(backbone(col), Seq[col]);
+		}
+	else
+		{
+		const auto &Row = m_FreshRows[RowIndex-N];
+		const char *Seq = Row.Seq->GetCharPtr();
+		WalkFreshPath(Row, m_PosToCol[Row.MSAIndex], m_MSAColCount,
+		  [&](uint col, uint pos) { put(backbone(col), Seq[pos]); },
+		  [&](uint col, uint pos, uint count)
+			{
+			const uint start = m_InsertStart[col];
+			for (uint k = 0; k < count; ++k) put(start+k, Seq[pos+k]);
+			});
+		}
+	}
+
 Sequence *TransAln::ExtendFreshSeq(uint FreshIndex) const
 	{
-	const Sequence &F = GetFreshSeq(FreshIndex);
-	const byte *Fb = F.GetBytePtr();
-	const string &TPath2 = GetTPath2(FreshIndex);
-	const uint ColCount = SIZE(m_MPath);
-	const string &FLabel = GetFreshLabel(FreshIndex);
-	uint MSACol = 0;
-	Sequence *FX = Sequence::NewSequence();
-	FX->m_CharVec.resize(ColCount, '-');
-	FX->m_Label = F.m_Label;
-	uint FPos = 0;
-	for (uint Col = 0; Col < ColCount; ++Col)
-		{
-		char c = TPath2[Col];
-		switch (c)
-			{
-		case 'F':
-		case 'I':
-			{
-			char f = Fb[FPos];
-			FX->m_CharVec[Col] = f;
-			++FPos;
-			break;
-			}
-
-		case 'G':
-		case 'g':
-		case 'i':
-			{
-			break;
-			}
-		
-		default:
-			Die("Invalid char '%c' in TPath2", c);
-			}
-		}
-	asserta(FPos == F.GetLength());
-	asserta(FX->GetLength() == m_ExtendedMSAColCount);
-	return FX;
+	Sequence *Seq = Sequence::NewSequence();
+	Seq->m_Label = GetFreshLabel(FreshIndex);
+	Seq->m_CharVec.resize(m_ExtendedMSAColCount);
+	RenderRow(GetMSACount()+FreshIndex, 0, m_ExtendedMSAColCount, Seq->m_CharVec.data(), false);
+	return Seq;
 	}
 
 Sequence *TransAln::ExtendMSASeq(uint MSAIndex) const
 	{
-	const Sequence &M = GetMSASeq(MSAIndex);
-	const byte *Mb = M.GetBytePtr();
-	const uint ColCount = SIZE(m_MPath);
-	const string &MLabel = GetMSALabel(MSAIndex);
-	uint MSACol = 0;
-	Sequence *MX = Sequence::NewSequence();
-	MX->m_CharVec.resize(ColCount, '-');
-	MX->m_Label = M.m_Label;
-	for (uint Col = 0; Col < ColCount; ++Col)
-		{
-		char c = m_MPath[Col];
-		switch (c)
-			{
-		case 'M':
-			{
-			char c = Mb[MSACol];
-			MX->m_CharVec[Col] = c;
-			++MSACol;
-			break;
-			}
-
-		case 'i':
-			{
-			break;
-			}
-
-		default:
-			Die("Invalid char '%c' in MPath", c);
-			}
-		}
-	asserta(MSACol == M.GetLength());
-	asserta(MX->GetLength() == m_ExtendedMSAColCount);
-	return MX;
+	Sequence *Seq = Sequence::NewSequence();
+	Seq->m_Label = GetMSALabel(MSAIndex);
+	Seq->m_CharVec.resize(m_ExtendedMSAColCount);
+	RenderRow(MSAIndex, 0, m_ExtendedMSAColCount, Seq->m_CharVec.data(), false);
+	return Seq;
 	}
 
 void TransAln::MakeExtendedMSA()
 	{
 	const uint MSACount = GetMSACount();
-	const uint FreshCount = GetFreshCount();
+	const uint Count = MSACount + GetFreshCount();
 	m_ExtendedMSA = new MultiSequence;
-
-	for (uint i = 0; i < MSACount; ++i)
-		{
-		Sequence *S = ExtendMSASeq(i);
-		m_ExtendedMSA->AddSequence(S, true);
-		}
-
-	for (uint i = 0; i < FreshCount; ++i)
-		{
-		Sequence *S = ExtendFreshSeq(i);
-		m_ExtendedMSA->AddSequence(S, true);
-		}
+	m_ExtendedMSA->m_Seqs.resize(Count);
+	m_ExtendedMSA->m_Owners.assign(Count, true);
+	const uint Threads = omp_in_parallel() ? 1u : GetRequestedThreadCount();
+#pragma omp parallel for num_threads(Threads) if(Count >= 256 && Threads > 1) schedule(static)
+	for (int64_t i = 0; i < Count; ++i)
+		m_ExtendedMSA->m_Seqs[i] = i < MSACount ? ExtendMSASeq(uint(i)) : ExtendFreshSeq(uint(i)-MSACount);
 	}
 
 void cmd_transaln()
@@ -753,6 +692,14 @@ void cmd_transaln()
 		UngappedRefSeqs.AddSequence(UngappedRefSeq, true);
 		}
 
+	MultiSequence AllSeqs;
+	for (const Sequence *Seq : InputSeqs.m_Seqs) AllSeqs.AddSequence(Seq, false);
+	for (const Sequence *Seq : UngappedRefSeqs.m_Seqs) AllSeqs.AddSequence(Seq, false);
+	SetGlobalInputMS(AllSeqs);
+	const bool Nucleo = opt(nt) || (!opt(amino) && AllSeqs.GuessIsNucleo());
+	SetAlpha(Nucleo ? ALPHA_Nucleo : ALPHA_Amino);
+	InitProbcons();
+
 	vector<string> PWPaths;
 	vector<uint> FreshIndexToMSAIndex;
 	for (uint InputSeqIndex = 0; InputSeqIndex < InputSeqCount; ++InputSeqIndex)
@@ -775,4 +722,5 @@ void cmd_transaln()
 	TA.MakeExtendedMSA();
 	asserta(TA.m_ExtendedMSA != 0);
 	TA.m_ExtendedMSA->WriteMFA(OutputFileName);
+	delete TA.m_ExtendedMSA;
 	}

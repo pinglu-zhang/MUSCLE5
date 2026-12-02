@@ -1,6 +1,7 @@
 #include "muscle.h"
+#include <atomic>
 
-static uint g_AssertOkCount = 0;
+static std::atomic<uint> g_AssertOkCount(0);
 
 void _AssertSeqsEq(const char *FileName, uint LineNr,
   const MultiSequence &MSA1, const MultiSequence &MSA2)
@@ -104,7 +105,7 @@ void _AssertSameSeqsVec(const char *File, uint Line,
 			}
 		}
 	_AssertSameSeqs(File, Line, MS, *CombinedMS);
-	++g_AssertOkCount;
+	g_AssertOkCount.fetch_add(1, std::memory_order_relaxed);
 	delete CombinedMS;
 	}
 
@@ -124,7 +125,7 @@ void _AssertSameSeqsVec(const char *File, uint Line,
 			}
 		}
 	_AssertSameSeqs(File, Line, MS, *CombinedMS);
-	++g_AssertOkCount;
+	g_AssertOkCount.fetch_add(1, std::memory_order_relaxed);
 	delete CombinedMS;
 	}
 
@@ -139,7 +140,7 @@ void _AssertSameSeqsJoin(const char *File, uint Line,
 
 uint GetAssertSameSeqsOkCount()
 	{
-	return g_AssertOkCount;
+	return g_AssertOkCount.load(std::memory_order_relaxed);
 	}
 
 void _AssertSameLabels(const char *File, uint Line, const MultiSequence &MS)
@@ -240,5 +241,5 @@ void _AssertSameSeqs(const char *File, uint Line,
 			  File, Line, GSI2);
 		}
 
-	++g_AssertOkCount;
+	g_AssertOkCount.fetch_add(1, std::memory_order_relaxed);
 	}

@@ -1,13 +1,25 @@
 #pragma once
 
 #include "tree.h"
+#include <memory>
+
+class ClusteringHmmScratch;
 
 static const uint DEFAULT_TARGET_PAIR_COUNT = 2000;
 static const uint DEFAULT_MAX_COARSE_SEQS = 500;
 
 class PProg
 	{
+	struct SampledPairs { vector<uint> First, Second; };
+	std::unique_ptr<ClusteringHmmScratch[]> m_WorkerScratch;
+	void PrepareWorkerScratch();
+	void RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Indexes2, uint Threads);
+	void Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs);
+	float AlignMSAsFlat(const string &ProgressStr, const MultiSequence &MSA1,
+	  const MultiSequence &MSA2, const SampledPairs &Pairs, string &Path);
 public:
+	PProg();
+	~PProg();
 	uint m_InputMSACount = 0;
 	uint m_JoinCount = 0;
 	uint m_NodeCount = 0;
@@ -69,6 +81,7 @@ public:
 	void SetMSA(uint Index, const MultiSequence &MSA);
 	void SetMSALabel(uint Index, const string &Label);
 	const MultiSequence &GetFinalMSA() const;
+	void TakeFinalMSA(MultiSequence &Dest);
 	void WriteGuideTree(const string &FileName) const;
 	};
 

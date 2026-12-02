@@ -39,6 +39,7 @@ public:
 
 	vector<uint> m_DupeGSIs;
 	vector<uint> m_DupeRepGSIs;
+	vector<uint> m_GSIToDupeRepGSI;
 
 	vector<uint> m_CentroidGSIs;
 	vector<uint> m_MemberGSIs;
@@ -57,6 +58,11 @@ public:
 	vector<string> m_GSIToMemberCentroidPath;
 
 public:
+	void RunCentroids(MultiSequence &InputSeqs, TREEPERM Perm);
+	void RunAndWrite(MultiSequence &InputSeqs, TREEPERM Perm, const string &OutputPattern,
+	  size_t BatchBytes = 64u*1024*1024);
+	void WriteExtendedMFA(const string &FileName, const vector<uint> &Order, size_t BatchBytes);
+	void InitMemberProjection(TransAln &TA) const;
 	void SetOpts();
 	void ConfigureMultiDom(const DomainLengthPolicy &InputPolicy);
 	void Run(MultiSequence &InputSeqs, TREEPERM Perm);
@@ -71,13 +77,8 @@ public:
 	void ClearTreesAndMSAs();
 	void LogClusters() const;
 
-	void GetLabelsInGuideTreeOrder(vector<string> &Labels) const;
-	void AppendLabelsFromCentroid(uint CentroidIndex,
-	  vector<string> &Labels) const;
-	const string &GetLabel(uint GSI) const;
-	void AppendLabels(uint GSI, vector<string> &Labels) const;
-	void GetLabelToAlnSeqIndex(const MultiSequence &Aln,
-	  map<string, uint> &LabelToAlnSeqIndex) const;
+	void GetOutputGSIs(bool InputOrder, vector<uint> &GSIs) const;
+	void SortByGSIs(MultiSequence &Aln, bool InputOrder) const;
 	void SortMSA_ByInputOrder(MultiSequence &Aln);
 	void SortMSA_ByGuideTree(MultiSequence &Aln);
 	void SortMSA(MultiSequence &Aln);

@@ -57,18 +57,17 @@ void AlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
 	const uint SeqCount1 = MSA1.GetSeqCount();
 	const uint SeqCount2 = MSA2.GetSeqCount();
 
-	for (int SeqIndex = 0; SeqIndex < (int) SeqCount1; ++SeqIndex)
+	const uint Count = SeqCount1 + SeqCount2;
+	const size_t Start = MSA12.m_Seqs.size();
+	MSA12.m_Seqs.resize(Start + Count);
+	MSA12.m_Owners.resize(Start + Count, true);
+	const uint Threads = Count >= 512 && !omp_in_parallel() ? GetRequestedThreadCount() : 1u;
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(static)
+	for (int64_t i = 0; i < Count; ++i)
 		{
-		const Sequence *Seq1 = MSA1.GetSequence(SeqIndex);
-		Sequence *AlignedSeq1 = Seq1->AddGapsPath(Path, 'X');
-		MSA12.AddSequence(AlignedSeq1, true);
-		}
-
-	for (int SeqIndex = 0; SeqIndex < MSA2.GetNumSequences(); ++SeqIndex)
-		{
-		const Sequence *Seq2 = MSA2.GetSequence(SeqIndex);
-		Sequence *AlignedSeq2 = Seq2->AddGapsPath(Path, 'Y');
-		MSA12.AddSequence(AlignedSeq2, true);
+		const bool First = i < SeqCount1;
+		const Sequence *Seq = First ? MSA1.GetSequence(uint(i)) : MSA2.GetSequence(uint(i)-SeqCount1);
+		MSA12.m_Seqs[Start+i] = Seq->AddGapsPath(Path, First ? 'X' : 'Y');
 		}
 	}
 
@@ -168,6 +167,19 @@ const MultiSequence &PProg::GetFinalMSA() const
 	const MultiSequence *MSA = m_MSAs[FinalIndex];
 	asserta(MSA != 0);
 	return *MSA;
+	}
+
+void PProg::TakeFinalMSA(MultiSequence &Dest)
+	{
+	// A non-leaf root is owned by the join. Transfer its rows before the next
+	// replicate reuses that node, keeping GetFinalMSA() valid for this result.
+	asserta(m_InputMSACount > 1);
+	MultiSequence *Root = const_cast<MultiSequence *>(&GetFinalMSA());
+	Dest.Clear();
+	Dest.m_Seqs.swap(Root->m_Seqs);
+	Dest.m_Owners.swap(Root->m_Owners);
+	m_MSAs.back() = &Dest;
+	delete Root;
 	}
 
 void PProg::SetMSAs(const vector<const MultiSequence *> &MSAs,

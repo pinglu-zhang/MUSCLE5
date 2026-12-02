@@ -2,6 +2,8 @@
 
 class USorter
 	{
+	void AppendRankedHits(const vector<uint> &Counts, const uint *Order, uint Count,
+	  vector<uint> &TopSeqIndexes, vector<uint> *TopWordCounts) const;
 public:
 	const MultiSequence m_MFA;
 	vector<vector<uint> > m_Rows;

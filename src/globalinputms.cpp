@@ -77,11 +77,11 @@ void SetGlobalInputMS(MultiSequence &MS)
 		{
 		const Sequence *Seq = g_GlobalMS->GetSequence(GSI);
 		string Label = string(g_GlobalMS->GetLabel(GSI));
-		unordered_map<string, uint>::const_iterator iter =
-		  m_LabelToIdx.find(Label);
-		if (iter != m_LabelToIdx.end())
+		if (!m_LabelToIdx.emplace(Label, GSI).second)
+			{
+			if (optset_super5) Die("Duplicate label >%s", Label.c_str());
 			Die("Error duplicate label in input >%s", Label.c_str());
-		m_LabelToIdx[Label] = GSI;
+			}
 		m_LabelToSeq[Label] = Seq;
 		uint L = Seq->GetLength();
 		g_GlobalMSMaxSeqLength = max(L, g_GlobalMSMaxSeqLength);

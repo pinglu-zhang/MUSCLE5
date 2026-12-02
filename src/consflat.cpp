@@ -399,7 +399,8 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 	try
 	{
 	const uint N = M.GetSeqCount(), Pairs = uint(M.m_Pairs.size());
-	if (N < 48 || N > 1024 || omp_in_parallel())
+	const bool ShowProgress = !omp_in_parallel();
+	if (N < 48 || N > 1024)
 		return false;
 	uint Longest = 0;
 	for (uint i = 0; i < N; ++i) Longest = max(Longest,M.GetSeqLength(i));
@@ -438,7 +439,7 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 		ReserveSparseRows(T,max(A.m_LX,A.m_LY));
 		T.AllocVec(A.m_Offsets[A.m_LX]);
 		}
-#pragma omp parallel for num_threads(Threads) schedule(static)
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(static)
 	for (int p = 0; p < int(Pairs); ++p)
 		{
 		MySparseMx &Out = M.GetUpdatedSparsePost(p);
@@ -459,7 +460,7 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 		MaxKeys = max(MaxKeys,Keys);
 		}
 	uint Completed = 0;
-	ProgressStep(0,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
+	if (ShowProgress) ProgressStep(0,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
 	vector<uint> Pending;
 	// Descending target blocks keep every required transpose (Z,X) readable:
 	// its larger endpoint X is below Lo, while outputs have a target at or above Lo.
@@ -474,7 +475,7 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 		if (Ready)
 			{
 			Right.resize((Hi-Lo)*Blocks);
-#pragma omp parallel for num_threads(Threads) schedule(dynamic) reduction(&:Ready)
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(dynamic) reduction(&:Ready)
 			for (int j = 0; j < int(Right.size()); ++j)
 				{
 				const uint b = j%Blocks;
@@ -488,7 +489,7 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 					}
 				}
 			}
-#pragma omp parallel for num_threads(Threads) schedule(dynamic)
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(dynamic)
 		for (int x = 0; x < int(Lo); ++x)
 			{
 			if (Ready)
@@ -512,13 +513,13 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 			for (uint Y = X+1; Y < Hi; ++Y)
 				Pending.push_back(M.GetPairIndex(X,Y));
 		Completed += (Hi-Lo)*Lo;
-		ProgressStep(Completed-1,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
+		if (ShowProgress) ProgressStep(Completed-1,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
 		Hi = Lo;
 		}
-#pragma omp parallel for num_threads(Threads) schedule(dynamic,2)
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(dynamic,2)
 	for (int j = 0; j < int(Pending.size()); ++j)
 		PooledPair(M,Pending[j],Plan);
-	if (!Pending.empty())
+	if (ShowProgress && !Pending.empty())
 		ProgressStep(Pairs-1,Pairs,"Consistency (%u/%u)",Iter+1,M.m_ConsistencyIterCount);
 	return true;
 	}

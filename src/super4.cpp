@@ -8,6 +8,19 @@
 #include "treeperm.h"
 #include "hmmrolling.h"
 #include <algorithm>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+static inline uint CaptureMxcsr() { return _mm_getcsr(); }
+static inline void SyncMxcsr(uint ctl)
+	{
+	const uint cur = _mm_getcsr();
+	if ((cur ^ ctl) & 0xffc0u)
+		_mm_setcsr((cur & 0x003fu) | (ctl & 0xffc0u));
+	}
+#else
+static inline uint CaptureMxcsr() { return 0; }
+static inline void SyncMxcsr(uint) {}
+#endif
 
 void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
 void GetConsensusSequence(const MultiSequence &MSA, string &Seq);
@@ -434,7 +447,8 @@ void Super4::AlignClusters()
 	vector<vector<byte>> refineBits(ClusterCount);
 	vector<uint> uniques(ClusterCount);
 	vector<bool> outerParallel(ClusterCount,false);
-	uint candSmall = 0;
+	uint candSmall = 0, bigCount = 0;
+	uint64 totalPairs = 0;
 	for (uint c = 0; c < ClusterCount; ++c)
 		{
 		Derep d;
@@ -448,14 +462,19 @@ void Super4::AlignClusters()
 			for (byte &bit : bits) bit = byte(rand()%2);
 			}
 		pairs[c] = uint64(n)*(n > 0 ? n-1 : 0)/2;
-		if (n > 1 && n < 32) ++candSmall;
+		totalPairs += pairs[c];
+		if (n >= 32) ++bigCount;
+		else if (n > 1) ++candSmall;
 		}
 	const uint64 maxOuterPairs = candSmall <= 3
 	  ? uint64(Threads) : UINT64_MAX;
 	for (uint c = 0; c < ClusterCount; ++c)
 		{
 		const uint n = uniques[c];
-		if (n > 1 && n < 32 && pairs[c] < maxOuterPairs)
+		// Division keeps the outlier test exact without overflowing 4*pairs.
+		const bool outer = bigCount >= 8 ? (n < 32 || pairs[c] <= totalPairs/4) :
+		  (n < 32 && pairs[c] < maxOuterPairs);
+		if (n > 1 && outer)
 			{
 			small.push_back(c);
 			cost[c] = pairs[c]*m_ClusterMFAs[c]->GetMaxSeqLength();
@@ -463,7 +482,7 @@ void Super4::AlignClusters()
 		}
 	std::stable_sort(small.begin(),small.end(),[&](uint a,uint b) { return cost[a] > cost[b]; });
 	size_t firstSmall = 0;
-	while (small.size()-firstSmall > 0 && small.size()-firstSmall <= 2 &&
+	while (bigCount < 8 && small.size()-firstSmall > 0 && small.size()-firstSmall <= 2 &&
 	  pairs[small[firstSmall]] >= 6)
 		++firstSmall;
 	for (size_t k = firstSmall; k < small.size(); ++k)
@@ -489,9 +508,11 @@ void Super4::AlignClusters()
 	if (!opt_input_order) opt(tree_order);
 	const uint remSmall = uint(small.size()-firstSmall);
 	const uint team = min(Threads,remSmall);
+	const uint parentMxcsr = CaptureMxcsr();
 #pragma omp parallel for num_threads(team) if(team > 1) schedule(dynamic,1)
 	for (int k = 0; k < int(remSmall); ++k)
 		{
+		SyncMxcsr(parentMxcsr);
 		const uint c = small[firstSmall+size_t(k)];
 		MPCFlat model;
 		model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
@@ -638,8 +659,7 @@ void Super4::Run(MultiSequence &InputSeqs, TREEPERM TreePerm)
 	if (TreePerm == TP_None)
 		{
 		m_PP.RunGuideTree(m_GuideTree_None);
-		const MultiSequence &FinalMSA = m_PP.GetFinalMSA();
-		m_FinalMSA.Copy(FinalMSA);
+		m_PP.TakeFinalMSA(m_FinalMSA);
 		DeleteClusterMSAs();
 		return;
 		}
@@ -656,37 +676,37 @@ void Super4::Run(MultiSequence &InputSeqs, TREEPERM TreePerm)
 	case TP_ABC:
 		ProgressLog("Guide tree ABC\n");
 		m_PP.RunGuideTree(m_GuideTree_ABC);
-		m_FinalMSA.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA);
 		break;
 
 	case TP_ACB:
 		ProgressLog("Guide tree ACB\n");
 		m_PP.RunGuideTree(m_GuideTree_ACB);
-		m_FinalMSA.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA);
 		break;
 
 	case TP_BCA:
 		ProgressLog("Guide tree BCA\n");
 		m_PP.RunGuideTree(m_GuideTree_BCA);
-		m_FinalMSA.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA);
 		break;
 
 	case TP_All:
 		ProgressLog("Guide tree (default)\n");
 		m_PP.RunGuideTree(m_GuideTree_None);
-		m_FinalMSA_None.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA_None);
 
 		ProgressLog("Guide tree ABC\n");
 		m_PP.RunGuideTree(m_GuideTree_ABC);
-		m_FinalMSA_ABC.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA_ABC);
 
 		ProgressLog("Guide tree ACB\n");
 		m_PP.RunGuideTree(m_GuideTree_ACB);
-		m_FinalMSA_ACB.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA_ACB);
 
 		ProgressLog("Guide tree BCA\n");
 		m_PP.RunGuideTree(m_GuideTree_BCA);
-		m_FinalMSA_BCA.Copy(m_PP.GetFinalMSA());
+		m_PP.TakeFinalMSA(m_FinalMSA_BCA);
 		break;
 
 	default:

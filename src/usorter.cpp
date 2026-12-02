@@ -74,6 +74,131 @@ void USorter::AddSeq(const byte *Seq, uint L, uint SeqIndex)
 	m_IndexSeqIndexes.push_back(SeqIndex);
 	}
 
+namespace {
+struct USorterScratch
+	{
+	struct Hit { int Pos; uint Index; };
+	vector<uint32_t> Stamp;
+	vector<uint> Counts, Touched, Order;
+	vector<Hit> Hits, Work;
+	uint32_t Epoch = 0;
+
+	void Reset(uint Size)
+		{
+		Stamp.resize(max(Stamp.size(), size_t(Size)));
+		Counts.resize(max(Counts.size(), size_t(Size)+1));
+		Counts[Size] = 0; // All untouched indexes compare equal to this sentinel.
+		Touched.clear();
+		if (++Epoch == 0)
+			{
+			std::fill(Stamp.begin(), Stamp.end(), 0);
+			Epoch = 1;
+			}
+		}
+
+	void Add(uint idx)
+		{
+		if (Stamp[idx] != Epoch)
+			{
+			Stamp[idx] = Epoch;
+			Counts[idx] = 0;
+			Touched.push_back(idx);
+			}
+		++Counts[idx];
+		}
+
+	// Mirror the dense Hoare partitions. Equal positive values can exchange
+	// places even in a partition whose pivot is an implicit zero. Keep their
+	// absolute positions until the subproblem is small enough to materialize.
+	void Rank(int left, int right, size_t first, size_t end, uint limit, uint zero)
+		{
+		if (first >= end || first >= limit) return;
+		if (end-first == 1)
+			{
+			Touched[first] = Hits[first].Index;
+			return;
+			}
+		const uint width = uint(right-left)+1;
+		if (width <= 4ull*(end-first))
+			{
+			Order.assign(width, zero);
+			for (size_t k = first; k < end; ++k)
+				Order[Hits[k].Pos-left] = Hits[k].Index;
+			const uint count = uint(min(end-first, limit-first));
+			RankPrefixDescendingInPlace(Counts.data(), width, count, Order.data());
+			std::copy_n(Order.begin(), count, Touched.begin()+first);
+			return;
+			}
+
+		const int mid = left + (right-left)/2;
+		const auto p = std::lower_bound(Hits.begin()+first, Hits.begin()+end, mid,
+		  [](const Hit &h, int pos) { return h.Pos < pos; });
+		const uint pivot = p != Hits.begin()+end && p->Pos == mid ? Counts[p->Index] : 0;
+		size_t a = first, b = end, lo = first, hi = end;
+		int i = left, j = right;
+		while (i <= j)
+			{
+			while (a < b && Hits[a].Pos == i && Counts[Hits[a].Index] > pivot)
+				{
+				Work[lo++] = Hits[a++];
+				++i;
+				}
+			if (pivot > 0)
+				{
+				while (a < b && Counts[Hits[b-1].Index] < pivot)
+					Work[--hi] = Hits[--b];
+				j = a < b ? Hits[b-1].Pos : i-1;
+				}
+			if (i > j) break;
+			const bool lhs = a < b && Hits[a].Pos == i;
+			const bool rhs = a < b && Hits[b-1].Pos == j;
+			if (!lhs && !rhs)
+				{
+				// Skip a run of exchanges between two implicit zeros.
+				int n = (j-i)/2+1;
+				if (a < b) n = min(n, min(Hits[a].Pos-i, j-Hits[b-1].Pos));
+				i += n;
+				j -= n;
+				continue;
+				}
+			if (i == j)
+				{
+				// The pivot is already in its final slot, between the children.
+				Work[lo] = Hits[a++];
+				Touched[lo] = Work[lo].Index;
+				}
+			else
+				{
+				if (rhs) Work[lo++] = {i, Hits[--b].Index};
+				if (lhs) Work[--hi] = {j, Hits[a++].Index};
+				}
+			++i;
+			--j;
+			}
+		assert(a == b);
+		std::copy(Work.begin()+first, Work.begin()+end, Hits.begin()+first);
+		Rank(left, j, first, lo, limit, zero);
+		Rank(i, right, hi, end, limit, zero);
+		}
+
+	uint Rank(uint IndexSize, uint Limit)
+		{
+		asserta(IndexSize < INT_MAX);
+		// A uint count that wrapped through zero is equivalent to an untouched entry.
+		Touched.erase(std::remove_if(Touched.begin(), Touched.end(),
+		  [&](uint idx) { return Counts[idx] == 0; }), Touched.end());
+		const uint Count = min(SIZE(Touched), Limit);
+		if (!Count) return 0;
+		Hits.clear();
+		for (uint idx : Touched) Hits.push_back({int(idx), idx});
+		std::sort(Hits.begin(), Hits.end(), [](const Hit &a, const Hit &b) { return a.Pos < b.Pos; });
+		Work.resize(Hits.size());
+		Rank(0, int(IndexSize)-1, 0, Hits.size(), Count, IndexSize);
+		return Count;
+		}
+	};
+}
+
 void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
   vector<uint> &TopWordCounts)
 	{ SearchSeq(Seq,L,TopSeqIndexes,TopWordCounts,UINT_MAX); }
@@ -91,6 +216,20 @@ void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
 	if (L < m_WordLength)
 		return;
 	const uint WordCount = L + 1 - m_WordLength;
+	if (IndexSize >= 4096)
+		{
+		auto &Scratch = ThreadWorkspace<USorterScratch>();
+		Scratch.Reset(IndexSize);
+		for (uint i = 0; i < WordCount; ++i)
+			{
+			const uint Word = CharsToWord(Seq+i);
+			if (Word < m_DictSize)
+				for (uint idx : m_Rows[Word]) Scratch.Add(idx);
+			}
+		const uint Count = Scratch.Rank(IndexSize, Limit);
+		if (Count) AppendRankedHits(Scratch.Counts, Scratch.Touched.data(), Count, TopSeqIndexes, &TopWordCounts);
+		return;
+		}
 	vector<uint> U(IndexSize, 0);
 	for (uint i = 0; i < WordCount; ++i)
 		{
@@ -144,6 +283,12 @@ void USorter::RankFromCounts(const vector<uint> &U, uint Limit, vector<uint> &To
 	const uint Count=min(IndexSize,Limit);
 	if (Count==IndexSize) QuickSortOrderDesc(U.data(),IndexSize,Order);
 	else RankPrefixDescending(U.data(),IndexSize,Count,Order);
+	AppendRankedHits(U, Order, Count, TopSeqIndexes, TopWordCounts);
+	}
+
+void USorter::AppendRankedHits(const vector<uint> &U, const uint *Order, uint Count,
+  vector<uint> &TopSeqIndexes, vector<uint> *TopWordCounts) const
+	{
 	uint TopSeqIndex = Order[0];
 	uint TopWordCount = U[TopSeqIndex];
 	uint MinU = TopWordCount/2 - 1;

@@ -105,13 +105,10 @@ template<class T, bool Desc> void QuickSortOrderRecurse(const T *Values, int lef
 // Partition in the same order as QuickSortOrderRecurse<T,true>. A partition
 // entirely to the right of the prefix cannot affect even the order of ties.
 template<class T>
-inline void RankPrefixDescending(const T *values, uint n, uint limit, uint *order)
+inline void RankPrefixDescendingInPlace(const T *values, uint n, uint limit, uint *order)
     {
-    if (!n || !limit)
-        return;
+    if (!n || !limit) return;
     asserta(n < INT_MAX);
-    for (uint k=0; k<n; ++k)
-        order[k] = k;
     int left=0, right=int(n)-1;
     while (left < right)
         {
@@ -141,6 +138,14 @@ inline void RankPrefixDescending(const T *values, uint n, uint limit, uint *orde
             break;
         left=i;
         }
+    }
+
+template<class T>
+inline void RankPrefixDescending(const T *values, uint n, uint limit, uint *order)
+    {
+    if (!n || !limit) return;
+    Range(order, n);
+    RankPrefixDescendingInPlace(values, n, limit, order);
     }
 
 template<class T> void QuickSortInPlace(T *Values, unsigned N)

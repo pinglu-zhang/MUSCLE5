@@ -64,21 +64,19 @@ float PProg::AlignMSAsFlat(const string &ProgressStr,
   const MultiSequence &MSA1, const MultiSequence &MSA2,
   uint TargetPairCount, string &Path)
 	{
-	const uint SeqCount1 = MSA1.GetNumSequences();
-	const uint SeqCount2 = MSA2.GetNumSequences();
-	asserta(SeqCount1 > 0);
-	asserta(SeqCount2 > 0);
+	SampledPairs Pairs;
+	GetPairs(MSA1.GetSeqCount(), MSA2.GetSeqCount(), TargetPairCount, Pairs.First, Pairs.Second);
+	return AlignMSAsFlat(ProgressStr, MSA1, MSA2, Pairs, Path);
+	}
 
-	asserta(MSA1.IsAligned());
-	asserta(MSA2.IsAligned());
-
+float PProg::AlignMSAsFlat(const string &ProgressStr,
+  const MultiSequence &MSA1, const MultiSequence &MSA2, const SampledPairs &Pairs, string &Path)
+	{
+	asserta(MSA1.IsAligned() && MSA2.IsAligned());
 	const uint ColCount1 = MSA1.GetColCount();
 	const uint ColCount2 = MSA2.GetColCount();
-
-	vector<uint> SeqIndexes1;
-	vector<uint> SeqIndexes2;
-	GetPairs(SeqCount1, SeqCount2, TargetPairCount,
-	  SeqIndexes1, SeqIndexes2);
+	const auto &SeqIndexes1 = Pairs.First;
+	const auto &SeqIndexes2 = Pairs.Second;
 	const uint PairCount = SIZE(SeqIndexes1);
 	asserta(SIZE(SeqIndexes2) == PairCount);
 

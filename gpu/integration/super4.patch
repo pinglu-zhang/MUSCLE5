@@ -5,11 +5,11 @@
 +#include "dispatch.h"
 +#include "cuda_small_clusters.h"
 +#include "sequence.h"
-@@ -385,1 +387,3 @@
+@@ -398,1 +400,3 @@
 -	const uint ClusterCount = SIZE(m_ClusterMFAs);
 +	if (g_UseCudaBackend && CudaProfileEnabled() && CudaAlignClusters(*this))
 +		return;
 +	const uint ClusterCount = SIZE(m_ClusterMFAs);
-@@ -389,1 +393,1 @@
+@@ -402,1 +406,1 @@
 -	if (Threads < 2 || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||
 +	if (g_UseCudaBackend || Threads < 2 || ClusterCount < 2 || opt_randomchaintree || optset_guidetreeout ||

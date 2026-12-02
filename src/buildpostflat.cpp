@@ -114,7 +114,7 @@ bool MPCFlat::PrepareRefinementPosts()
 	// Amortize the transpose over repeated, large profile comparisons.
 	// Consistency has finished, so its inactive value arrays can be reused.
 	if (m_RefineIterCount < 8 || GetSeqCount() < 32 || GetRequestedThreadCount() < 2 ||
-	  m_ConsistencyIterCount == 0 || omp_in_parallel())
+	  m_ConsistencyIterCount == 0)
 		return false;
 	for (float Weight : m_Weights)
 		if (Weight != 1.0f)
@@ -143,8 +143,8 @@ bool MPCFlat::PrepareRefinementPosts()
 	// Parallel workers below only write to already reserved, disjoint arrays.
 	for (size_t p = 0; p < Pairs; ++p)
 		ReserveSparseRows(*Spare[p], Active[p]->GetLY());
-	const uint Threads = GetRequestedThreadCount();
-#pragma omp parallel for num_threads(Threads) schedule(static)
+	const uint Threads = omp_in_parallel() ? 1u : GetRequestedThreadCount();
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(static)
 	for (int64_t p = 0; p < int64_t(Pairs); ++p)
 		TransposeSparsePost(*Active[p], *Spare[p]);
 	return true;
@@ -182,9 +182,9 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 	const uint64 PairRows = uint64(N1)*N2*min(Cols1, Cols2);
 	const bool BalanceRows = N1 + N2 >= 128 && PairRows >= 2000000;
 	const uint Limit = BalanceRows ? 32u : (PairRows >= 2000000 ? 8u : 4u);
-	const uint Stripes = min(Limit, GetRequestedThreadCount());
+	const uint Stripes = omp_in_parallel() ? 1u : min(Limit, GetRequestedThreadCount());
 	vector<uint> Cuts(Stripes+1);
-	if (BalanceRows)
+	if (BalanceRows && Stripes > 1)
 		{
 		// Gappy profile columns vary greatly in cost. Count occupied residues
 		// before cutting the output into disjoint stripes; each cell still
@@ -203,7 +203,7 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 		for (uint t = 1; t < Stripes; ++t)
 			Cuts[t] = uint(uint64(Cols1)*t/Stripes);
 	Cuts[Stripes] = Cols1;
-#pragma omp parallel for num_threads(Stripes) schedule(static)
+#pragma omp parallel for num_threads(Stripes) if(Stripes > 1) schedule(static)
 	for (int Stripe = 0; Stripe < int(Stripes); ++Stripe)
 		{
 		const uint Lo = Cuts[Stripe];

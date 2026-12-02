@@ -119,20 +119,14 @@ Sequence* Sequence::AddGapsPath(const string &Path, char id) const
 	//ret->m_SMI = m_SMI;
 
 	ret->m_Label = m_Label;
-	ret->m_CharVec.clear();
-
-	vector<char>::const_iterator dataIter = m_CharVec.begin();
-	for (string::const_iterator iter = Path.begin();
-	  iter != Path.end(); ++iter)
+	ret->m_CharVec.resize(Path.size());
+	size_t pos = 0;
+	for (size_t col = 0; col < Path.size(); ++col)
 		{
-		if (*iter == 'M' || *iter == 'B' || *iter == id)
-			{
-			ret->m_CharVec.push_back(*dataIter);
-			++dataIter;
-			}
-		else
-			ret->m_CharVec.push_back('-');
+		const char op = Path[col];
+		ret->m_CharVec[col] = (op == 'M' || op == 'B' || op == id) ? m_CharVec[pos++] : '-';
 		}
+	assert(pos == m_CharVec.size());
 
 	return ret;
 	}

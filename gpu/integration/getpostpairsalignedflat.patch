@@ -1,19 +1,11 @@
 --- src/getpostpairsalignedflat.cpp
 +++ integration/getpostpairsalignedflat.cpp
-@@ -3,4 +3,5 @@
- #include "hmmrolling.h"
- #include "locallock.h"
+@@ -4,0 +5 @@
 +#include "dispatch.h"
- 
- float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
-@@ -31,2 +32,6 @@
- 	float SumEA = 0;
+@@ -45,0 +47,4 @@
 +	vector<byte> gpuDone;
 +	if (g_UseCudaBackend && DispatchCudaProfile(ProgressStr, MSA1, MSA2, SeqIndexes1,
 +	    SeqIndexes2, SparsePosts, gpuDone, PairCounter, SumEA))
 +		return SumEA/PairCount;
- #pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
-@@ -36,1 +41,3 @@
-+		if (!gpuDone.empty() && gpuDone[PairIndex])
-+			continue;
- #pragma omp atomic capture
+@@ -48,0 +54 @@
++		if (!gpuDone.empty() && gpuDone[PairIndex]) continue;

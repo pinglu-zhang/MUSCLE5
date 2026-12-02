@@ -1,39 +1,11 @@
 --- src/usorter.cpp
 +++ integration/usorter.cpp
-@@ -1,6 +1,7 @@
- #include "muscle.h"
- #include "usorter.h"
- #include "sort.h"
+@@ -3,0 +4 @@
 +#include "dispatch.h"
- 
- void USorter::Init()
- 	{
-@@ -20,6 +21,8 @@
- 
- 	m_Rows.clear();
- 	m_Rows.resize(m_DictSize);
-+	if (g_UseCudaBackend)
-+		CudaUSorterReset(this);
- 	}
- 
- uint USorter::CharsToWord(const byte *Chars) const
-@@ -72,6 +75,8 @@
- 			m_Rows[Word].push_back(Index);
- 		}
- 	m_IndexSeqIndexes.push_back(SeqIndex);
-+	if (g_UseCudaBackend)
-+		CudaUSorterAddSeq(this, Seq, L, SeqIndex);
- 	}
- 
- void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
-@@ -90,6 +95,10 @@
- 
- 	if (L < m_WordLength)
- 		return;
-+	// A parallel ranking team shares the index. The device search reuses host result buffers.
+@@ -22,0 +24 @@
++	if (g_UseCudaBackend) CudaUSorterReset(this);
+@@ -74,0 +77 @@
++	if (g_UseCudaBackend) CudaUSorterAddSeq(this, Seq, L, SeqIndex);
+@@ -215,0 +219,2 @@
 +	if (g_UseCudaBackend && !omp_in_parallel() &&
-+	    CudaUSorterSearchSingle(*this, Seq, L, TopSeqIndexes, TopWordCounts, Limit))
-+		return;
- 	const uint WordCount = L + 1 - m_WordLength;
- 	vector<uint> U(IndexSize, 0);
- 	for (uint i = 0; i < WordCount; ++i)
++	  CudaUSorterSearchSingle(*this, Seq, L, TopSeqIndexes, TopWordCounts, Limit)) return;

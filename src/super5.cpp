@@ -40,7 +40,6 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs, const DomainLengthPolicy
 	m_InputSeqs = &InputSeqs;
 	m_UniqueSeqs = new MultiSequence;
 	m_CentroidSeqs = new MultiSequence;
-	m_CentroidMSA = new MultiSequence;
 
 	m_D.Run(*m_InputSeqs);
 	m_D.Validate();
@@ -65,7 +64,7 @@ void Super5::ConfigureMultiDom(const DomainLengthPolicy &InputPolicy)
 	  ? InputPolicy.Disabled() : InputPolicy;
 	}
 
-void Super5::Run(MultiSequence &InputSeqs, TREEPERM Perm)
+void Super5::RunCentroids(MultiSequence &InputSeqs, TREEPERM Perm)
 	{
 	const uint CoarseCap = (uint) optd(paircount, DEFAULT_MAX_COARSE_SEQS);
 	m_S4.m_SuperfamMode = InputSeqs.GetSeqCount() > CoarseCap;
@@ -73,6 +72,11 @@ void Super5::Run(MultiSequence &InputSeqs, TREEPERM Perm)
 	MakeCentroidSeqs(InputSeqs, InputPolicy);
 	ConfigureMultiDom(InputPolicy);
 	m_S4.Run(*m_CentroidSeqs, Perm);
+	}
+
+void Super5::Run(MultiSequence &InputSeqs, TREEPERM Perm)
+	{
+	RunCentroids(InputSeqs, Perm);
 
 	if (Perm != TP_All)
 		{
@@ -181,6 +185,7 @@ void Super5::SetDupeVecs()
 	  m_DupeRepGSIs);
 
 	m_IsDupe.resize(InputSeqCount, false);
+	m_GSIToDupeRepGSI.assign(InputSeqCount, UINT_MAX);
 	const uint DupeCount = SIZE(m_DupeGSIs);
 	for (uint i = 0; i < DupeCount; ++i)
 		{
@@ -189,6 +194,7 @@ void Super5::SetDupeVecs()
 		asserta(GSI < InputSeqCount);
 		asserta(m_IsDupe[GSI] == false);
 		m_IsDupe[GSI] = true;
+		m_GSIToDupeRepGSI[GSI] = DupeRepGSI;
 		m_DupeRepGSIToMemberGSIs[DupeRepGSI].push_back(GSI);
 		}
 	}
@@ -364,42 +370,22 @@ void Super5::ValidateVecs() const
 		}
 	}
 
+void Super5::InitMemberProjection(TransAln &TA) const
+	{
+	vector<TransAln::FreshRow> Rows;
+	Rows.reserve(m_MemberGSIs.size());
+	for (uint i = 0; i < m_MemberGSIs.size(); ++i)
+		{
+		const uint GSI = m_MemberGSIs[i];
+		const uint MSAIndex = m_GSIToCentroidMSASeqIndex[m_MemberCentroidGSIs[i]];
+		Rows.push_back({&GetGlobalInputSeqByIndex(GSI), MSAIndex, &m_GSIToMemberCentroidPath[GSI]});
+		}
+	TA.InitProjection(*m_CentroidMSA, std::move(Rows));
+	}
+
 void Super5::AlignMembers()
 	{
-	const uint MemberCount = SIZE(m_MemberGSIs);
-	const uint GSICount = GetGSICount();
-	asserta(SIZE(m_MemberCentroidGSIs) == MemberCount);
-	asserta(m_CentroidMSA != 0);
-	const uint CentroidCount = m_CentroidMSA->GetSeqCount();
-	const uint CentroidMSAColCount = m_CentroidMSA->GetColCount();
-
-	vector<uint> MemberIndexToCentroidIndex;
-	asserta(SIZE(m_MemberCentroidGSIs) == MemberCount);
-	asserta(SIZE(m_GSIToCentroidMSASeqIndex) == GSICount);
-	asserta(SIZE(m_GSIToMemberCentroidPath) == GSICount);
-
-	MultiSequence *MemberSeqs = new MultiSequence;
-	asserta(MemberSeqs != 0);
-	vector<string> MemberPaths;
-	for (uint MemberIndex = 0; MemberIndex < MemberCount; ++MemberIndex)
-		{
-		uint MemberGSI = m_MemberGSIs[MemberIndex];
-		Sequence *MemberSeq = (Sequence *) &GetGlobalInputSeqByIndex(MemberGSI);
-		MemberSeqs->AddSequence(MemberSeq, false);
-
-		uint CentroidGSI = m_MemberCentroidGSIs[MemberIndex];
-		asserta(CentroidGSI < GSICount);
-		uint CentroidMSASeqIndex = m_GSIToCentroidMSASeqIndex[CentroidGSI];
-		asserta(CentroidMSASeqIndex < CentroidCount);
-		MemberIndexToCentroidIndex.push_back(CentroidMSASeqIndex);
-
-		const string &Path = m_GSIToMemberCentroidPath[MemberGSI];
-		asserta(!Path.empty());
-		MemberPaths.push_back(Path);
-		}
-
-	m_TA.Init(*m_CentroidMSA, *MemberSeqs,
-	  MemberIndexToCentroidIndex, MemberPaths);
+	InitMemberProjection(m_TA);
 	m_TA.MakeExtendedMSA();
 	asserta(m_TA.m_ExtendedMSA != 0);
 	m_ExtendedMSA = m_TA.m_ExtendedMSA;
@@ -446,20 +432,6 @@ void Super5::AlignDupes()
 	AssertSeqsEqInput(*m_ExtendedMSA);
 	}
 
-void Super5::GetLabelToAlnSeqIndex(const MultiSequence &Aln,
-  map<string, uint> &LabelToAlnSeqIndex) const
-	{
-	LabelToAlnSeqIndex.clear();
-	const uint SeqCount = Aln.GetSeqCount();
-	for (uint i = 0; i < SeqCount; ++i)
-		{
-		const string &Label = Aln.GetLabelStr(i);
-		if (LabelToAlnSeqIndex.find(Label) != LabelToAlnSeqIndex.end())
-			Die("Duplicate label >%s", Label.c_str());
-		LabelToAlnSeqIndex[Label] = i;
-		}
-	}
-
 void Super5::SortMSA(MultiSequence &Aln)
 	{
 	if (opt(input_order))
@@ -471,99 +443,180 @@ void Super5::SortMSA(MultiSequence &Aln)
 		}
 	}
 
-const string &Super5::GetLabel(uint GSI) const
+void Super5::GetOutputGSIs(bool InputOrder, vector<uint> &GSIs) const
 	{
-	const string &Label = m_InputSeqs->GetLabelStr(GSI);
-	return Label;
-	}
-
-void Super5::AppendLabels(uint GSI, vector<string> &Labels) const
-	{
-	const string &Label = GetLabel(GSI);
-	Labels.push_back(Label);
-	asserta(GSI < SIZE(m_DupeRepGSIToMemberGSIs));
-	const vector<uint> &DupeGSIs = m_DupeRepGSIToMemberGSIs[GSI];
-	const uint D = SIZE(DupeGSIs);
-	for (uint d = 0; d < D; ++d)
+	const uint N = m_InputSeqs->GetSeqCount();
+	GSIs.clear();
+	GSIs.reserve(N);
+	if (InputOrder)
+		for (uint i = 0; i < N; ++i) GSIs.push_back(i);
+	else
 		{
-		const string &Label = GetLabel(DupeGSIs[d]);
-		Labels.push_back(Label);
+		auto append = [&](uint Rep)
+			{
+			GSIs.push_back(Rep);
+			const auto &Dupes = m_DupeRepGSIToMemberGSIs[Rep];
+			GSIs.insert(GSIs.end(), Dupes.begin(), Dupes.end());
+			};
+		for (uint Centroid : m_CentroidGSIs)
+			{
+			append(Centroid);
+			for (uint Member : m_CentroidGSIToMemberGSIs[Centroid]) append(Member);
+			}
+		}
+	asserta(GSIs.size() == N);
+	vector<bool> Seen(N, false);
+	for (uint GSI : GSIs)
+		{
+		asserta(GSI < N && !Seen[GSI]);
+		Seen[GSI] = true;
 		}
 	}
 
-void Super5::AppendLabelsFromCentroid(uint CentroidIndex,
-  vector<string> &Labels) const
+void Super5::SortByGSIs(MultiSequence &Aln, bool InputOrder) const
 	{
-	asserta(CentroidIndex < SIZE(m_CentroidGSIs));
-	uint CentroidGSI = m_CentroidGSIs[CentroidIndex];
-	AppendLabels(CentroidGSI, Labels);
-	asserta(CentroidGSI < SIZE(m_CentroidGSIToMemberGSIs));
-	const vector<uint> &MemberGSIs = m_CentroidGSIToMemberGSIs[CentroidGSI];
-	const uint M = SIZE(MemberGSIs);
-	for (uint m = 0; m < M; ++m)
-		AppendLabels(MemberGSIs[m], Labels);
-	}
-
-void Super5::GetLabelsInGuideTreeOrder(vector<string> &Labels) const
-	{
-	Labels.clear();
-	const uint CentroidCount = SIZE(m_CentroidGSIs);
-	for (uint CentroidIndex = 0; CentroidIndex < CentroidCount; ++CentroidIndex)
-		AppendLabelsFromCentroid(CentroidIndex, Labels);
-
-	const uint SeqCount = m_InputSeqs->GetSeqCount();
-	asserta(SIZE(Labels) == SeqCount);
+	const uint N = Aln.GetSeqCount();
+	unordered_map<string, uint> Index;
+	Index.reserve(size_t(N)*2);
+	for (uint i = 0; i < N; ++i)
+		{
+		const string &Label = Aln.GetLabelStr(i);
+		if (!Index.emplace(Label, i).second) Die("Duplicate label >%s", Label.c_str());
+		}
+	vector<uint> GSIs;
+	GetOutputGSIs(InputOrder, GSIs);
+	asserta(GSIs.size() == N);
+	vector<const Sequence *> Sorted(N);
+	vector<bool> Owners(N);
+	for (uint i = 0; i < N; ++i)
+		{
+		const string &Label = m_InputSeqs->GetLabelStr(GSIs[i]);
+		auto p = Index.find(Label);
+		if (p == Index.end()) Die("Super5::SortMSA, missing >%s", Label.c_str());
+		Sorted[i] = Aln.GetSequence(p->second);
+		Owners[i] = Aln.m_Owners[p->second];
+		}
+	Aln.m_Seqs.swap(Sorted);
+	Aln.m_Owners.swap(Owners);
 	}
 
 void Super5::SortMSA_ByGuideTree(MultiSequence &Aln)
 	{
-	const uint SeqCount = m_InputSeqs->GetSeqCount();
-
-	map<string, uint> LabelToMSASeqIndex;
-	GetLabelToAlnSeqIndex(Aln, LabelToMSASeqIndex);
-
-	vector<string> Labels;
-	GetLabelsInGuideTreeOrder(Labels);
-	asserta(SIZE(Labels) == SeqCount);
-
-	vector<const Sequence *> SortedSeqs;
-	for (uint i = 0; i < SeqCount; ++i)
-		{
-		const string &Label = Labels[i];
-		map<string, uint>::const_iterator p =
-		  LabelToMSASeqIndex.find(Label);
-		if (p == LabelToMSASeqIndex.end())
-			Die("Super5::SortMSA_ByGuideTree(), missing >%s", Label.c_str());
-		uint MSASeqIndex = p->second;
-		const Sequence *Seq = Aln.GetSequence(MSASeqIndex);
-		SortedSeqs.push_back(Seq);
-		}
-
-	for (uint i = 0; i < SeqCount; ++i)
-		Aln.m_Seqs[i] = SortedSeqs[i];
+	SortByGSIs(Aln, false);
 	}
 
 void Super5::SortMSA_ByInputOrder(MultiSequence &Aln)
 	{
-	const uint SeqCount = m_InputSeqs->GetSeqCount();
-	map<string, uint> LabelToMSASeqIndex;
-	GetLabelToAlnSeqIndex(Aln, LabelToMSASeqIndex);
+	SortByGSIs(Aln, true);
+	}
 
-	vector<const Sequence *> SortedSeqs;
-	for (uint i = 0; i < SeqCount; ++i)
+void Super5::WriteExtendedMFA(const string &FileName, const vector<uint> &Order, size_t BatchBytes)
+	{
+	asserta(BatchBytes >= 81 && BatchBytes <= 64u*1024*1024);
+	SetCentroidMSAVecs();
+	TransAln TA;
+	InitMemberProjection(TA);
+	vector<uint> Rows = m_GSIToCentroidMSASeqIndex;
+	const uint Centroids = m_CentroidMSA->GetSeqCount();
+	for (uint i = 0; i < m_MemberGSIs.size(); ++i)
+		Rows[m_MemberGSIs[i]] = Centroids+i;
+	auto row = [&](uint GSI)
+		{ return Rows[m_IsDupe[GSI] ? m_GSIToDupeRepGSI[GSI] : GSI]; };
+
+	FILE *f = CreateStdioFile(FileName);
+	const uint Cols = TA.m_ExtendedMSAColCount;
+	const size_t BodyBytes = size_t(Cols) + (size_t(Cols)+79)/80;
+	const uint Threads = GetRequestedThreadCount();
+	vector<size_t> Offsets;
+	std::unique_ptr<char[]> Buffer;
+	size_t Capacity = 0;
+	auto reserve = [&](size_t bytes)
 		{
-		const string &Label = m_InputSeqs->GetLabelStr(i);
-		map<string, uint>::const_iterator p =
-		  LabelToMSASeqIndex.find(Label);
-		if (p == LabelToMSASeqIndex.end())
-			Die("Super5::SortMSA_ByInputOrder(), missing >%s", Label.c_str());
-		uint MSASeqIndex = p->second;
-		const Sequence *Seq = Aln.GetSequence(MSASeqIndex);
-		SortedSeqs.push_back(Seq);
+		if (bytes <= Capacity) return;
+		Buffer.reset();
+		Capacity = min(BatchBytes, max(bytes, 2*Capacity));
+		Buffer.reset(new char[Capacity]);
+		};
+	for (size_t start = 0; Cols && start < Order.size();)
+		{
+		Offsets.assign(1, 0);
+		size_t end = start;
+		while (end < Order.size() && end-start < 4096)
+			{
+			const char *Label = m_InputSeqs->GetLabel(Order[end]);
+			const size_t Bytes = 2 + strlen(Label) + BodyBytes;
+			if (Bytes > BatchBytes-Offsets.back()) break;
+			Offsets.push_back(Offsets.back()+Bytes);
+			++end;
+			}
+		if (end == start)
+			{
+			// Even a single wider-than-budget record is written in bounded slices.
+			const uint GSI = Order[start++];
+			const char *Label = m_InputSeqs->GetLabel(GSI);
+			WriteStdioFile(f, ">", 1);
+			WriteStdioFile64(f, Label, strlen(Label));
+			WriteStdioFile(f, "\n", 1);
+			const uint Slice = uint(BatchBytes/81)*80;
+			for (uint first = 0; first < Cols;)
+				{
+				const uint count = min(Slice, Cols-first);
+				const size_t bytes = count + (size_t(count)+79)/80;
+				reserve(bytes);
+				TA.RenderRow(row(GSI), first, count, Buffer.get(), true);
+				WriteStdioFile(f, Buffer.get(), uint(bytes));
+				first += count;
+				}
+			continue;
+			}
+		reserve(Offsets.back());
+		const int Count = int(end-start);
+#pragma omp parallel for num_threads(Threads) if(Threads > 1 && Count > 1) schedule(static)
+		for (int k = 0; k < Count; ++k)
+			{
+			const uint GSI = Order[start+k];
+			char *dest = Buffer.get()+Offsets[k];
+			const size_t labelSize = Offsets[k+1]-Offsets[k]-BodyBytes-2;
+			*dest++ = '>';
+			memcpy(dest, m_InputSeqs->GetLabel(GSI), labelSize);
+			dest[labelSize] = '\n';
+			TA.RenderRow(row(GSI), 0, Cols, dest+labelSize+1, true);
+			}
+		WriteStdioFile(f, Buffer.get(), uint(Offsets.back()));
+		start = end;
 		}
+	CloseStdioFile(f);
+	}
 
-	for (uint i = 0; i < SeqCount; ++i)
-		Aln.m_Seqs[i] = SortedSeqs[i];
+void Super5::RunAndWrite(MultiSequence &InputSeqs, TREEPERM Perm, const string &OutputPattern,
+  size_t BatchBytes)
+	{
+	RunCentroids(InputSeqs, Perm);
+	vector<uint> Order;
+	const bool InputOrder = opt(input_order);
+	if (!InputOrder) opt(tree_order);
+	GetOutputGSIs(InputOrder, Order);
+	const uint Seed = optset_perturb ? opt(perturb) : 0;
+	auto write = [&](MultiSequence &MSA, TREEPERM p)
+		{
+		m_CentroidMSA = &MSA;
+		string FileName = OutputPattern;
+		if (OutputPattern.find('@') != string::npos)
+			MakeReplicateFileName(OutputPattern, p, Seed, FileName);
+		WriteExtendedMFA(FileName, Order, BatchBytes);
+		MSA.Clear();
+		};
+	if (Perm == TP_All)
+		{
+		write(m_S4.m_FinalMSA_None, TP_None);
+		write(m_S4.m_FinalMSA_ABC, TP_ABC);
+		write(m_S4.m_FinalMSA_ACB, TP_ACB);
+		write(m_S4.m_FinalMSA_BCA, TP_BCA);
+		}
+	else
+		write(m_S4.m_FinalMSA, Perm);
+	m_CentroidMSA = nullptr;
+	vector<string>().swap(m_GSIToMemberCentroidPath);
 	}
 
 void cmd_super5()
@@ -577,8 +630,6 @@ void cmd_super5()
 	string &OutputPattern = opt(output);
 	if (OutputPattern.empty())
 		Die("Must set -output");
-
-	const uint InputSeqCount = GetGlobalMSSeqCount();
 
 	bool Nucleo = false;
 	if (opt(nt))
@@ -607,51 +658,7 @@ void cmd_super5()
 
 	Super5 S5;
 	S5.SetOpts();
-	S5.Run(InputSeqs, Perm);
-	if (Perm == TP_All)
-		{
-		string FileName_None;
-		string FileName_ABC;
-		string FileName_ACB;
-		string FileName_BCA;
-
-		uint PerturbSeed = 0;
-		if (optset_perturb)
-			PerturbSeed = opt(perturb);
-		MakeReplicateFileName(OutputPattern, TP_None, PerturbSeed, FileName_None);
-		MakeReplicateFileName(OutputPattern, TP_ABC, PerturbSeed, FileName_ABC);
-		MakeReplicateFileName(OutputPattern, TP_ACB, PerturbSeed, FileName_ACB);
-		MakeReplicateFileName(OutputPattern, TP_BCA, PerturbSeed, FileName_BCA);
-
-		S5.m_FinalMSA_None.WriteMFA(FileName_None);
-		S5.m_FinalMSA_ABC.WriteMFA(FileName_ABC);
-		S5.m_FinalMSA_ACB.WriteMFA(FileName_ACB);
-		S5.m_FinalMSA_BCA.WriteMFA(FileName_BCA);
-		}
-	else
-		{
-		uint PerturbSeed = 0;
-		if (optset_perturb)
-			PerturbSeed = opt(perturb);
-		
-		string OutputFileName;
-		if (OutputPattern.find('@') == string::npos)
-			OutputFileName = OutputPattern;
-		else
-			MakeReplicateFileName(OutputPattern, Perm, PerturbSeed, OutputFileName);
-
-		S5.m_FinalMSA->WriteMFA(OutputFileName);
-		}
-
-	if (S5.m_FinalMSA != 0)
-		{
-		S5.m_FinalMSA->Clear();
-		S5.m_FinalMSA = 0;
-		}
-	S5.m_FinalMSA_None.Clear();
-	S5.m_FinalMSA_ABC.Clear();
-	S5.m_FinalMSA_ACB.Clear();
-	S5.m_FinalMSA_BCA.Clear();
+	S5.RunAndWrite(InputSeqs, Perm, OutputPattern);
 #if SEQ_TRACE
 	Sequence::AllocReport("final");
 #endif

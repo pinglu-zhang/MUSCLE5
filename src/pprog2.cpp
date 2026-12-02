@@ -1,5 +1,18 @@
 #include "muscle.h"
 #include "pprog.h"
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+static inline uint CaptureMxcsr() { return _mm_getcsr(); }
+static inline void SyncMxcsr(uint ctl)
+	{
+	const uint cur = _mm_getcsr();
+	if ((cur ^ ctl) & 0xffc0u)
+		_mm_setcsr((cur & 0x003fu) | (ctl & 0xffc0u));
+	}
+#else
+static inline uint CaptureMxcsr() { return 0; }
+static inline void SyncMxcsr(uint) {}
+#endif
 
 void ReadStringsFromFile(const string &FileName,
   vector<string> &Strings);
@@ -8,22 +21,22 @@ void PProg::AlignAndJoin(uint Index1, uint Index2)
 	{
 	m_JoinMSAIndexes1.push_back(Index1);
 	m_JoinMSAIndexes2.push_back(Index2);
+	Join(m_JoinIndex, Index1, Index2, nullptr);
+	}
 
+void PProg::Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs)
+	{
 	const MultiSequence &MSA1 = GetMSA(Index1);
 	const MultiSequence &MSA2 = GetMSA(Index2);
 	AssertSameLabels(MSA1);
 	AssertSameLabels(MSA2);
 
-	const string &MSALabel1 = m_MSALabels[Index1];
-	const string &MSALabel2 = m_MSALabels[Index2];
-	string ProgressStr;
-	Ps(ProgressStr, "Join %u / %u", m_JoinIndex+1, m_JoinCount);
-
+	const string ProgressStr = "Join " + std::to_string(j+1) + " / " + std::to_string(m_JoinCount);
 	string Path;
-	AlignMSAsFlat(ProgressStr, MSA1, MSA2, m_TargetPairCount, Path);
-
-	string MSALabel12;
-	Ps(MSALabel12, "Join_%u", m_JoinIndex+1);
+	if (Pairs)
+		AlignMSAsFlat(ProgressStr, MSA1, MSA2, *Pairs, Path);
+	else
+		AlignMSAsFlat(ProgressStr, MSA1, MSA2, m_TargetPairCount, Path);
 
 	MultiSequence *MSA12 = new MultiSequence;
 	AlignMSAsByPath(MSA1, MSA2, Path, *MSA12);
@@ -42,17 +55,85 @@ void PProg::AlignAndJoin(uint Index1, uint Index2)
 		m_MSAs[Index2] = 0;
 		}
 
-	uint NewMSAIndex = m_InputMSACount + m_JoinIndex;
+	uint NewMSAIndex = m_InputMSACount + j;
 	SetMSA(NewMSAIndex, *MSA12);
 	if (optset_savedir)
 		{
 		string Prefix = opt(savedir);
 		Dirize(Prefix);
 		string JoinFileName;
-		Ps(JoinFileName, "%sjoin%u", Prefix.c_str(), m_JoinIndex);
+		Ps(JoinFileName, "%sjoin%u", Prefix.c_str(), j);
 		ProgressLog("Writing join MSA: %s\n", JoinFileName.c_str());
 		MSA12->WriteMFA(JoinFileName);
 		}
+	}
+
+void PProg::RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Indexes2, uint Threads)
+	{
+	vector<uint> SeqCounts(m_NodeCount), Parent(m_NodeCount, UINT_MAX), Pending(m_JoinCount);
+	vector<SampledPairs> Pairs(m_JoinCount);
+	vector<uint> Heavy, Light;
+	auto makeReady = [&](uint j)
+		{
+		(Pairs[j].First.size() >= uint64(Threads)*4 ? Heavy : Light).push_back(j);
+		};
+
+	// Sample in the original join order, before a worker can consume either child.
+	for (uint i = 0; i < m_InputMSACount; ++i)
+		SeqCounts[i] = GetMSA(i).GetSeqCount();
+	for (uint j = 0; j < m_JoinCount; ++j)
+		{
+		const uint a = Indexes1[j], b = Indexes2[j];
+		SeqCounts[m_InputMSACount+j] = SeqCounts[a] + SeqCounts[b];
+		GetPairs(SeqCounts[a], SeqCounts[b], m_TargetPairCount, Pairs[j].First, Pairs[j].Second);
+		Parent[a] = Parent[b] = j;
+		Pending[j] = uint(a >= m_InputMSACount) + uint(b >= m_InputMSACount);
+		if (Pending[j] == 0) makeReady(j);
+		}
+	m_JoinMSAIndexes1.insert(m_JoinMSAIndexes1.end(), Indexes1.begin(), Indexes1.end());
+	m_JoinMSAIndexes2.insert(m_JoinMSAIndexes2.end(), Indexes2.begin(), Indexes2.end());
+	PrepareWorkerScratch();
+
+	auto finish = [&](uint j)
+		{
+		Pairs[j] = SampledPairs();
+		const uint parent = Parent[m_InputMSACount+j];
+		if (parent != UINT_MAX && --Pending[parent] == 0) makeReady(parent);
+		};
+	m_JoinIndex = 0;
+	vector<uint> Batch;
+	while (!Heavy.empty() || !Light.empty())
+		{
+		if (!Heavy.empty() || Light.size() == 1)
+			{
+			auto &Queue = Heavy.empty() ? Light : Heavy;
+			const uint j = Queue.back();
+			Queue.pop_back();
+			Join(j, Indexes1[j], Indexes2[j], &Pairs[j]);
+			finish(j);
+			++m_JoinIndex;
+			}
+		else
+			{
+			Batch.clear();
+			Batch.swap(Light);
+			std::stable_sort(Batch.begin(), Batch.end(), [&](uint a, uint b)
+				{ return Pairs[a].First.size() > Pairs[b].First.size(); });
+			const uint Team = min(Threads, SIZE(Batch));
+			const uint parentMxcsr = CaptureMxcsr();
+#pragma omp parallel for num_threads(Team) schedule(dynamic, 1)
+			for (int k = 0; k < int(Batch.size()); ++k)
+				{
+				SyncMxcsr(parentMxcsr);
+				const uint j = Batch[k];
+				Join(j, Indexes1[j], Indexes2[j], &Pairs[j]);
+				}
+			for (uint j : Batch) finish(j);
+			m_JoinIndex += SIZE(Batch);
+			}
+		ProgressStep(m_JoinIndex-1, m_JoinCount, "Guide tree joins");
+		}
+	asserta(m_JoinIndex == m_JoinCount);
 	}
 
 void PProg::Run2(const vector<uint> &Indexes1,
@@ -66,6 +147,13 @@ void PProg::Run2(const vector<uint> &Indexes1,
 	asserta(SIZE(Indexes2) == m_JoinCount);
 
 	ValidateJoinOrder(Indexes1, Indexes2);
+
+	const uint Threads = GetRequestedThreadCount();
+	if (Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel())
+		{
+		RunWavefront(Indexes1, Indexes2, Threads);
+		return;
+		}
 
 	for (m_JoinIndex = 0; m_JoinIndex < m_JoinCount; ++m_JoinIndex)
 		{
@@ -91,6 +179,11 @@ void cmd_pprog2()
 
 	bool IsNucleo;
 	PP.LoadMSAs(MSAFileNames, IsNucleo);
+	MultiSequence Ungapped;
+	for (uint i = 0; i < MSACount; ++i)
+		for (const Sequence *Seq : PP.GetMSA(i).m_Seqs)
+			Ungapped.AddSequence(Seq->CopyDeleteGaps(), true);
+	SetGlobalInputMS(Ungapped);
 	SetAlpha(IsNucleo ? ALPHA_Nucleo : ALPHA_Amino);
 	InitProbcons();
 
