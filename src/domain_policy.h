@@ -58,9 +58,12 @@ struct AlnSpanStats
 
 	bool HasExtraDomain(uint lx, uint ly) const
 		{
-		const uint uHi = std::max(lx, ly) - LongerSpan(lx, ly);
-		const uint uLo = std::min(lx, ly) - ShorterSpan(lx, ly);
-		return uHi > uLo && (uHi - uLo) >= std::max(45u, std::min(lx, ly)/3);
+		const uint lX = xLo, rX = lx - 1 - xHi;
+		const uint lY = yLo, rY = ly - 1 - yHi;
+		const uint overX = std::max(lX > lY ? lX - lY : 0u, rX > rY ? rY - rX : 0u);
+		const uint overY = std::max(lY > lX ? lY - lX : 0u, rY > rX ? rY - rX : 0u);
+		const uint ext = lx >= ly ? overX : overY;
+		return ext >= std::max(55u, std::min(lx, ly)*2/5);
 		}
 	};
 
@@ -254,6 +257,13 @@ struct DomainLengthPolicy
 		return val;
 		}
 
+	bool HasExtraDomain(std::uint32_t lx, std::uint32_t ly, const AlnSpanStats &span) const
+		{
+		return IsActive() && span.hasMatch &&
+		  ExceedsRatioStrict(std::max(lx, ly), m_MedLen, 27, 20) &&
+		  span.HasExtraDomain(lx, ly);
+		}
+
 	float RescalePairEAWithSpan(float ea, std::uint32_t lx, std::uint32_t ly, const AlnSpanStats *span) const
 		{
 		ea = RescalePairEA(ea, lx, ly);
@@ -267,7 +277,7 @@ struct DomainLengthPolicy
 			if (opposing >= 45)
 				ea *= float(overlap) / float(std::uint64_t(lx) + ly - overlap);
 			}
-		if (IsActive() && !IsCrossDomainPair(lx, ly) && span->HasExtraDomain(lx, ly))
+		if (!IsCrossDomainPair(lx, ly) && HasExtraDomain(lx, ly, *span))
 			ea *= float(span->LongerSpan(lx, ly)) / float(hi);
 		return std::min(1.0f, ea);
 		}

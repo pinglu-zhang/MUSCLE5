@@ -7,7 +7,7 @@
 +#include "cuda_clustering.h"
  #include "hmmsimd.h"
  #include <queue>
-@@ -229,4 +231,6 @@
+@@ -252,4 +254,6 @@
  	m_SeqIndexToCentroidIndex.clear();
  	m_SeqIndexToCentroidIndex.resize(InputSeqCount, UINT_MAX);
 +	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunEACluster(*this, MinEA))

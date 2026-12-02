@@ -7,13 +7,14 @@ void ComposePWPaths(const string &PathAB, const string &PathBC, uint LA, uint LC
 
 class UClust
 	{
-	const uint MAX_REJECTS = 8;
-	void ClusterShard(const vector<uint> &Queries, const vector<uint> &CoreRank,
+	static constexpr uint MAX_REJECTS = 8;
+	void ClusterShard(const vector<uint> &Queries, const vector<uint> &BandRank, uint MinBand,
 	  uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr);
 
 public:
 	MultiSequence *m_InputSeqs = 0;
 	float m_MinEA = 0.99f;
+	bool m_MillionScale = false;
 	DomainLengthPolicy m_DomainPolicy;
 	USorter m_US;
 	

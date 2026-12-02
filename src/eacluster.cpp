@@ -5,6 +5,7 @@
 #include "hmmsimd.h"
 #include <queue>
 #include <memory>
+#include "hmmbatchavx2.h"
 
 void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
 	{
@@ -151,7 +152,8 @@ class EAClusterQueryBatch
 			RankLargeScaleQueries(SeqIndex, SeqIndex == First);
 		// The batch already supplies query-level parallelism. Bound speculative
 		// work per prefix even when a large server requests hundreds of threads.
-		const uint trialLimit = EC.m_LargeScale ? min(8u, ThreadCount) : ThreadCount;
+		const bool batchHmm = BatchHmmEnabled(EC.m_LargeScale);
+		const uint trialLimit = batchHmm ? 8u : (EC.m_LargeScale ? min(8u, ThreadCount) : ThreadCount);
 		vector<Task> Tasks;
 		for (uint i = SeqIndex; i < End; ++i)
 			{
@@ -170,16 +172,37 @@ class EAClusterQueryBatch
 				}
 			}
 		if (Tasks.empty()) return;
-#pragma omp parallel for num_threads(ThreadCount) if(Tasks.size() > 1) schedule(dynamic, 1)
-		for (int i = 0; i < (int) Tasks.size(); ++i)
+#if MUSCLE_HMM_SIMD && defined(__AVX2__)
+		if (batchHmm && Tasks.size() >= 8)
 			{
-			Task &T = Tasks[i];
-			ClusteringHmmScratch *Scratch = nullptr;
-#if MUSCLE_HMM_SIMD
-			Scratch = &WorkerScratch[omp_get_thread_num()];
+			vector<BatchHmmTask> pairs;
+			pairs.reserve(Tasks.size());
+			for (size_t i = 0; i < Tasks.size(); ++i)
+				{
+				const Task &t = Tasks[i];
+				pairs.push_back({&GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(t.SeqIndex)),
+				  &GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(t.Target)), i});
+				}
+			ScoreBatchHmmTasks<true>(pairs.data(), pairs.size(), ThreadCount,
+			  [&](size_t i, float ea, uint lx, uint ly, const AlnSpanStats &span)
+				{ Tasks[i].EA = EC.m_DomainPolicy.RescalePairEAWithSpan(ea, lx, ly, &span); });
+			}
+		else
 #endif
-			T.EA = EC.AlignSeqPair(EC.m_InputSeqs->GetLabelStr(T.SeqIndex),
-			  EC.m_InputSeqs->GetLabelStr(T.Target),Scratch);
+			{
+			const uint parentMxcsr = CaptureMxcsr();
+#pragma omp parallel for num_threads(ThreadCount) if(Tasks.size() > 1) schedule(dynamic, 1)
+			for (int i = 0; i < (int) Tasks.size(); ++i)
+				{
+				if (batchHmm) SyncMxcsr(parentMxcsr);
+				Task &T = Tasks[i];
+				ClusteringHmmScratch *Scratch = nullptr;
+#if MUSCLE_HMM_SIMD
+				Scratch = &WorkerScratch[omp_get_thread_num()];
+#endif
+				T.EA = EC.AlignSeqPair(EC.m_InputSeqs->GetLabelStr(T.SeqIndex),
+				  EC.m_InputSeqs->GetLabelStr(T.Target),Scratch);
+				}
 			}
 		for (const Task &T : Tasks)
 			Queries[T.SeqIndex-First].Scores.emplace(T.Target,T.EA);
@@ -233,7 +256,7 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 	uint MemberCount = 0;
 	const uint Threads = GetRequestedThreadCount();
 	std::unique_ptr<EAClusterQueryBatch> Batch;
-	if (Threads >= 2 && InputSeqCount >= 16 && !Mega::m_Loaded &&
+	if ((Threads >= 2 || BatchHmmEnabled(m_LargeScale)) && InputSeqCount >= 16 && !Mega::m_Loaded &&
 	  (InputSeqs.GetMaxSeqLength() > 1024 || (m_LargeScale && InputSeqCount >= 128)))
 		Batch.reset(new EAClusterQueryBatch(*this,MinEA,Threads));
 	for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)

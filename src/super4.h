@@ -57,7 +57,8 @@ public:
 	void SetOpts();
 	void ClearTreesAndMSAs();
 	void CoarseAlign();
-	void CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, float OrphanMinEA);
+	void CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, float OrphanMinEA,
+	  uint MaxTargetSize = UINT_MAX);
 	void InitPP();
 	void Run(MultiSequence &InputSeqs, TREEPERM TreePerm);
 	uint GetInputSeqCount() const { return m_InputSeqs->GetSeqCount(); }

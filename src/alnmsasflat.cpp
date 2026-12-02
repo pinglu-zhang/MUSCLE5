@@ -175,9 +175,11 @@ float PProg::AlignMSAsFlat(const string &ProgressStr,
 	}
 
 float PProg::AlignMSAsFlat(const string &ProgressStr,
-  const MultiSequence &MSA1, const MultiSequence &MSA2, const SampledPairs &Pairs, string &Path)
+  const MultiSequence &MSA1, const MultiSequence &MSA2, const SampledPairs &InPairs, string &Path)
 	{
 	asserta(MSA1.IsAligned() && MSA2.IsAligned());
+	SampledPairs Augmented;
+	const SampledPairs &Pairs = AugmentMultiDomainPairs(MSA1, MSA2, InPairs, Augmented);
 	const uint ColCount1 = MSA1.GetColCount();
 	const uint ColCount2 = MSA2.GetColCount();
 	const auto &SeqIndexes1 = Pairs.First;

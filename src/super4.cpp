@@ -7,6 +7,7 @@
 #include "pprog.h"
 #include "treeperm.h"
 #include "hmmrolling.h"
+#include "hmmbatchavx2.h"
 #include <algorithm>
 
 void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
@@ -211,7 +212,7 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	AssertSameSeqsVec(InputMFA, SplitMFAs);
 	}
 
-void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, float OrphanMinEA)
+void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, float OrphanMinEA, uint MaxTargetSize)
 	{
 	const uint K = SIZE(MFAs);
 	if (K < 2)
@@ -302,7 +303,7 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 				continue;
 			if (RootHits[t] == 0 && K > kCoalesceRequireKmerHitMinClusters)
 				continue;
-			if (CurSize[t] + CurSize[o] > m_MaxClusterSize)
+			if (CurSize[t] + CurSize[o] > min(m_MaxClusterSize, MaxTargetSize))
 				continue;
 			const uint LT = RepLen[t];
 			if (!DomainLengthPolicy::AllowSubfamilyCoalesce(LO, LT) ||
@@ -328,6 +329,24 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 		const int NC = (int) SIZE(Cands);
 		vector<float> Scores(NC, 0.0f);
 		const Sequence &X = m_LargeScale ? *MFAs[o]->GetSequence(0) : GetGlobalInputSeqByLabel(MFAs[o]->GetLabelStr(0));
+		auto save = [&](size_t i, float ea, uint lx, uint ly, const AlnSpanStats &span)
+			{
+			Scores[i] = m_DomainPolicy.RescalePairEAWithSpan(ea, lx, ly, &span);
+			// These members enter one all-pairs MSA. Exclude known partial overlaps.
+			if (span.hasMatch && (span.OpposingOverhang(lx, ly) >= 35 ||
+			  m_DomainPolicy.HasExtraDomain(lx, ly, span)))
+				Scores[i] = -1.0f;
+			};
+#if MUSCLE_HMM_SIMD && defined(__AVX2__)
+		if (BatchHmmEnabled(m_LargeScale) && NC >= 8)
+			{
+			BatchHmmTask tasks[kCoalesceMaxPairTrials];
+			for (int i = 0; i < NC; ++i)
+				tasks[i] = {&X, MFAs[Cands[i]]->GetSequence(0), size_t(i)};
+			ScoreBatchHmmTasks<true>(tasks, NC, ThreadCount, save);
+			}
+		else
+#endif
 #pragma omp parallel for num_threads(min(ThreadCount, (uint) NC)) if(NC > 1) schedule(static)
 		for (int i = 0; i < NC; ++i)
 			{
@@ -340,13 +359,7 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 			Scores[i] = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LO,LT), nullptr,
 			  m_LargeScale ? &Span : nullptr);
 			if (m_LargeScale)
-				{
-				Scores[i] = m_DomainPolicy.RescalePairEAWithSpan(Scores[i], LO, LT, &Span);
-				// These members enter one all-pairs MSA. A known partial overlap cannot join it.
-				if (Span.hasMatch && (Span.OpposingOverhang(LO, LT) >= 35 ||
-				  (m_DomainPolicy.IsActive() && Span.HasExtraDomain(LO, LT))))
-					Scores[i] = -1.0f;
-				}
+				save(i, Scores[i], LO, LT, Span);
 			}
 
 		uint BestT = UINT_MAX;
@@ -458,7 +471,7 @@ void Super4::ClusterInput()
 
 	if (m_MillionScale && m_SuperfamMode && !optset_super4_minea1 && !optset_super4_minea2 &&
 	  m_ClusterMFAs.size() >= 512)
-		CoalesceVecMFAs(m_ClusterMFAs, kCoalesceMaxShardSeqs, 0.50f);
+		CoalesceVecMFAs(m_ClusterMFAs, kCoalesceMaxShardSeqs, 0.50f, 64);
 	ClusterCount = SIZE(m_ClusterMFAs);
 	ProgressLog("%u clusters pass 2\n", ClusterCount);
 
@@ -561,8 +574,9 @@ void Super4::AlignClusters()
 		{
 		const uint n = uniques[c];
 		// Division keeps the outlier test exact without overflowing 4*pairs.
-		const bool outer = bigCount >= 8 ? (n < 32 || pairs[c] <= totalPairs/4) :
-		  (n < 32 && pairs[c] < maxOuterPairs);
+		const uint maxOuterSeqs = m_LargeScale ? 96u : UINT_MAX;
+		const bool outer = n <= maxOuterSeqs && (bigCount >= 8 ? (n < 32 || pairs[c] <= totalPairs/4) :
+		  (n < 32 && pairs[c] < maxOuterPairs));
 		if (n > 1 && outer)
 			{
 			small.push_back(c);
@@ -680,6 +694,8 @@ void Super4::InitPP()
 
 	m_PP.m_TargetPairCount = m_TargetPairCount;
 	m_PP.m_ScaleSpinePairs = m_MillionScale && !optset_paircount;
+	m_PP.m_LargeScale = m_LargeScale;
+	m_PP.m_DomainPolicy = m_DomainPolicy;
 	m_PP.SetMSAs(MSAs, m_ClusterLabels);
 	}
 
@@ -784,6 +800,26 @@ void Super4::MakeSparseGuideTree()
 	GetSparseConsensusEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
 	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), m_ConsensusSeqs.GetSeqCount());
 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+#if MUSCLE_HMM_SIMD && defined(__AVX2__)
+	if (BatchHmmEnabled(m_LargeScale))
+		{
+		vector<BatchHmmTask> tasks;
+		tasks.reserve(Edges.size());
+		for (size_t i = 0; i < Edges.size(); ++i)
+			{
+			const auto &edge = Edges[i];
+			const Sequence *x = m_ConsensusSeqs.GetSequence(edge.Lo), *y = m_ConsensusSeqs.GetSequence(edge.Hi);
+			if (x->GetLength() && y->GetLength()) tasks.push_back({x,y,i});
+			}
+		ScoreBatchHmmTasks<true>(tasks.data(), tasks.size(), Threads,
+		  [&](size_t i, float ea, uint lx, uint ly, const AlnSpanStats &span)
+			{
+			ea = m_DomainPolicy.RescalePairEAWithSpan(ea, lx, ly, &span);
+			Edges[i].Dist = max(0.0f, min(1.0f, 1.0f-ea));
+			});
+		}
+	else
+#endif
 #pragma omp parallel num_threads(Threads)
 		{
 		SyncMxcsr(ParentMxcsr);

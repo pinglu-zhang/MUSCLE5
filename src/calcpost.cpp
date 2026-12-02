@@ -114,7 +114,7 @@ void ClusteringHmmScratch::Trim()
 	}
 
 float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint LY, bool guarded,
-  float MinEA, string *Path, MySparseMx *SparseOut, AlnSpanStats *SpanOut)
+  float MinEA, string *Path, MySparseMx *SparseOut, AlnSpanStats *SpanOut, bool deferSmallTrace)
 	{
 	if (SpanOut) *SpanOut = {};
 	const size_t Width = size_t(LY)+1;
@@ -158,7 +158,7 @@ float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint 
 	if (SpanOut) SpanOut->FromPost(Floats,LX,LY);
 	if (SparseOut) SparseOut->FromPost(Floats,LX,LY);
 	float *Rows = Floats+Cells;
-	if (Path && Cells <= 256u*256u)
+	if (Path && Cells <= 256u*256u && !deferSmallTrace)
 		{
 		if (!ReserveScratch(TB,TBCapacity,Cells)) return RetryScore;
 		const float EA = CalcAlnFlat(Floats,LX,LY,Rows,TB,*Path)/min(LX,LY);

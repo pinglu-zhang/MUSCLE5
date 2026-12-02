@@ -25,6 +25,10 @@ public:
 	uint m_NodeCount = 0;
 	uint m_TargetPairCount = DEFAULT_TARGET_PAIR_COUNT;
 	bool m_ScaleSpinePairs = false;
+	bool m_LargeScale = false;
+	DomainLengthPolicy m_DomainPolicy;
+	const SampledPairs &AugmentMultiDomainPairs(const MultiSequence &MSA1, const MultiSequence &MSA2,
+	  const SampledPairs &In, SampledPairs &Scratch) const;
 	uint EffectiveTargetPairs(uint N1, uint N2) const;
 	uint m_MaxCoarseSeqs = DEFAULT_MAX_COARSE_SEQS;
 

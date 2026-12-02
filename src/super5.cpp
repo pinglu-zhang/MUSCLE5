@@ -91,6 +91,7 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	const bool MillionScaleMode = LargeScaleMode && UniqueCount >= MillionScaleMinSeqs;
 	m_S4.m_LargeScale = LargeScaleMode;
 	m_S4.m_MillionScale = MillionScaleMode;
+	m_U.m_MillionScale = MillionScaleMode;
 	if (LargeScaleMode)
 		ClusterLargeScale();
 	else

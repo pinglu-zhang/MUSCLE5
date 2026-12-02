@@ -75,8 +75,86 @@ float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
 			  &ThreadWorkspace<ClusteringHmmScratch>();
 #endif
 		EAs[PairIndex] = CalcProfileEA(X,Y,*SparsePost,Scratch);
+		if (m_LargeScale && m_DomainPolicy.IsActive() &&
+		  m_DomainPolicy.IsCrossDomainPair(X.GetLength(), Y.GetLength()) &&
+		  SparsePost->m_LX > 0 && SparsePost->m_Offsets != 0)
+			{
+			uint out = 0;
+			for (uint i = 0; i < SparsePost->m_LX; ++i)
+				{
+				const uint start = SparsePost->m_Offsets[i];
+				const uint end = SparsePost->m_Offsets[i+1];
+				SparsePost->m_Offsets[i] = out;
+				for (uint k = start; k < end; ++k)
+					{
+					const float p = SparsePost->GetProb_Offset(k);
+					if (p >= 0.08f)
+						{
+						if (out != k)
+							{
+							SparsePost->SetProb_Offset(out, p);
+							SparsePost->SetCol_Offset(out, SparsePost->GetCol_Offset(k));
+							}
+						++out;
+						}
+					}
+				}
+			SparsePost->m_Offsets[SparsePost->m_LX] = out;
+			SparsePost->m_VecSize = out;
+			}
 		SparsePosts[PairIndex] = SparsePost;
 		}
 	for (float EA : EAs) SumEA += EA;
 	return SumEA/PairCount;
+	}
+
+const PProg::SampledPairs &PProg::AugmentMultiDomainPairs(const MultiSequence &MSA1,
+  const MultiSequence &MSA2, const SampledPairs &In, SampledPairs &Scratch) const
+	{
+	if (!m_LargeScale || !m_DomainPolicy.IsActive())
+		return In;
+	const uint N1 = MSA1.GetSeqCount(), N2 = MSA2.GetSeqCount();
+	const uint Target = EffectiveTargetPairs(N1, N2);
+	if (Target == UINT_MAX || uint64(N1)*N2 < uint64(Target)*3/2)
+		return In;
+	auto pickLong = [&](const MultiSequence &MSA, vector<uint> &Out)
+		{
+		const uint n = MSA.GetSeqCount(), med = m_DomainPolicy.MedLen();
+		vector<pair<uint, uint>> cand;
+		for (uint r = 0; r < n; ++r)
+			{
+			const uint L = GetSeqLengthByGSI(GetSeqGSI(*MSA.GetSequence(r)));
+			if (ExceedsRatioStrict(L, med, 5, 4))
+				cand.push_back({L, r});
+			}
+		if (cand.empty()) return;
+		const size_t keep = min(size_t(8), cand.size());
+		std::partial_sort(cand.begin(), cand.begin() + keep, cand.end(),
+		  [](const pair<uint, uint> &a, const pair<uint, uint> &b)
+			{ return a.first != b.first ? a.first > b.first : a.second < b.second; });
+		Out.reserve(keep);
+		for (size_t i = 0; i < keep; ++i) Out.push_back(cand[i].second);
+		std::sort(Out.begin(), Out.end());
+		};
+	vector<uint> Long1, Long2;
+	pickLong(MSA1, Long1);
+	if (Long1.empty()) return In;
+	pickLong(MSA2, Long2);
+	if (Long2.empty()) return In;
+
+	Scratch = In;
+	for (uint r1 : Long1)
+		for (uint r2 : Long2)
+			{
+			bool found = false;
+			for (size_t k = 0; k < In.First.size(); ++k)
+				if (In.First[k] == r1 && In.Second[k] == r2)
+					{ found = true; break; }
+			if (!found)
+				{
+				Scratch.First.push_back(r1);
+				Scratch.Second.push_back(r2);
+				}
+			}
+	return Scratch;
 	}

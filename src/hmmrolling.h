@@ -60,7 +60,8 @@ class ClusteringHmmScratch
 	alnrow::SparsePostBuf SparseBuf;
 	vector<char> CompactTB;
 	float Compute(const byte *X, uint LX, const byte *Y, uint LY, bool guarded,
-	  float MinEA, string *Path, MySparseMx *SparseOut, AlnSpanStats *SpanOut = nullptr);
+	  float MinEA, string *Path, MySparseMx *SparseOut, AlnSpanStats *SpanOut = nullptr,
+	  bool deferSmallTrace = false);
 public:
 	ClusteringHmmScratch() = default;
 	ClusteringHmmScratch(const ClusteringHmmScratch &) = delete;
@@ -72,8 +73,9 @@ public:
 	  AlnSpanStats *SpanOut = nullptr)
 		{ return Compute(X,LX,Y,LY,guarded,MinEA,Path,nullptr,SpanOut); }
 	float Score(const Sequence &X, const Sequence &Y, bool guarded, float MinEA, string *Path,
-	  AlnSpanStats *SpanOut = nullptr)
-		{ return Score(X.GetBytePtr(),X.GetLength(),Y.GetBytePtr(),Y.GetLength(),guarded,MinEA,Path,SpanOut); }
+	  AlnSpanStats *SpanOut = nullptr, bool deferSmallTrace = false)
+		{ return Compute(X.GetBytePtr(),X.GetLength(),Y.GetBytePtr(),Y.GetLength(),guarded,
+		  MinEA,Path,nullptr,SpanOut,deferSmallTrace); }
 	float ScoreAndSparse(const byte *X, uint LX, const byte *Y, uint LY, bool guarded, MySparseMx &Out)
 		{ return Compute(X,LX,Y,LY,guarded,0,nullptr,&Out); }
 	float ScoreAndSparse(const Sequence &X, const Sequence &Y, bool guarded, MySparseMx &Out)

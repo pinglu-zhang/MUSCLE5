@@ -68,6 +68,35 @@ static inline __m128 HMMLogAdd4(__m128 X, __m128 Y)
 	return _mm_blendv_ps(Value, High, KeepHigh);
 	}
 
+#ifdef __AVX2__
+namespace hmm_simd {
+using V = __m256;
+inline V splat(float x) { return _mm256_set1_ps(x); }
+inline V rounded(V x) { asm("" : "+x"(x)); return x; }
+
+inline V logadd(V x, V y)
+	{
+	V hi = _mm256_max_ps(y,x), lo = _mm256_min_ps(x,y);
+	V delta = rounded(hi-lo);
+	// LOG_ZERO is -2e20f. A finite live partner is separated from it by
+	// more than the cutoff. With two sentinels, adding the d=0 correction
+	// rounds back to LOG_ZERO in binary32.
+	V skip = _mm256_cmp_ps(delta,splat(LOG_UNDERFLOW_THRESHOLD),_CMP_GE_OQ);
+	V d = _mm256_min_ps(delta,splat(LOG_UNDERFLOW_THRESHOLD));
+	auto gt = [d](float edge) { return _mm256_castps_si256(_mm256_cmp_ps(d,splat(edge),_CMP_GT_OQ)); };
+	// The low two bits of 0, -1, -2, -3 select slots 0, 3, 2, 1.
+	__m256i idx = _mm256_add_epi32(gt(1),_mm256_add_epi32(gt(2.5f),gt(4.5f)));
+	auto coeff = [idx](float a,float b,float c,float e) {
+		return _mm256_permutevar_ps(_mm256_setr_ps(a,e,c,b,a,e,c,b),idx); };
+	V p = coeff(-0.009350833524763f,-0.014532321752540f,-0.004605031767994f,-0.000458661602210f);
+	p = _mm256_fmadd_ps(p,d,coeff(0.130659527668286f,0.139942324101744f,0.063427417320019f,0.009695946122598f));
+	p = _mm256_fmadd_ps(p,d,coeff(0.498799810682272f,0.495635523139337f,0.695956496475118f,0.930734667215156f));
+	p = _mm256_fmadd_ps(p,d,coeff(0.693203116424741f,0.692140569840976f,0.514272634594009f,0.168037164329057f));
+	return _mm256_blendv_ps(p+lo,hi,skip);
+	}
+} // namespace hmm_simd
+#endif
+
 #else
 #define MUSCLE_HMM_SIMD 0
 #endif
