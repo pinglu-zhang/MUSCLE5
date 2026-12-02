@@ -29,6 +29,7 @@ class Sequence
 	{
 public:
 	string m_Label;
+	uint m_GSI = UINT_MAX;
 	vector<char> m_CharVec;
 
 private:
@@ -81,6 +82,7 @@ public:
 	void OverwriteLabel(const string &Label)
 		{
 		m_Label = Label;
+		m_GSI = UINT_MAX;
 		}
 
 	uint GetLength() const

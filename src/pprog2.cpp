@@ -16,8 +16,16 @@ void PProg::Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs)
 	{
 	const MultiSequence &MSA1 = GetMSA(Index1);
 	const MultiSequence &MSA2 = GetMSA(Index2);
-	AssertSameLabels(MSA1);
-	AssertSameLabels(MSA2);
+#if DEBUG
+	const bool Verify = true;
+#else
+	const bool Verify = j + 1 == m_JoinCount;
+#endif
+	if (Verify)
+		{
+		AssertSameLabels(MSA1);
+		AssertSameLabels(MSA2);
+		}
 
 	const string ProgressStr = "Join " + std::to_string(j+1) + " / " + std::to_string(m_JoinCount);
 	string Path;
@@ -27,11 +35,20 @@ void PProg::Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs)
 		AlignMSAsFlat(ProgressStr, MSA1, MSA2, EffectiveTargetPairs(MSA1.GetSeqCount(), MSA2.GetSeqCount()), Path);
 
 	MultiSequence *MSA12 = new MultiSequence;
-	AlignMSAsByPath(MSA1, MSA2, Path, *MSA12);
-	AssertSeqsEq(MSA1, *MSA12);
-	AssertSeqsEq(MSA2, *MSA12);
-	AssertSameSeqsJoin(MSA1, MSA2, *MSA12);
-	AssertSameLabels(*MSA12);
+	auto owners = [&](uint index) -> vector<bool> *
+		{
+		if (index < m_InputMSACount || optset_savedir) return nullptr;
+		return &const_cast<MultiSequence *>(m_MSAs[index])->m_Owners;
+		};
+	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
+	asserta(MSA12->GetSeqCount() == MSA1.GetSeqCount() + MSA2.GetSeqCount());
+	if (Verify)
+		{
+		AssertSeqsEq(MSA1, *MSA12);
+		AssertSeqsEq(MSA2, *MSA12);
+		AssertSameSeqsJoin(MSA1, MSA2, *MSA12);
+		AssertSameLabels(*MSA12);
+		}
 	if (Index1 >= m_InputMSACount)
 		{
 		delete &MSA1;

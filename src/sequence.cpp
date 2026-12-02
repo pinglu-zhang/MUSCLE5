@@ -34,6 +34,7 @@ void Sequence::_DeleteSequence(const Sequence *Seq)
 
 bool Sequence::FromFileBuffer(FileBuffer& infile, bool stripGaps)
 	{
+	m_GSI = UINT_MAX;
 	if (infile.eof())
 		return false;
 
@@ -104,8 +105,7 @@ Sequence* Sequence::Clone() const
 
 	ret->m_Label = m_Label;
 	ret->m_CharVec = m_CharVec;
-	//ret->m_GSI = m_GSI;
-	//ret->m_SMI = m_SMI;
+	ret->m_GSI = m_GSI;
 
 	return ret;
 	}
@@ -115,8 +115,7 @@ Sequence* Sequence::AddGapsPath(const string &Path, char id) const
 	Sequence* ret = NewSequence();
 	assert(ret);
 
-	//ret->m_GSI = m_GSI;
-	//ret->m_SMI = m_SMI;
+	ret->m_GSI = m_GSI;
 
 	ret->m_Label = m_Label;
 	ret->m_CharVec.resize(Path.size());
@@ -175,6 +174,7 @@ Sequence *Sequence::CopyDeleteGaps() const
 	asserta(ret);
 
 	ret->m_Label = m_Label;
+	ret->m_GSI = m_GSI;
 	ret->m_CharVec.clear();
 	int L = GetLength();
 	for (int i = 0; i < L; ++i)
@@ -189,6 +189,7 @@ Sequence *Sequence::CopyDeleteGaps() const
 void Sequence::FromString(const string &Label, const string &Seq)
 	{
 	m_Label = Label;
+	m_GSI = UINT_MAX;
 	m_CharVec.clear();
 	int L = (int) SIZE(Seq);
 	for (int i = 0; i < L; ++i)

@@ -43,6 +43,7 @@ MultiSequence* MultiSequence::Project(const set<int>& SeqIndexes)
 		const Sequence *s=GetSequence(i);
 		Sequence *row=NewSequence();
 		row->m_Label=s->m_Label;
+		row->m_GSI=s->m_GSI;
 		row->m_CharVec.resize(kept);
 		uint at=0;
 		for (const auto &span : spans)

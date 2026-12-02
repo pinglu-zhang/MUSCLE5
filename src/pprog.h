@@ -87,6 +87,10 @@ public:
 	void WriteGuideTree(const string &FileName) const;
 	};
 
+// Pass ownership flags only for an intermediate child that will be consumed by this join.
+void MoveOrAlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
+  const string &Path, MultiSequence &MSA12, vector<bool> *Owners1, vector<bool> *Owners2);
+
 void MakeGuideTreeFromJoinOrder(
   const vector<uint> &Indexes1, const vector<uint> &Indexes2,
   const unordered_map<string, uint> &LabelToIndex, Tree &GuideTree);

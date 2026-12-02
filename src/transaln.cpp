@@ -642,7 +642,9 @@ void TransAln::RenderRow(uint RowIndex, uint FirstCol, uint ColCount, char *Dest
 Sequence *TransAln::ExtendFreshSeq(uint FreshIndex) const
 	{
 	Sequence *Seq = Sequence::NewSequence();
-	Seq->m_Label = GetFreshLabel(FreshIndex);
+	const Sequence &FreshSeq = GetFreshSeq(FreshIndex);
+	Seq->m_Label = FreshSeq.m_Label;
+	Seq->m_GSI = FreshSeq.m_GSI;
 	Seq->m_CharVec.resize(m_ExtendedMSAColCount);
 	RenderRow(GetMSACount()+FreshIndex, 0, m_ExtendedMSAColCount, Seq->m_CharVec.data(), false);
 	return Seq;
@@ -651,7 +653,9 @@ Sequence *TransAln::ExtendFreshSeq(uint FreshIndex) const
 Sequence *TransAln::ExtendMSASeq(uint MSAIndex) const
 	{
 	Sequence *Seq = Sequence::NewSequence();
-	Seq->m_Label = GetMSALabel(MSAIndex);
+	const Sequence &MSASeq = GetMSASeq(MSAIndex);
+	Seq->m_Label = MSASeq.m_Label;
+	Seq->m_GSI = MSASeq.m_GSI;
 	Seq->m_CharVec.resize(m_ExtendedMSAColCount);
 	RenderRow(MSAIndex, 0, m_ExtendedMSAColCount, Seq->m_CharVec.data(), false);
 	return Seq;

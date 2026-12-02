@@ -71,6 +71,7 @@ const Sequence &GetGlobalInputSeqByIndex(uint GSI);
 const Sequence &GetGlobalInputSeqByLabel(const string &Label);
 const byte *GetGlobalByteSeqByLabel(const string &Label);
 uint GetGSIByLabel(const string &Label);
+uint GetSeqGSI(const Sequence &Seq);
 void GetLabelByGSI(uint GSI, string &Label);
 void CharVecToStr(const vector<char> &Vec, string &Str);
 void LogAln(const Sequence &X, const Sequence &Y, const string &PathXY);
@@ -131,7 +132,8 @@ void CalcPosteriorFlat3(const MultiSequence &MSA1,
   const vector<MySparseMx *> &SparseMxs,
   float *Flat);
 float AlignPairFlat(const string &Label1, const string &Label2, string &Path);
-float AlignPairFlat_SparsePost(const string &Label1, const string &Label2, string &Path, MySparseMx *SparsePost);
+float AlignPairFlat_SparsePost(const string &Label1, const string &Label2, string &Path, MySparseMx *SparsePost,
+  AlnSpanStats *SpanOut = nullptr);
 //float AlignPairFlat_mega(const Mega * M, string &Path, uint index_X, uint index_Y);
 //float AlignPairFlat_mega_SparsePost(const Mega * M,string &Path, MySparseMx *SparsePost, uint index_X, uint index_Y);
 
@@ -172,6 +174,7 @@ uint GetOverlap(uint Lo1, uint Hi1, uint Lo2, uint Hi2);
 void ShowSeqStats(const MultiSequence &InputSeqs);
 void CheckMegaOpts(bool Nucleo);
 uint GetGSIByLabel(const string &Label);
+uint GetSeqGSI(const Sequence &Seq);
 void GetLabelByGSI(uint GSI, string &Label);
 uint GetSeqLengthByGSI(uint GSI);
 uint GetSeqLengthByGlobalLabel(const string &Label);

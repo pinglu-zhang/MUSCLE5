@@ -26,4 +26,7 @@ public:
 	  vector<uint> &GlobalRepSeqIndexes) const;
 	void GetRepLabelToDupeLabels(
 	  unordered_map<string, vector<string> > &RepLabelToDupeLabels) const;
+
+private:
+	uint FindRep(uint SeqIndex, const vector<uint> &Row, const vector<uint64> &rawHashes) const;
 	};

@@ -11,6 +11,14 @@
 #include "hmmdiagonal.h"
 #endif
 
+void AlnSpanStats::FromPost(const float *post, uint lx, uint ly)
+	{
+	*this = {};
+	for (uint i = 0; i < lx; ++i, post += ly)
+		for (uint j = 0; j < ly; ++j)
+			if (post[j] >= 0.25f) Include(i, j);
+	}
+
 static float *AllocRollingFB(uint64 MatchCells, uint64 InsertFloats)
 	{
 	const uint64 Count = MatchCells + InsertFloats;
@@ -106,8 +114,9 @@ void ClusteringHmmScratch::Trim()
 	}
 
 float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint LY, bool guarded,
-  float MinEA, string *Path, MySparseMx *SparseOut)
+  float MinEA, string *Path, MySparseMx *SparseOut, AlnSpanStats *SpanOut)
 	{
+	if (SpanOut) *SpanOut = {};
 	const size_t Width = size_t(LY)+1;
 	if (!LX || !LY || uint64(LX)+1 > (64ULL*1024*1024)/(uint64(LY)+1))
 		return RetryScore;
@@ -119,6 +128,10 @@ float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint 
 		const auto result = diagonal_hmm::tryDiagonalBandedSparse(X,LX,Y,LY,SparseBuf);
 		if (result == diagonal_hmm::BandResult::Accepted)
 			{
+			if (SpanOut)
+				for (uint i = 0; i < LX; ++i)
+					for (uint k = SparseBuf.Offsets[i]; k < SparseBuf.Offsets[i+1]; ++k)
+						if (SparseBuf.Probs[k] >= 0.25f) SpanOut->Include(i, SparseBuf.Cols[k]);
 			if (SparseOut) SparseOut->FromSparseBuf(LX,LY,SparseBuf);
 			const float EA = alnrow::ScoreSparse(LX,LY,SparseBuf)/min(LX,LY);
 			if (Path && EA >= MinEA)
@@ -142,6 +155,7 @@ float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint 
 	if (!diagonal || diagonal_hmm::calculateDense(X,LX,Y,LY,Floats) == diagonal_hmm::Output::Unavailable)
 #endif
 		CalcRollingPostFallback(X,LX,Y,LY,Floats);
+	if (SpanOut) SpanOut->FromPost(Floats,LX,LY);
 	if (SparseOut) SparseOut->FromPost(Floats,LX,LY);
 	float *Rows = Floats+Cells;
 	if (Path && Cells <= 256u*256u)
@@ -248,17 +262,18 @@ float CalcProfileEA(const Sequence &X, const Sequence &Y, MySparseMx &Out, Clust
 	return Score/min(LX,LY);
 	}
 
-float CalcClusteringEA(const Sequence &X, const Sequence &Y, bool guarded, ClusteringHmmScratch *WorkerScratch)
+float CalcClusteringEA(const Sequence &X, const Sequence &Y, bool guarded,
+  ClusteringHmmScratch *WorkerScratch, AlnSpanStats *SpanOut)
 	{
 #if MUSCLE_HMM_SIMD
 	if (!Mega::m_Loaded)
 		{
 		ClusteringHmmScratch &Scratch = WorkerScratch ? *WorkerScratch : ThreadWorkspace<ClusteringHmmScratch>();
-		const float EA = Scratch.Score(X,Y,guarded,0,nullptr);
+		const float EA = Scratch.Score(X,Y,guarded,0,nullptr,SpanOut);
 		if (!WorkerScratch) Scratch.Trim();
 		if (EA != ClusteringHmmScratch::RetryScore) return EA;
 		}
 #endif
 	string Path;
-	return AlignPairFlat(X.GetLabel(),Y.GetLabel(),Path,guarded);
+	return AlignPairFlat(X.GetLabel(),Y.GetLabel(),Path,guarded,SpanOut);
 	}

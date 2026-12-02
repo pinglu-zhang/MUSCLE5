@@ -177,7 +177,7 @@ void Super5::SetCentroidMSAVecs()
 	  ++CentroidMSASeqIndex)
 		{
 		const Sequence *Seq = m_CentroidMSA->GetSequence(CentroidMSASeqIndex);
-		uint GSI = GetGSIByLabel(Seq->m_Label);
+		uint GSI = GetSeqGSI(*Seq);
 		asserta(GSI < GlobalSeqCount);
 		if (m_GSIToCentroidMSASeqIndex[GSI] != UINT_MAX)
 			Die("Super5::SetCentroidMSAVecs() GSI=%u found twice (%u,%u)",
@@ -205,7 +205,7 @@ void Super5::SetCentroidSeqsVecs()
 	  ++CentroidSeqSeqIndex)
 		{
 		const Sequence *Seq = m_CentroidSeqs->GetSequence(CentroidSeqSeqIndex);
-		uint GSI = GetGSIByLabel(Seq->m_Label);
+		uint GSI = GetSeqGSI(*Seq);
 		asserta(GSI < GlobalSeqCount);
 		asserta(m_GSIToCentroidSeqsSeqIndex[GSI] == UINT_MAX);
 		m_GSIToCentroidSeqsSeqIndex[GSI] = CentroidSeqSeqIndex;
@@ -450,7 +450,7 @@ void Super5::AlignDupes()
 	  ++ExtendedSeqIndex)
 		{
 		const Sequence *Seq = m_ExtendedMSA->GetSequence(ExtendedSeqIndex);
-		uint GSI = GetGSIByLabel(Seq->m_Label);
+		uint GSI = GetSeqGSI(*Seq);
 		asserta(GSI < GSICount);
 		asserta(GSIToExtendedSeqIndex[GSI] == UINT_MAX);
 		GSIToExtendedSeqIndex[GSI] = ExtendedSeqIndex;
@@ -468,6 +468,7 @@ void Super5::AlignDupes()
 		string Label;
 		GetLabelByGSI(DupeGSI, Label);
 		AlignedDupe->OverwriteLabel(Label);
+		AlignedDupe->m_GSI = DupeGSI;
 		m_ExtendedMSA->AddSequence(AlignedDupe, true);
 		}
 	ProgressLog(" done.\n");

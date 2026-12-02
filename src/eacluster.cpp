@@ -482,10 +482,13 @@ float EACluster::AlignSeqPair(const string &Label1, const string &Label2, Cluste
 	const Sequence &X = GetGlobalInputSeqByLabel(Label1), &Y = GetGlobalInputSeqByLabel(Label2);
 	const uint LX = X.GetLength(), LY = Y.GetLength();
 	asserta(LX > 0 && LY > 0);
-	// Round before rescaling with the original input lengths, including for temporary labels.
-	const volatile float EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LX,LY),Scratch);
-	return m_DomainPolicy.RescalePairEA(EA, GetSequenceByGlobalLabel(Label1)->GetLength(),
-	  GetSequenceByGlobalLabel(Label2)->GetLength());
+	AlnSpanStats Span;
+	const volatile float EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LX,LY),Scratch,
+	  m_LargeScale ? &Span : nullptr);
+	if (m_LargeScale)
+		return m_DomainPolicy.RescalePairEAWithSpan(EA, LX, LY, &Span);
+	// Temporary consensus labels can shadow an input. Keep the original input lengths here.
+	return m_DomainPolicy.RescalePairEA(EA, GetSeqLengthByGSI(GetSeqGSI(X)), GetSeqLengthByGSI(GetSeqGSI(Y)));
 	}
 
 void EACluster::Validate() const

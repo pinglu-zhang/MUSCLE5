@@ -472,16 +472,7 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *Quer
 	m_US.Init();
 
 	const uint InputSeqCount = m_InputSeqs->GetSeqCount();
-	const uint GSICount = GetGlobalMSSeqCount();
-	vector<uint> GSIToInputSeqIndex(GSICount, UINT_MAX);
-	for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)
-		{
-		const string Label = string(m_InputSeqs->GetLabel(SeqIndex));
-		uint GSI = GetGSIByLabel(Label);
-		asserta(GSI < GSICount);
-		asserta(GSIToInputSeqIndex[GSI] == UINT_MAX);
-		GSIToInputSeqIndex[GSI] = SeqIndex;
-		}
+	AssertSameLabels(InputSeqs);
 
 	uint CentroidCount = 0;
 	uint MemberCount = 0;
@@ -572,7 +563,8 @@ void ComposePWPaths(const string &PathAB, const string &PathBC, uint LA, uint LC
 
 static bool IsProtectedCoreSeq(uint Rank, uint L, const DomainLengthPolicy &Policy)
 	{
-	return Rank < 1024 || (Rank < 8192 && Policy.IsActive() && ExceedsRatioStrict(L, Policy.MedLen(), 27, 20));
+	return Rank < 1024 || Rank % 128 == 0 ||
+	  (Rank < 8192 && Policy.IsActive() && ExceedsRatioStrict(L, Policy.MedLen(), 27, 20));
 	}
 
 void UClust::ClusterShard(const vector<uint> &Queries, const vector<uint> &CoreRank,
@@ -689,7 +681,13 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 	float ShardMinEA = MinEA;
 	if (!optset_super5_minea1 && CoreCount >= 400000)
 		ShardMinEA = min(MinEA, CoreCount >= 1200000 ? 0.93f : 0.96f);
-	if (CoreCount > 0) pass(shards(CoreCount), ShardMinEA);
+	if (CoreCount > 0)
+		{
+		const uint initialShards = shards(CoreCount);
+		pass(initialShards, ShardMinEA);
+		if (initialShards > 1 && m_CentroidSeqIndexes.size() <= 32768)
+			pass(1, ShardMinEA);
+		}
 	for (float Threshold : {0.92f, 0.87f})
 		{
 		if (optset_super5_minea1 || m_CentroidSeqIndexes.size() <= TargetMaxCentroids) break;
@@ -751,7 +749,7 @@ void UClust::GetGSIs(
 		{
 		uint CentroidSeqIndex = m_CentroidSeqIndexes[ClusterIndex];
 		const Sequence *Seq = m_InputSeqs->GetSequence(CentroidSeqIndex);
-		uint CentroidGSI = GetGSIByLabel(Seq->m_Label);
+		uint CentroidGSI = GetSeqGSI(*Seq);
 		CentroidGSIs.push_back(CentroidGSI);
 		}
 
@@ -766,8 +764,8 @@ void UClust::GetGSIs(
 		const Sequence *MemberSeq = m_InputSeqs->GetSequence(MemberSeqIndex);
 		const Sequence *CentroidSeq = m_InputSeqs->GetSequence(CentroidSeqIndex);
 
-		uint MemberGSI = GetGSIByLabel(MemberSeq->m_Label);
-		uint MemberCentroidGSI = GetGSIByLabel(CentroidSeq->m_Label);
+		uint MemberGSI = GetSeqGSI(*MemberSeq);
+		uint MemberCentroidGSI = GetSeqGSI(*CentroidSeq);
 
 		MemberGSIs.push_back(MemberGSI);
 		MemberCentroidGSIs.push_back(MemberCentroidGSI);

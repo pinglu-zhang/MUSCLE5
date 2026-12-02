@@ -18,6 +18,13 @@ uint GetGSIByLabel(const string &Label)
 	return GSI;
 	}
 
+uint GetSeqGSI(const Sequence &Seq)
+	{
+	if (Seq.m_GSI < g_GlobalMSSeqCount && g_GlobalMS->GetLabelStr(Seq.m_GSI) == Seq.m_Label)
+		return Seq.m_GSI;
+	return GetGSIByLabel(Seq.m_Label);
+	}
+
 void GetLabelByGSI(uint GSI, string &Label)
 	{
 	Label = string(g_GlobalMS->GetLabel(GSI));
@@ -72,11 +79,14 @@ void SetGlobalInputMS(MultiSequence &MS)
 	g_GlobalMSSeqCount = g_GlobalMS->GetSeqCount();
 	g_GlobalMSMeanSeqLength = 0;
 	g_GlobalMSMaxSeqLength = 0;
+	m_LabelToIdx.reserve(size_t(g_GlobalMSSeqCount) * 2);
+	m_LabelToSeq.reserve(size_t(g_GlobalMSSeqCount) * 2);
 	double SumSeqLength = 0;
 	for (uint GSI = 0; GSI < g_GlobalMSSeqCount; ++GSI)
 		{
 		const Sequence *Seq = g_GlobalMS->GetSequence(GSI);
-		string Label = string(g_GlobalMS->GetLabel(GSI));
+		const_cast<Sequence *>(Seq)->m_GSI = GSI;
+		const string &Label = Seq->m_Label;
 		if (!m_LabelToIdx.emplace(Label, GSI).second)
 			{
 			if (optset_super5) Die("Duplicate label >%s", Label.c_str());

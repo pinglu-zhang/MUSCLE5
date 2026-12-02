@@ -36,7 +36,8 @@ void CalcBwdPostStrided(const byte *X, uint LX, const byte *Y, uint LY,
 
 float *CalcProfilePost(const string &LabelX,const string &LabelY);
 float *CalcPost(const string &LabelX, const string &LabelY, bool guarded);
-float AlignPairFlat(const string &LabelX, const string &LabelY, string &Path, bool guarded);
+float AlignPairFlat(const string &LabelX, const string &LabelY, string &Path, bool guarded,
+  AlnSpanStats *SpanOut = nullptr);
 
 // Reserve (LX+1)*(LY+1) + (LY+1)*FWD_INSERT_FLOATS_PER_COLUMN floats
 // so the rolling fallback fits when per-thread diagonal scratch is unavailable.
@@ -59,7 +60,7 @@ class ClusteringHmmScratch
 	alnrow::SparsePostBuf SparseBuf;
 	vector<char> CompactTB;
 	float Compute(const byte *X, uint LX, const byte *Y, uint LY, bool guarded,
-	  float MinEA, string *Path, MySparseMx *SparseOut);
+	  float MinEA, string *Path, MySparseMx *SparseOut, AlnSpanStats *SpanOut = nullptr);
 public:
 	ClusteringHmmScratch() = default;
 	ClusteringHmmScratch(const ClusteringHmmScratch &) = delete;
@@ -67,10 +68,12 @@ public:
 	~ClusteringHmmScratch();
 	void Trim();
 	static constexpr float RetryScore = -1.0f;
-	float Score(const byte *X, uint LX, const byte *Y, uint LY, bool guarded, float MinEA, string *Path)
-		{ return Compute(X,LX,Y,LY,guarded,MinEA,Path,nullptr); }
-	float Score(const Sequence &X, const Sequence &Y, bool guarded, float MinEA, string *Path)
-		{ return Score(X.GetBytePtr(),X.GetLength(),Y.GetBytePtr(),Y.GetLength(),guarded,MinEA,Path); }
+	float Score(const byte *X, uint LX, const byte *Y, uint LY, bool guarded, float MinEA, string *Path,
+	  AlnSpanStats *SpanOut = nullptr)
+		{ return Compute(X,LX,Y,LY,guarded,MinEA,Path,nullptr,SpanOut); }
+	float Score(const Sequence &X, const Sequence &Y, bool guarded, float MinEA, string *Path,
+	  AlnSpanStats *SpanOut = nullptr)
+		{ return Score(X.GetBytePtr(),X.GetLength(),Y.GetBytePtr(),Y.GetLength(),guarded,MinEA,Path,SpanOut); }
 	float ScoreAndSparse(const byte *X, uint LX, const byte *Y, uint LY, bool guarded, MySparseMx &Out)
 		{ return Compute(X,LX,Y,LY,guarded,0,nullptr,&Out); }
 	float ScoreAndSparse(const Sequence &X, const Sequence &Y, bool guarded, MySparseMx &Out)
@@ -79,7 +82,7 @@ public:
 
 float CalcProfileEA(const Sequence &X, const Sequence &Y, MySparseMx &Out, ClusteringHmmScratch *Scratch);
 float CalcClusteringEA(const Sequence &X, const Sequence &Y, bool guarded,
-  ClusteringHmmScratch *WorkerScratch = nullptr);
+  ClusteringHmmScratch *WorkerScratch = nullptr, AlnSpanStats *SpanOut = nullptr);
 
 // The match state is the first float of each cell in either layout.
 template<uint FwdStride, uint BwdStride, bool HasLeadingAxes = true>

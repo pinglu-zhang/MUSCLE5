@@ -485,12 +485,8 @@ void MPCFlat::InsertDupes(
 	for (uint SeqIndex = 0; SeqIndex < SeqCount; ++SeqIndex)
 		{
 		const Sequence *OldSeq = m_MSA->GetSequence(SeqIndex);
-		Sequence *NewSeq = Sequence::NewSequence();
 		const string &Label = OldSeq->m_Label;
-		NewSeq->m_Label = Label;
-		NewSeq->m_CharVec = OldSeq->m_CharVec;
-
-		UpdatedMSA->AddSequence(NewSeq, false);
+		UpdatedMSA->AddSequence(OldSeq->Clone(), true);
 		unordered_map<string, vector<string> >::const_iterator iter =
 		  RepSeqLabelToDupeLabels.find(Label);
 		if (iter != RepSeqLabelToDupeLabels.end())
@@ -498,9 +494,8 @@ void MPCFlat::InsertDupes(
 			const vector<string> &DupeLabels = iter->second;
 			for (uint i = 0; i < SIZE(DupeLabels); ++i)
 				{
-				Sequence *DupeSeq = Sequence::_NewSequence();
-				DupeSeq->m_Label = DupeLabels[i];
-				DupeSeq->m_CharVec = OldSeq->m_CharVec;
+				Sequence *DupeSeq = OldSeq->Clone();
+				DupeSeq->OverwriteLabel(DupeLabels[i]);
 				UpdatedMSA->AddSequence(DupeSeq, true);
 				}
 			}

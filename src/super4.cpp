@@ -72,7 +72,7 @@ static void GetMedianRepSeq(const MultiSequence &MSA, string &Seq)
 			Seq += p[c];
 	}
 
-static void GetLargeScaleClusterRep(const MultiSequence &MSA, string &RepSeq)
+static void GetLargeScaleClusterRep(const MultiSequence &MSA, const DomainLengthPolicy &Policy, string &RepSeq)
 	{
 	RepSeq.clear();
 	const uint n = MSA.GetSeqCount();
@@ -102,9 +102,13 @@ static void GetLargeScaleClusterRep(const MultiSequence &MSA, string &RepSeq)
 	vector<uint> sorted = lens;
 	std::sort(sorted.begin(), sorted.end());
 	const uint med = sorted[n/2], p75 = sorted[uint64(n)*75/100];
+	const uint maxLen = sorted.back();
+	const bool keepLongest = Policy.IsActive() && ExceedsRatioStrict(maxLen, p75, 5, 4) &&
+	  maxLen >= uint64(p75) + 25;
+	const uint targetLen = keepLongest ? maxLen : p75;
 	const uint64 scaledLen = uint64(RepSeq.size())*10;
-	if (!RepSeq.empty() && !ExceedsRatioStrict(p75, med, 6, 5) &&
-	  scaledLen >= uint64(p75)*85/10 && scaledLen <= uint64(p75)*115/10)
+	if (!RepSeq.empty() && !ExceedsRatioStrict(targetLen, med, 6, 5) &&
+	  scaledLen >= uint64(targetLen)*85/10 && scaledLen <= uint64(targetLen)*115/10)
 		return;
 
 	uint best = UINT_MAX, bestDiff = UINT_MAX, bestMatches = 0;
@@ -112,8 +116,8 @@ static void GetLargeScaleClusterRep(const MultiSequence &MSA, string &RepSeq)
 		{
 		const uint len = lens[s];
 		if (!len) continue;
-		const uint distance = len > p75 ? len-p75 : p75-len;
-		const uint diff = uint64(distance)*10 <= p75 ? 0 : distance;
+		const uint distance = len > targetLen ? len-targetLen : targetLen-len;
+		const uint diff = !keepLongest && uint64(distance)*10 <= targetLen ? 0 : distance;
 		if (diff > bestDiff) continue;
 		uint matches = 0;
 		const char *row = MSA.GetCharPtr(s);
@@ -215,7 +219,6 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 
 	vector<uint> CurSize(K, 0);
 	vector<uint> RepLen(K, 0);
-	vector<string> RepLabel(K);
 	vector<uint> Parent(K, 0);
 	vector<pair<uint, uint> > Orphans;
 	USorter US;
@@ -231,7 +234,6 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 		uint L = 0;
 		const byte *ByteSeq = MFA.GetByteSeq(0, L);
 		RepLen[c] = L;
-		RepLabel[c] = MFA.GetLabelStr(0);
 		if (L >= US.m_WordLength)
 			{
 			const uint WC = L + 1 - US.m_WordLength;
@@ -259,7 +261,7 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 		};
 
 	std::sort(Orphans.begin(), Orphans.end());
-	const uint ThreadCount = GetRequestedThreadCount();
+	const uint ThreadCount = GetRequestedThreadCount(), parentMxcsr = CaptureMxcsr();
 
 	for (uint idx = 0; idx < SIZE(Orphans); ++idx)
 		{
@@ -303,7 +305,8 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 			if (CurSize[t] + CurSize[o] > m_MaxClusterSize)
 				continue;
 			const uint LT = RepLen[t];
-			if (!DomainLengthPolicy::AllowSubfamilyCoalesce(LO, LT))
+			if (!DomainLengthPolicy::AllowSubfamilyCoalesce(LO, LT) ||
+			  (m_LargeScale && m_DomainPolicy.IsCrossDomainPair(LO, LT)))
 				continue;
 			const uint64 Key = (uint64(RootHits[t]) << 32) | uint64(CurSize[t]);
 			Ranked.push_back(make_pair(Key, t));
@@ -324,13 +327,26 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 
 		const int NC = (int) SIZE(Cands);
 		vector<float> Scores(NC, 0.0f);
+		const Sequence &X = m_LargeScale ? *MFAs[o]->GetSequence(0) : GetGlobalInputSeqByLabel(MFAs[o]->GetLabelStr(0));
 #pragma omp parallel for num_threads(min(ThreadCount, (uint) NC)) if(NC > 1) schedule(static)
 		for (int i = 0; i < NC; ++i)
 			{
 			const uint Target = Cands[i];
-			const Sequence &X = GetGlobalInputSeqByLabel(RepLabel[o]);
-			const Sequence &Y = GetGlobalInputSeqByLabel(RepLabel[Target]);
-			Scores[i] = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LO,RepLen[Target]));
+			const Sequence &Y = m_LargeScale ? *MFAs[Target]->GetSequence(0) :
+			  GetGlobalInputSeqByLabel(MFAs[Target]->GetLabelStr(0));
+			const uint LT = RepLen[Target];
+			if (m_LargeScale) SyncMxcsr(parentMxcsr);
+			AlnSpanStats Span;
+			Scores[i] = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LO,LT), nullptr,
+			  m_LargeScale ? &Span : nullptr);
+			if (m_LargeScale)
+				{
+				Scores[i] = m_DomainPolicy.RescalePairEAWithSpan(Scores[i], LO, LT, &Span);
+				// These members enter one all-pairs MSA. A known partial overlap cannot join it.
+				if (Span.hasMatch && (Span.OpposingOverhang(LO, LT) >= 35 ||
+				  (m_DomainPolicy.IsActive() && Span.HasExtraDomain(LO, LT))))
+					Scores[i] = -1.0f;
+				}
 			}
 
 		uint BestT = UINT_MAX;
@@ -440,6 +456,9 @@ void Super4::ClusterInput()
 			}
 		}
 
+	if (m_MillionScale && m_SuperfamMode && !optset_super4_minea1 && !optset_super4_minea2 &&
+	  m_ClusterMFAs.size() >= 512)
+		CoalesceVecMFAs(m_ClusterMFAs, kCoalesceMaxShardSeqs, 0.50f);
 	ClusterCount = SIZE(m_ClusterMFAs);
 	ProgressLog("%u clusters pass 2\n", ClusterCount);
 
@@ -624,7 +643,7 @@ void Super4::GetConsensusSeqs()
 
 		string ConsSeq;
 		if (m_LargeScale)
-			GetLargeScaleClusterRep(*ClusterMSA, ConsSeq);
+			GetLargeScaleClusterRep(*ClusterMSA, m_DomainPolicy, ConsSeq);
 		else
 			{
 			GetConsensusSequence(*ClusterMSA, ConsSeq);
@@ -781,8 +800,10 @@ void Super4::MakeSparseGuideTree()
 			const Sequence &Y = *m_ConsensusSeqs.GetSequence(edge.Hi);
 			const uint LX = X.GetLength(), LY = Y.GetLength();
 			if (LX == 0 || LY == 0) continue;
-			float EA = CalcClusteringEA(X, Y, ClusteringGuardedHmmPolicy(LX, LY), scratch);
-			EA = m_DomainPolicy.RescalePairEA(EA, LX, LY);
+			AlnSpanStats Span;
+			AlnSpanStats *SpanOut = m_LargeScale ? &Span : nullptr;
+			float EA = CalcClusteringEA(X, Y, ClusteringGuardedHmmPolicy(LX, LY), scratch, SpanOut);
+			EA = m_DomainPolicy.RescalePairEAWithSpan(EA, LX, LY, SpanOut);
 			edge.Dist = max(0.0f, min(1.0f, 1.0f - EA));
 #if MUSCLE_HMM_SIMD
 			work.Trim();

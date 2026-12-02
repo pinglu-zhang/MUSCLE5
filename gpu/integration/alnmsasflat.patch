@@ -7,7 +7,7 @@
 +#include "cuda_pprog.h"
  #include "alnrowavx2.h"
  
-@@ -81,4 +83,8 @@
+@@ -186,4 +188,8 @@
  	asserta(SIZE(SeqIndexes2) == PairCount);
  
 +	float gpuAvgEA = 0.0f;

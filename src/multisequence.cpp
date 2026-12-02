@@ -1,6 +1,7 @@
 #include "muscle.h"
 #include "alpha3.h"
 #include "sort.h"
+#include <unordered_set>
 
 uint MultiSequence::m_NewCount;
 uint MultiSequence::m_DeleteCount;
@@ -101,7 +102,8 @@ void MultiSequence::LoadMFA(FileBuffer& infile, bool stripGaps)
 	if (infile.fail())
 		Die("LoadMFA read error");
 
-	set<string> Labels;
+	unordered_set<string> Labels;
+	Labels.reserve(4096);
 	unsigned DupeCount = 0;
 	for (;;)
 		{

@@ -27,6 +27,43 @@ enum class DomainRegime : std::uint8_t
 	TightCoreMultiDomain = 2
 	};
 
+// Inclusive, zero-based bounds of posterior matches with probability >= 0.25.
+struct AlnSpanStats
+	{
+	std::uint32_t xLo = UINT32_MAX, xHi = 0, yLo = UINT32_MAX, yHi = 0;
+	bool hasMatch = false;
+
+	void Include(std::uint32_t x, std::uint32_t y)
+		{
+		xLo = std::min(xLo, x); xHi = std::max(xHi, x);
+		yLo = std::min(yLo, y); yHi = std::max(yHi, y);
+		hasMatch = true;
+		}
+
+	void FromPost(const float *post, uint lx, uint ly);
+	uint SpanX() const { return xHi - xLo + 1; }
+	uint SpanY() const { return yHi - yLo + 1; }
+	uint LongerSpan(uint lx, uint ly) const { return lx >= ly ? SpanX() : SpanY(); }
+
+	uint ShorterSpan(uint lx, uint ly) const { return lx >= ly ? SpanY() : SpanX(); }
+
+	uint OpposingOverhang(uint lx, uint ly) const
+		{
+		const uint lX = xLo, rX = lx - 1 - xHi;
+		const uint lY = yLo, rY = ly - 1 - yHi;
+		const uint shiftXY = std::min(lX > lY ? lX - lY : 0u, rY > rX ? rY - rX : 0u);
+		const uint shiftYX = std::min(lY > lX ? lY - lX : 0u, rX > rY ? rX - rY : 0u);
+		return std::max(shiftXY, shiftYX);
+		}
+
+	bool HasExtraDomain(uint lx, uint ly) const
+		{
+		const uint uHi = std::max(lx, ly) - LongerSpan(lx, ly);
+		const uint uLo = std::min(lx, ly) - ShorterSpan(lx, ly);
+		return uHi > uLo && (uHi - uLo) >= std::max(45u, std::min(lx, ly)/3);
+		}
+	};
+
 struct DomainLengthPolicy
 	{
 	DomainRegime m_Regime = DomainRegime::SingleDomain;
@@ -178,6 +215,9 @@ struct DomainLengthPolicy
 		const auto lo = std::min(len1, len2), hi = std::max(len1, len2);
 		if (m_LargeScale)
 			{
+			if (IsActive() && ExceedsRatioStrict(hi, m_MedLen, 9, 5) &&
+			  ExceedsRatioStrict(hi, lo, 5, 4) && hi >= std::uint64_t(lo) + 28)
+				return true;
 			if (!ExceedsRatioStrict(hi, lo, 10, 7)) return false;
 			if (!AtLeastRatio(lo, m_MedLen, 13, 20) && hi >= std::uint64_t(lo) + 25)
 				return true;
@@ -212,6 +252,24 @@ struct DomainLengthPolicy
 		if (val > 1.0f)
 			val = 1.0f;
 		return val;
+		}
+
+	float RescalePairEAWithSpan(float ea, std::uint32_t lx, std::uint32_t ly, const AlnSpanStats *span) const
+		{
+		ea = RescalePairEA(ea, lx, ly);
+		if (!m_LargeScale || ea <= 0 || !span || !span->hasMatch) return ea;
+		const auto hi = std::max(lx, ly);
+		const auto opposing = span->OpposingOverhang(lx, ly);
+		if (opposing >= 35)
+			{
+			const auto overlap = std::min(span->SpanX(), span->SpanY());
+			ea *= float(overlap) / float(hi);
+			if (opposing >= 45)
+				ea *= float(overlap) / float(std::uint64_t(lx) + ly - overlap);
+			}
+		if (IsActive() && !IsCrossDomainPair(lx, ly) && span->HasExtraDomain(lx, ly))
+			ea *= float(span->LongerSpan(lx, ly)) / float(hi);
+		return std::min(1.0f, ea);
 		}
 
 	// Micro-shards enter an all-pairs MPCFlat sub-MSA directly, bypassing the

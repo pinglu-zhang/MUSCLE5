@@ -32,6 +32,7 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
 
 // all-vs-all pairwise alignments for posterior probability matrices
 	unsigned ThreadCount = GetRequestedThreadCount();
+	const uint parentMxcsr = CaptureMxcsr();
 	uint PairCounter = 0;
 	float SumEA = 0;
 #pragma omp parallel for num_threads(ThreadCount)
@@ -52,22 +53,28 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
 		  "%u consensus seqs, mean EE %.2g", SeqCount, 1 - MeanEA);
 		Unlock();
 
+		if (Policy.m_LargeScale) SyncMxcsr(parentMxcsr);
+		uint LX = seq1->GetLength(), LY = seq2->GetLength();
 		float EA;
+		AlnSpanStats Span;
+		AlnSpanStats *SpanOut = Policy.m_LargeScale ? &Span : nullptr;
 		if (SparsePostVec == 0)
 			{
 			const Sequence &X = GetGlobalInputSeqByLabel(Label1);
 			const Sequence &Y = GetGlobalInputSeqByLabel(Label2);
-			EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(X.GetLength(),Y.GetLength()));
+			EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(X.GetLength(),Y.GetLength()), nullptr, SpanOut);
+			if (SpanOut) { LX = X.GetLength(); LY = Y.GetLength(); }
 			}
 		else
 			{
 			string Path;
 			MySparseMx *SparsePost = new MySparseMx;
-			EA = AlignPairFlat_SparsePost(Label1, Label2, Path, SparsePost);
+			EA = AlignPairFlat_SparsePost(Label1, Label2, Path, SparsePost, SpanOut);
 			(*SparsePostVec)[PairIndex] = SparsePost;
+			if (SpanOut) { LX = SparsePost->m_LX; LY = SparsePost->m_LY; }
 			}
-		if (seq1->GetLength() > 0 && seq2->GetLength() > 0)
-			EA = Policy.RescalePairEA(EA, seq1->GetLength(), seq2->GetLength());
+		if (LX > 0 && LY > 0)
+			EA = Policy.RescalePairEAWithSpan(EA, LX, LY, SpanOut);
 
 		Lock();
 		DistMx[SeqIndex1][SeqIndex2] = EA;

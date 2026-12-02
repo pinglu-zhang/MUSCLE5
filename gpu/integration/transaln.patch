@@ -13,5 +13,5 @@
 +		m_InsertStart.clear();
 +		return;
 +		}
-@@ -661,0 +673 @@
+@@ -665,0 +677 @@
 +	if (g_UseCudaBackend && m_ExtendedMSA != nullptr) return;

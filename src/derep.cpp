@@ -9,20 +9,41 @@ void Derep::Clear()
 	m_HashToSeqIndexes.clear();
 	}
 
-// FNV64 hash
+// Case-insensitive 64-bit FNV-1a, before reduction to a bucket.
+static uint64 RawHash(const Sequence &Seq)
+	{
+	uint64 hash = 0xcbf29ce484222325ULL;
+	for (unsigned char c : Seq.m_CharVec)
+		{
+		hash ^= uint64(tolower(c));
+		hash *= 1099511628211ULL;
+		}
+	return hash;
+	}
+
 uint Derep::CalcHash(const Sequence *Seq) const
 	{
-    uint64 hash = 0xcbf29ce484222325uL;
-	const uint L = Seq->GetLength();
-    for (uint i = 0; i < L; ++i)
-	    {
-		char c = Seq->GetChar(i);
-        byte b = (byte) tolower(c);
-        hash *= 1099511628211uL;
-        hash ^= (uint64) b;
-		}
-	uint h = uint(hash%m_SlotCount);
-	return h;
+	return uint(RawHash(*Seq) % m_SlotCount);
+	}
+
+uint Derep::FindRep(uint SeqIndex, const vector<uint> &Row, const vector<uint64> &rawHashes) const
+	{
+	if (!m_Disable)
+		for (uint candidate : Row)
+			if ((rawHashes.empty() || rawHashes[candidate] == rawHashes[SeqIndex]) && SeqsEq(SeqIndex, candidate))
+				return candidate;
+	return UINT_MAX;
+	}
+
+uint Derep::Search(uint SeqIndex) const
+	{
+	if (m_Disable) return UINT_MAX;
+	return FindRep(SeqIndex, m_HashToSeqIndexes[CalcHash(m_InputSeqs->GetSequence(SeqIndex))], {});
+	}
+
+void Derep::AddToHash(uint SeqIndex)
+	{
+	m_HashToSeqIndexes[CalcHash(m_InputSeqs->GetSequence(SeqIndex))].push_back(SeqIndex);
 	}
 
 void Derep::Run(MultiSequence &InputSeqs, bool ShowProgress)
@@ -36,14 +57,26 @@ void Derep::Run(MultiSequence &InputSeqs, bool ShowProgress)
 	m_SeqIndexToRepSeqIndex.resize(InputSeqCount, UINT_MAX);
 	m_RepSeqIndexToSeqIndexes.resize(InputSeqCount);
 
+	vector<uint64> rawHashes;
+	if (!m_Disable && InputSeqCount >= 256)
+		{
+		rawHashes.resize(InputSeqCount);
+		const uint threads = omp_in_parallel() ? 1u : GetRequestedThreadCount();
+#pragma omp parallel for num_threads(threads) if(threads > 1) schedule(static)
+		for (int64_t i = 0; i < InputSeqCount; ++i)
+			rawHashes[i] = RawHash(*InputSeqs.GetSequence(uint(i)));
+		}
+
 	uint UniqueCount = 0;
 	uint DupeCount = 0;
 	for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)
 		{
-		uint RepSeqIndex = Search(SeqIndex);
+		const uint64 h64 = rawHashes.empty() ? RawHash(*InputSeqs.GetSequence(SeqIndex)) : rawHashes[SeqIndex];
+		auto &Row = m_HashToSeqIndexes[h64 % m_SlotCount];
+		const uint RepSeqIndex = FindRep(SeqIndex, Row, rawHashes);
 		if (RepSeqIndex == UINT_MAX)
 			{
-			AddToHash(SeqIndex);
+			Row.push_back(SeqIndex);
 			asserta(SIZE(m_RepSeqIndexes) == UniqueCount);
 			m_RepSeqIndexes.push_back(SeqIndex);
 			m_RepSeqIndexToSeqIndexes[SeqIndex].push_back(SeqIndex);
@@ -74,41 +107,12 @@ bool Derep::SeqsEq(uint SeqIndex1, uint SeqIndex2) const
 		return false;
 	for (uint i = 0; i < L; ++i)
 		{
-		char c1 = Seq1->GetChar(i);
-		char c2 = Seq2->GetChar(i);
+		unsigned char c1 = Seq1->GetChar(i);
+		unsigned char c2 = Seq2->GetChar(i);
 		if (toupper(c1) != toupper(c2))
 			return false;
 		}
 	return true;
-	}
-
-uint Derep::Search(uint SeqIndex) const
-	{
-	if (m_Disable)
-		return UINT_MAX;
-	const Sequence *Seq = m_InputSeqs->GetSequence(SeqIndex);
-	asserta(Seq != 0);
-	uint h = CalcHash(Seq);
-	asserta(h < SIZE(m_HashToSeqIndexes));
-	const vector<uint> &Row = m_HashToSeqIndexes[h];
-	const uint n = SIZE(Row);
-	for (uint i = 0; i < n; ++i)
-		{
-		uint SeqIndex2 = Row[i];
-		if (SeqsEq(SeqIndex, SeqIndex2))
-			return SeqIndex2;
-		}
-	return UINT_MAX;
-	}
-
-void Derep::AddToHash(uint SeqIndex)
-	{
-	const Sequence *Seq = m_InputSeqs->GetSequence(SeqIndex);
-	asserta(Seq != 0);
-	uint h = CalcHash(Seq);
-	asserta(h < SIZE(m_HashToSeqIndexes));
-	vector<uint> &Row = m_HashToSeqIndexes[h];
-	Row.push_back(SeqIndex);
 	}
 
 void Derep::GetUniqueSeqs(MultiSequence &UniqueSeqs)
@@ -160,21 +164,23 @@ void Derep::Validate() const
 	asserta(SIZE(m_SeqIndexToRepSeqIndex) == InputSeqCount);
 	asserta(SIZE(m_RepSeqIndexToSeqIndexes) == InputSeqCount);
 
-	const uint ClusterCount = SIZE(m_RepSeqIndexes);
-
-	set<uint> RepSeqIndexSet;
-	for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)
+	vector<uint8_t> Seen(InputSeqCount, 0);
+	uint UniqueCount = 0;
+	for (uint Rep : m_SeqIndexToRepSeqIndex)
 		{
-		uint RepSeqIndex = m_SeqIndexToRepSeqIndex[SeqIndex];
-		RepSeqIndexSet.insert(RepSeqIndex);
+		asserta(Rep < InputSeqCount);
+		if (!Seen[Rep])
+			{
+			Seen[Rep] = 1;
+			++UniqueCount;
+			}
 		}
 
-	const uint RepSeqIndexCount = SIZE(m_RepSeqIndexes);
-	asserta(SIZE(RepSeqIndexSet) == RepSeqIndexCount);
-	for (uint i = 0; i < RepSeqIndexCount; ++i)
+	asserta(UniqueCount == m_RepSeqIndexes.size());
+	for (uint RepSeqIndex : m_RepSeqIndexes)
 		{
-		uint RepSeqIndex = m_RepSeqIndexes[i];
-		asserta(RepSeqIndexSet.find(RepSeqIndex) != RepSeqIndexSet.end());
+		asserta(RepSeqIndex < InputSeqCount && Seen[RepSeqIndex]);
+		Seen[RepSeqIndex] = 0;
 
 		const vector<uint> &MemberSeqIndexes =
 		  m_RepSeqIndexToSeqIndexes[RepSeqIndex];
@@ -208,14 +214,14 @@ void Derep::GetDupeGSIs(vector<uint> &GSIs,
 		  m_RepSeqIndexToSeqIndexes[RepSeqIndex];
 		const uint MemberCount = SIZE(MemberSeqIndexes);
 		const Sequence *Seq = m_InputSeqs->GetSequence(RepSeqIndex);
-		uint GlobalRepSeqIndex = GetGSIByLabel(Seq->m_Label);
+		uint GlobalRepSeqIndex = GetSeqGSI(*Seq);
 		asserta(GlobalRepSeqIndex < GlobalMSSeqCount);
 		asserta(MemberSeqIndexes[0] == RepSeqIndex);
 		for (uint i = 1; i < MemberCount; ++i)
 			{
 			uint MemberSeqIndex = MemberSeqIndexes[i];
 			const Sequence *Seq = m_InputSeqs->GetSequence(MemberSeqIndex);
-			uint GlobalMemberSeqIndex = GetGSIByLabel(Seq->m_Label);
+			uint GlobalMemberSeqIndex = GetSeqGSI(*Seq);
 			asserta(GlobalMemberSeqIndex < GlobalMSSeqCount);
 			GSIs.push_back(GlobalMemberSeqIndex);
 			GlobalRepSeqIndexes.push_back(GlobalRepSeqIndex);

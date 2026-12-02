@@ -47,6 +47,7 @@ void ValidatePath(const string &Path, uint LX, uint LY)
 			{
 		case 'X':	++nX; break;
 		case 'Y':	++nY; break;
+		case 'M':
 		case 'B':	++nX, ++nY; break;
 		default:	asserta(false);
 			}
@@ -55,8 +56,8 @@ void ValidatePath(const string &Path, uint LX, uint LY)
 	asserta(nY == LY);
 	}
 
-void AlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
-  const string &Path, MultiSequence &MSA12)
+void MoveOrAlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
+  const string &Path, MultiSequence &MSA12, vector<bool> *Owners1, vector<bool> *Owners2)
 	{
 	uint LX = MSA1.GetColCount();
 	uint LY = MSA2.GetColCount();
@@ -65,6 +66,8 @@ void AlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
 	const uint SeqCount2 = MSA2.GetSeqCount();
 
 	const uint Count = SeqCount1 + SeqCount2;
+	const bool Move1 = Owners1 && Path.find('Y') == string::npos;
+	const bool Move2 = Owners2 && Path.find('X') == string::npos;
 	const size_t Start = MSA12.m_Seqs.size();
 	MSA12.m_Seqs.resize(Start + Count);
 	MSA12.m_Owners.resize(Start + Count, true);
@@ -73,9 +76,20 @@ void AlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
 	for (int64_t i = 0; i < Count; ++i)
 		{
 		const bool First = i < SeqCount1;
-		const Sequence *Seq = First ? MSA1.GetSequence(uint(i)) : MSA2.GetSequence(uint(i)-SeqCount1);
-		MSA12.m_Seqs[Start+i] = Seq->AddGapsPath(Path, First ? 'X' : 'Y');
+		const uint row = First ? uint(i) : uint(i) - SeqCount1;
+		const Sequence *Seq = (First ? MSA1 : MSA2).GetSequence(row);
+		const bool Move = First ? (Move1 && (*Owners1)[row]) : (Move2 && (*Owners2)[row]);
+		MSA12.m_Seqs[Start+i] = Move ? Seq : Seq->AddGapsPath(Path, First ? 'X' : 'Y');
 		}
+	// vector<bool> packs neighboring flags into a word. Clear each side after the parallel reads.
+	if (Move1) std::fill(Owners1->begin(), Owners1->end(), false);
+	if (Move2) std::fill(Owners2->begin(), Owners2->end(), false);
+	}
+
+void AlignMSAsByPath(const MultiSequence &MSA1, const MultiSequence &MSA2,
+  const string &Path, MultiSequence &MSA12)
+	{
+	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, MSA12, nullptr, nullptr);
 	}
 
 void PProg::DeleteIndexesFromPending(uint Index1, uint Index2)

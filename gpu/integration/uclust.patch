@@ -16,7 +16,7 @@
 +		return;
 +		}
 +	vector<uint> Counts, Words;
-@@ -502 +510,3 @@
+@@ -493 +501,3 @@
 -#if MUSCLE_HMM_SIMD
 +	if (g_UseCudaBackend && !QueryOrder && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))
 +		return;
