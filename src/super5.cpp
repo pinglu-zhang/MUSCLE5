@@ -35,7 +35,41 @@ void Super5::ClearTreesAndMSAs()
 	m_FinalMSA_BCA.Clear();
 	}
 
-void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs, const DomainLengthPolicy &InputPolicy)
+void Super5::ClusterLargeScale()
+	{
+	MultiSequence CoreSeqs;
+	vector<uint> CoreIndexes, FragIndexes;
+	const uint FragFloor = DomainLengthPolicy::FragmentFloor(*m_UniqueSeqs);
+	for (uint i = 0; i < m_UniqueSeqs->GetSeqCount(); ++i)
+		{
+		if (m_UniqueSeqs->GetSeqLength(i) < FragFloor)
+			FragIndexes.push_back(i);
+		else
+			{
+			CoreIndexes.push_back(i);
+			CoreSeqs.AddSequence(m_UniqueSeqs->GetSequence(i), false);
+			}
+		}
+	if (CoreSeqs.GetSeqCount() < 256 || FragIndexes.empty())
+		{
+		m_U.m_DomainPolicy = DomainLengthPolicy::AnalyzeLargeScale(*m_UniqueSeqs);
+		m_U.Run(*m_UniqueSeqs, m_MinEAPass1);
+		}
+	else
+		{
+		m_U.m_DomainPolicy = DomainLengthPolicy::AnalyzeLargeScale(CoreSeqs);
+		// Rank the core exactly as a standalone UClust run, keeping the word
+		// index and all membership/path arrays in the original unique index space.
+		vector<uint> Order;
+		CoreSeqs.GetLengthOrder(Order);
+		for (uint &i : Order) i = CoreIndexes[i];
+		m_U.Run(*m_UniqueSeqs, m_MinEAPass1, &Order);
+		m_U.ClusterFragments(FragIndexes);
+		}
+	m_S4.m_DomainPolicy = m_U.m_DomainPolicy;
+	}
+
+void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	{
 	m_InputSeqs = &InputSeqs;
 	m_UniqueSeqs = new MultiSequence;
@@ -47,30 +81,31 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs, const DomainLengthPolicy
 	SetDupeVecs();
 
 	const uint UniqueCount = m_UniqueSeqs->GetSeqCount();
-	m_U.m_DomainPolicy = {};
-	if (m_S4.m_SuperfamMode && UniqueCount >= 256 && InputPolicy.IsActive())
-		m_U.m_DomainPolicy = InputPolicy.WithMedian(DomainLengthPolicy::MedianLength(*m_UniqueSeqs));
-
-	m_U.Run(*m_UniqueSeqs, m_MinEAPass1);
+	const uint LargeScaleMinSeqs = optset_largescale_min_seqs ? opt(largescale_min_seqs) : 25000u;
+	const bool LargeScaleMode = UniqueCount >= LargeScaleMinSeqs;
+	m_S4.m_LargeScale = LargeScaleMode;
+	if (LargeScaleMode)
+		ClusterLargeScale();
+	else
+		{
+		const auto InputPolicy = DomainLengthPolicy::Analyze(InputSeqs, m_S4.m_SuperfamMode);
+		m_U.m_DomainPolicy = {};
+		if (m_S4.m_SuperfamMode && UniqueCount >= 256 && InputPolicy.IsActive())
+			m_U.m_DomainPolicy = InputPolicy.WithMedian(DomainLengthPolicy::MedianLength(*m_UniqueSeqs));
+		m_U.Run(*m_UniqueSeqs, m_MinEAPass1);
+		m_S4.m_DomainPolicy = m_U.m_CentroidSeqIndexes.size() < 96 ? InputPolicy.Disabled() : InputPolicy;
+		}
 	m_U.GetCentroidSeqs(*m_CentroidSeqs);
 	SetCentroidVecs();
 	SetCentroidSeqsVecs();
 	ValidateVecs();
 	}
 
-void Super5::ConfigureMultiDom(const DomainLengthPolicy &InputPolicy)
-	{
-	m_S4.m_DomainPolicy = (m_CentroidSeqs && m_CentroidSeqs->GetSeqCount() < 96)
-	  ? InputPolicy.Disabled() : InputPolicy;
-	}
-
 void Super5::RunCentroids(MultiSequence &InputSeqs, TREEPERM Perm)
 	{
 	const uint CoarseCap = (uint) optd(paircount, DEFAULT_MAX_COARSE_SEQS);
 	m_S4.m_SuperfamMode = InputSeqs.GetSeqCount() > CoarseCap;
-	const auto InputPolicy = DomainLengthPolicy::Analyze(InputSeqs, m_S4.m_SuperfamMode);
-	MakeCentroidSeqs(InputSeqs, InputPolicy);
-	ConfigureMultiDom(InputPolicy);
+	MakeCentroidSeqs(InputSeqs);
 	m_S4.Run(*m_CentroidSeqs, Perm);
 	}
 

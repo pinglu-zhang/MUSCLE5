@@ -64,9 +64,9 @@ public:
 	void WriteExtendedMFA(const string &FileName, const vector<uint> &Order, size_t BatchBytes);
 	void InitMemberProjection(TransAln &TA) const;
 	void SetOpts();
-	void ConfigureMultiDom(const DomainLengthPolicy &InputPolicy);
+	void ClusterLargeScale();
 	void Run(MultiSequence &InputSeqs, TREEPERM Perm);
-	void MakeCentroidSeqs(MultiSequence &InputSeqs, const DomainLengthPolicy &InputPolicy);
+	void MakeCentroidSeqs(MultiSequence &InputSeqs);
 	void SetDupeVecs();
 	void SetCentroidVecs();
 	void SetCentroidSeqsVecs();

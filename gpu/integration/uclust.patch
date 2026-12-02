@@ -16,10 +16,8 @@
 +		return;
 +		}
 +	vector<uint> Counts, Words;
-@@ -427,4 +435,6 @@
- 	vector<uint> Order;
- 	InputSeqs.GetLengthOrder(Order);
-+	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))
+@@ -502 +510,3 @@
+-#if MUSCLE_HMM_SIMD
++	if (g_UseCudaBackend && !QueryOrder && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))
 +		return;
- #if MUSCLE_HMM_SIMD
- 	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
++#if MUSCLE_HMM_SIMD

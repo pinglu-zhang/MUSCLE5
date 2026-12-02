@@ -41,15 +41,10 @@ void EACluster::Clear()
 
 namespace
 {
-void RankEACentroids(EACluster &EC, uint SeqIndex, float MinEA, vector<uint> &TopSeqIndexes)
+void FilterEACentroids(const EACluster &EC, uint L, float MinEA, vector<uint> &TopSeqIndexes)
 	{
-	uint L;
-	const byte *ByteSeq = EC.m_InputSeqs->GetByteSeq(SeqIndex, L);
-
-	vector<uint> TopWordCounts;
-	EC.m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
-	asserta(TopSeqIndexes.size() == TopWordCounts.size());
-	if (EC.m_DomainPolicy.IsActive() && SIZE(TopSeqIndexes) >= DomainLengthPolicy::kIncompProbeCount)
+	if ((EC.m_DomainPolicy.IsActive() || EC.m_LargeScale) &&
+	  SIZE(TopSeqIndexes) >= DomainLengthPolicy::kIncompProbeCount)
 		{
 		auto IsIncomp = [&](uint TargetIdx)
 			{
@@ -76,13 +71,22 @@ void RankEACentroids(EACluster &EC, uint SeqIndex, float MinEA, vector<uint> &To
 		}
 	}
 
+void RankEACentroids(EACluster &EC, uint SeqIndex, float MinEA, vector<uint> &TopSeqIndexes)
+	{
+	uint L;
+	const byte *ByteSeq = EC.m_InputSeqs->GetByteSeq(SeqIndex, L);
+	vector<uint> TopWordCounts;
+	EC.m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
+	FilterEACentroids(EC, L, MinEA, TopSeqIndexes);
+	}
+
 // Rankings depend on the current centroid index. A pair's EA depends only on its
 // two sequences and the domain policy, so it survives insertions and re-ranking.
 class EAClusterQueryBatch
 	{
 	struct Query
 		{
-		vector<uint> Ranked;
+		vector<uint> Ranked, Words, Counts;
 		unordered_map<uint,float> Scores;
 		};
 	struct Task { uint SeqIndex, Target; float EA; };
@@ -96,18 +100,74 @@ class EAClusterQueryBatch
 	vector<ClusteringHmmScratch> WorkerScratch;
 #endif
 
+	uint IndexedCount = 0;
+	vector<uint> Multiplicity;
+
+	void RankLargeScaleQueries(uint first, bool newBatch)
+		{
+		const auto &US = EC.m_US;
+		const uint indexed = SIZE(US.m_IndexSeqIndexes);
+		vector<uint> addedWords;
+		if (!newBatch)
+			{
+			if (indexed == IndexedCount) return; // A short centroid added no postings.
+			asserta(indexed == IndexedCount+1);
+			uint len;
+			const byte *added = EC.m_InputSeqs->GetByteSeq(US.m_IndexSeqIndexes.back(), len);
+			US.EncodeWords(added, len, addedWords);
+			Multiplicity.resize(US.m_DictSize);
+			for (uint w : addedWords) ++Multiplicity[w];
+			}
+		IndexedCount = indexed;
+		const uint team = min(ThreadCount, End-first);
+#pragma omp parallel for num_threads(team) if(team > 1) schedule(static)
+		for (int j = 0; j < int(End-first); ++j)
+			{
+			const uint i = first+j;
+			Query &q = Queries[i-First];
+			uint len;
+			const byte *seq = EC.m_InputSeqs->GetByteSeq(i, len);
+			if (newBatch)
+				{
+				US.EncodeWords(seq, len, q.Words);
+				US.CountWords(q.Words, q.Counts);
+				}
+			else
+				{
+				uint hits = 0;
+				for (uint w : q.Words) hits += Multiplicity[w];
+				q.Counts.push_back(hits);
+				}
+			US.RankFromCounts(q.Counts, UINT_MAX, q.Ranked);
+			FilterEACentroids(EC, len, MinEA, q.Ranked);
+			}
+		for (uint w : addedWords) Multiplicity[w] = 0;
+		}
+
 	void RefreshFrom(uint SeqIndex)
 		{
 		RankedCentroids = SIZE(EC.m_CentroidSeqIndexes);
+		if (EC.m_LargeScale)
+			RankLargeScaleQueries(SeqIndex, SeqIndex == First);
+		// The batch already supplies query-level parallelism. Bound speculative
+		// work per prefix even when a large server requests hundreds of threads.
+		const uint trialLimit = EC.m_LargeScale ? min(8u, ThreadCount) : ThreadCount;
 		vector<Task> Tasks;
 		for (uint i = SeqIndex; i < End; ++i)
 			{
 			Query &Q = Queries[i-First];
-			RankEACentroids(EC,i,MinEA,Q.Ranked);
-			if (Q.Ranked.size() > ThreadCount) continue;
-			for (uint Target : Q.Ranked)
-				if (Q.Scores.find(Target) == Q.Scores.end())
-					Tasks.push_back({i, Target, 0});
+			if (!EC.m_LargeScale)
+				{
+				RankEACentroids(EC,i,MinEA,Q.Ranked);
+				if (Q.Ranked.size() > ThreadCount) continue;
+				}
+			const uint trials = min(SIZE(Q.Ranked), trialLimit);
+			for (uint rank = 0; rank < trials; ++rank)
+				{
+				const uint target = Q.Ranked[rank];
+				if (Q.Scores.find(target) == Q.Scores.end())
+					Tasks.push_back({i, target, 0});
+				}
 			}
 		if (Tasks.empty()) return;
 #pragma omp parallel for num_threads(ThreadCount) if(Tasks.size() > 1) schedule(dynamic, 1)
@@ -160,6 +220,7 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 
 	Clear();
 
+	if (m_LargeScale) m_US.m_IndexSeqIndexes.clear();
 	m_US.Init();
 
 	m_InputSeqs = &InputSeqs;
@@ -172,7 +233,8 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 	uint MemberCount = 0;
 	const uint Threads = GetRequestedThreadCount();
 	std::unique_ptr<EAClusterQueryBatch> Batch;
-	if (Threads >= 2 && InputSeqCount >= 16 && !Mega::m_Loaded && InputSeqs.GetMaxSeqLength() > 1024)
+	if (Threads >= 2 && InputSeqCount >= 16 && !Mega::m_Loaded &&
+	  (InputSeqs.GetMaxSeqLength() > 1024 || (m_LargeScale && InputSeqCount >= 128)))
 		Batch.reset(new EAClusterQueryBatch(*this,MinEA,Threads));
 	for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)
 		{
@@ -208,7 +270,8 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 			m_CentroidIndexToSeqIndexes[CentroidIndex].push_back(SeqIndex);
 			}
 
-		Validate();
+		if (!m_LargeScale || SeqIndex+1 == InputSeqCount)
+			Validate();
 		}
 	MakeClusterMFAs();
 	}
@@ -265,7 +328,7 @@ uint EACluster::BestRankedCentroid(uint SeqIndex, float MinEA, float &BestEA,
 		return (BestEA >= MinEA && (BestEA > 0.9 || BestEA - EA > 0.3)) ||
 		  (BestEA < MinEA - 0.3 && Rank > 20);
 		};
-	if (Cached && TopCount == Workers)
+	if (!m_LargeScale && Cached && TopCount == Workers)
 		{
 		for (uint Rank = 0; Rank < TopCount; ++Rank)
 			Consider(Rank,Cached->at(TopSeqIndexes[Rank]));
@@ -281,7 +344,9 @@ uint EACluster::BestRankedCentroid(uint SeqIndex, float MinEA, float &BestEA,
 			}
 		return AlignSeqPair(Label, m_InputSeqs->GetLabelStr(Target));
 		};
-	if (Workers == 1)
+	// Speculative scores may finish in any order. At large scale the greedy
+	// stop and tie-break always consume the same serial rank prefix.
+	if (m_LargeScale || Workers == 1)
 		{
 		for (uint Rank = 0; Rank < TopCount; ++Rank)
 			if (Consider(Rank, Score(Rank)))

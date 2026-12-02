@@ -330,8 +330,8 @@ public:
 		if (Requested < 2 || Order.size() < 2*size_t(Requested) || Mega::m_Loaded)
 			return;
 		Threads = Requested;
-		Seqs.resize(Order.size());
-		for (uint i = 0; i < Seqs.size(); ++i)
+		Seqs.resize(U.m_InputSeqs->GetSeqCount());
+		for (uint i : Order)
 			Seqs[i] = &GetGlobalInputSeqByLabel(U.m_InputSeqs->GetLabelStr(i));
 		Trials.resize(size_t(Threads)*(U.m_InputSeqs->GetMaxSeqLength() > 1024 ? 4 : 2));
 		WorkerScratch = vector<ClusteringHmmScratch>(Threads);
@@ -394,10 +394,81 @@ uint UClust::Search(uint SeqIndex, string &Path)
 	return CentroidSeqIndex;
 	}
 
-void UClust::Run(MultiSequence &InputSeqs, float MinEA)
+void UClust::ClusterFragments(const vector<uint> &FragIndexes)
+	{
+	const float FragMinEA = 0.75f;
+	const uint FragMaxRejects = 16;
+	const uint Threads = min(32u, min(GetRequestedThreadCount(), SIZE(FragIndexes)));
+	asserta(Threads > 0 && !m_CentroidSeqIndexes.empty());
+	// The core index is immutable throughout this pass. Each worker owns its
+	// ranking buffers and writes only the query's unique-index result slot.
+#pragma omp parallel num_threads(Threads) if(Threads > 1)
+		{
+		vector<uint> Ranked, WordCounts;
+#if MUSCLE_HMM_SIMD
+		ClusteringHmmScratch Work;
+#endif
+#pragma omp for schedule(dynamic, 8)
+		for (int k = 0; k < int(FragIndexes.size()); ++k)
+			{
+			const uint q = FragIndexes[k];
+			const Sequence &X = *m_InputSeqs->GetSequence(q);
+			m_US.SearchSeq(X.GetBytePtr(), X.GetLength(), Ranked, WordCounts, FragMaxRejects);
+			string &Path = m_SeqIndexToPath[q];
+			for (uint target : Ranked)
+				{
+				float EA;
+#if MUSCLE_HMM_SIMD
+				EA = ScoreCentroid(X, *m_InputSeqs->GetSequence(target), Work, FragMinEA, Path);
+				if (EA == RetryScore)
+#endif
+					EA = AlignSeqPair(q, target, Path);
+				if (EA >= FragMinEA)
+					{
+					m_SeqIndexToCentroidSeqIndex[q] = target;
+					break;
+					}
+				}
+#if MUSCLE_HMM_SIMD
+			Work.Trim();
+#endif
+			}
+		}
+
+	MultiSequence Orphans;
+	vector<uint> OrphanIndexes;
+	for (uint q : FragIndexes)
+		if (m_SeqIndexToCentroidSeqIndex[q] == UINT_MAX)
+			{
+			OrphanIndexes.push_back(q);
+			Orphans.AddSequence(m_InputSeqs->GetSequence(q), false);
+			}
+	const uint OrphanCount = Orphans.GetSeqCount();
+	ProgressLog("Grafted %u of %u fragments to %u core centroids, %u orphans\n",
+	  SIZE(FragIndexes)-OrphanCount, SIZE(FragIndexes), SIZE(m_CentroidSeqIndexes), OrphanCount);
+	if (OrphanCount == 0) return;
+	UClust OrphanClusters;
+	OrphanClusters.Run(Orphans, m_MinEA);
+	for (uint c : OrphanClusters.m_CentroidSeqIndexes)
+		{
+		const uint q = OrphanIndexes[c];
+		m_CentroidSeqIndexes.push_back(q);
+		AddSeqToIndex(q);
+		}
+	for (uint i = 0; i < OrphanCount; ++i)
+		{
+		const uint q = OrphanIndexes[i];
+		m_SeqIndexToCentroidSeqIndex[q] = OrphanIndexes[OrphanClusters.m_SeqIndexToCentroidSeqIndex[i]];
+		m_SeqIndexToPath[q].swap(OrphanClusters.m_SeqIndexToPath[i]);
+		}
+	}
+
+void UClust::Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *QueryOrder)
 	{
 	m_InputSeqs = &InputSeqs;
 	m_MinEA = MinEA;
+	m_CentroidSeqIndexes.clear();
+	m_US.m_IndexSeqIndexes.clear();
 	m_US.Init();
 
 	const uint InputSeqCount = m_InputSeqs->GetSeqCount();
@@ -424,14 +495,16 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA)
 #if DEBUG
 	vector<bool> Done(InputSeqCount, false);
 #endif
-	vector<uint> Order;
-	InputSeqs.GetLengthOrder(Order);
+	vector<uint> LengthOrder;
+	if (!QueryOrder) InputSeqs.GetLengthOrder(LengthOrder);
+	const vector<uint> &Order = QueryOrder ? *QueryOrder : LengthOrder;
+	const uint QueryCount = SIZE(Order);
 #if MUSCLE_HMM_SIMD
 	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
 #endif
 	uint LastLength = UINT_MAX;
 	const float MinEE = (1 - m_MinEA);
-	for (uint k = 0; k < InputSeqCount; ++k)
+	for (uint k = 0; k < QueryCount; ++k)
 		{
 		uint SeqIndex = Order[k];
 		asserta(SeqIndex < InputSeqCount);
@@ -443,9 +516,9 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA)
 		asserta(L <= LastLength);
 		LastLength = L;
 
-		ProgressStep(k, InputSeqCount,
+		ProgressStep(k, QueryCount,
 		  "UCLUST %u seqs EE<%.2f, %u centroids, %u members",
-		  InputSeqCount, MinEE, CentroidCount, MemberCount);
+		  QueryCount, MinEE, CentroidCount, MemberCount);
 
 		string &Path = m_SeqIndexToPath[SeqIndex];
 		uint RepSeqIndex;

@@ -85,6 +85,71 @@ static void GetMedianRepSeq(const MultiSequence &MSA, string &Seq)
 			Seq += p[c];
 	}
 
+static void GetLargeScaleClusterRep(const MultiSequence &MSA, string &RepSeq)
+	{
+	RepSeq.clear();
+	const uint n = MSA.GetSeqCount();
+	if (!n) return;
+	const uint cols = MSA.GetColCount();
+	vector<uint> lens(n, 0);
+	vector<byte> modal(cols);
+	asserta(g_AlphaSize == 4 || g_AlphaSize == 20);
+	for (uint c = 0; c < cols; ++c)
+		{
+		uint counts[20] = {}, occupied = 0;
+		for (uint s = 0; s < n; ++s)
+			{
+			const char ch = MSA.GetChar(s, c);
+			if (isgap(ch)) continue;
+			++occupied;
+			++lens[s];
+			const uint a = CharToLetter(ch);
+			if (a < g_AlphaSize) ++counts[a];
+			}
+		const uint a = uint(std::max_element(counts, counts + g_AlphaSize) - counts);
+		modal[c] = byte(a);
+		if (uint64(occupied)*2 >= n)
+			RepSeq += char(LetterToChar(a));
+		}
+
+	vector<uint> sorted = lens;
+	std::sort(sorted.begin(), sorted.end());
+	const uint med = sorted[n/2], p75 = sorted[uint64(n)*75/100];
+	const uint64 scaledLen = uint64(RepSeq.size())*10;
+	if (!RepSeq.empty() && !ExceedsRatioStrict(p75, med, 6, 5) &&
+	  scaledLen >= uint64(p75)*85/10 && scaledLen <= uint64(p75)*115/10)
+		return;
+
+	uint best = UINT_MAX, bestDiff = UINT_MAX, bestMatches = 0;
+	for (uint s = 0; s < n; ++s)
+		{
+		const uint len = lens[s];
+		if (!len) continue;
+		const uint distance = len > p75 ? len-p75 : p75-len;
+		const uint diff = uint64(distance)*10 <= p75 ? 0 : distance;
+		if (diff > bestDiff) continue;
+		uint matches = 0;
+		const char *row = MSA.GetCharPtr(s);
+		for (uint c = 0; c < cols; ++c)
+			if (!isgap(row[c]) && CharToLetter(row[c]) == modal[c])
+				++matches;
+		// Compare matches/length exactly. Equal fractions retain the earlier row.
+		if (best == UINT_MAX || diff < bestDiff || uint64(matches)*lens[best] > uint64(bestMatches)*len)
+			{
+			best = s;
+			bestDiff = diff;
+			bestMatches = matches;
+			}
+		}
+	RepSeq.clear();
+	if (best != UINT_MAX)
+		{
+		const char *row = MSA.GetCharPtr(best);
+		for (uint c = 0; c < cols; ++c)
+			if (!isgap(row[c])) RepSeq += row[c];
+		}
+	}
+
 void Super4::ClearTreesAndMSAs()
 	{
 	m_FinalMSA.Clear();
@@ -114,7 +179,8 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	SplitMFAs.clear();
 	const uint InputSeqCount = InputMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
-	const BucketSplitMode Mode = SelectBucketSplitMode(InputMFA, m_DomainPolicy, m_SuperfamMode);
+	const BucketSplitMode Mode = m_LargeScale ? BucketSplitMode::BalancedContiguous :
+	  SelectBucketSplitMode(InputMFA, m_DomainPolicy, m_SuperfamMode);
 	const uint BucketCount = (InputSeqCount - 1) / MaxSize + 1;
 	asserta(BucketCount > 1);
 	SplitMFAs.resize(BucketCount);
@@ -128,6 +194,16 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 		}
 	else
 		{
+		vector<const Sequence *> Sorted;
+		if (m_LargeScale)
+			{
+			// InputMFA contains the ungapped input sequences. A stable sort
+			// preserves original index order within each equal-length group.
+			Sorted = InputMFA.m_Seqs;
+			std::stable_sort(Sorted.begin(), Sorted.end(), [](const Sequence *a, const Sequence *b)
+				{ return a->GetLength() > b->GetLength(); });
+			}
+		const auto &Seqs = m_LargeScale ? Sorted : InputMFA.m_Seqs;
 		uint Offset = 0;
 		for (uint b = 0; b < BucketCount; ++b)
 			{
@@ -136,7 +212,7 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 			  ? InputSeqCount / BucketCount + uint(b < InputSeqCount % BucketCount)
 			  : min(MaxSize, InputSeqCount - Offset);
 			for (uint i = 0; i < Count; ++i)
-				SplitMFAs[b]->AddSequence(InputMFA.GetSequence(Offset + i), false);
+				SplitMFAs[b]->AddSequence(Seqs[Offset + i], false);
 			Offset += Count;
 			}
 		asserta(Offset == InputSeqCount);
@@ -308,6 +384,7 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 	const uint InputSeqCount = BigMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
 
+	m_EC.m_LargeScale = m_LargeScale;
 	m_EC.m_DomainPolicy = m_DomainPolicy;
 	m_EC.Run(BigMFA, MinEA);
 	m_EC.GetClusterMFAs(SplitMFAs);
@@ -344,6 +421,7 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 
 void Super4::ClusterInput()
 	{
+	m_EC.m_LargeScale = m_LargeScale;
 	m_EC.m_DomainPolicy = m_DomainPolicy;
 	m_EC.Run(*m_InputSeqs, m_MinEAPass1);
 	m_EC.GetClusterMFAs(m_ClusterMFAs);
@@ -509,18 +587,21 @@ void Super4::AlignClusters()
 	const uint remSmall = uint(small.size()-firstSmall);
 	const uint team = min(Threads,remSmall);
 	const uint parentMxcsr = CaptureMxcsr();
-#pragma omp parallel for num_threads(team) if(team > 1) schedule(dynamic,1)
-	for (int k = 0; k < int(remSmall); ++k)
+#pragma omp parallel num_threads(team) if(team > 1)
 		{
 		SyncMxcsr(parentMxcsr);
-		const uint c = small[firstSmall+size_t(k)];
 		MPCFlat model;
 		model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
 		model.m_RefineIterCount = m_MPC.m_RefineIterCount;
 		model.m_D.m_Disable = m_MPC.m_D.m_Disable;
-		align(c,model,&refineBits[c]);
+#pragma omp for schedule(dynamic,1)
+		for (int k = 0; k < int(remSmall); ++k)
+			{
+			const uint c = small[firstSmall+size_t(k)];
+			align(c,model,&refineBits[c]);
 #pragma omp critical(super4_cluster_progress)
-		ProgressStep(completed++,ClusterCount,"Align clusters");
+			ProgressStep(completed++,ClusterCount,"Align clusters");
+			}
 		}
 	}
 
@@ -549,9 +630,14 @@ void Super4::GetConsensusSeqs()
 		Ps(Label, "Cluster%u", ClusterIndex);
 
 		string ConsSeq;
-		GetConsensusSequence(*ClusterMSA, ConsSeq);
-		if (m_DomainPolicy.IsActive() && ConsSeq.empty())
-			GetMedianRepSeq(*ClusterMSA, ConsSeq);
+		if (m_LargeScale)
+			GetLargeScaleClusterRep(*ClusterMSA, ConsSeq);
+		else
+			{
+			GetConsensusSequence(*ClusterMSA, ConsSeq);
+			if (m_DomainPolicy.IsActive() && ConsSeq.empty())
+				GetMedianRepSeq(*ClusterMSA, ConsSeq);
+			}
 
 		Sequence *seq = NewSequence();
 		seq->FromString(Label, ConsSeq);
@@ -597,7 +683,7 @@ void Super4::CalcConsensusSeqsDistMx()
 	{
 	FILE *f = 0;
 	auto Policy = m_DomainPolicy;
-	if (Policy.IsActive())
+	if (!m_LargeScale && Policy.IsActive())
 		{
 		uint LongClusters = 0;
 		const uint K = m_ConsensusSeqs.GetSeqCount();

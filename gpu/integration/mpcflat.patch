@@ -9,9 +9,7 @@
  #include "hmmrolling.h"
  
  void MPCFlat::Clear()
-@@ -27,6 +29,11 @@
- 	m_JoinIndexes1.clear();
- 	m_JoinIndexes2.clear();
+@@ -31,2 +33,7 @@
  	m_Weights.clear();
 +	if (g_UseCudaBackend)
 +		{
@@ -19,9 +17,7 @@
 +		CudaNotePreparedRowPosts(this, false);
 +		}
  	FreeSparsePosts();
- 	FreeProgMSAs();
- 	}
-@@ -182,6 +189,8 @@
+@@ -186,6 +193,8 @@
  	if (SeqCount < 3)
  		return;
  
@@ -30,18 +26,18 @@
  	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
  		ConsIter(Iter);
  	}
-@@ -253,1 +262,4 @@
+@@ -257,1 +266,4 @@
 -#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
 +	vector<byte> gpuDone;
 +	if (g_UseCudaBackend && DispatchCudaMpc(*this, gpuDone, PairCounter))
 +		return;
 +#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
-@@ -256,1 +268,3 @@
+@@ -260,1 +272,3 @@
 -		if (ShowProgress)
 +		if (!gpuDone.empty() && gpuDone[PairIndex])
 +			continue;
 +		if (ShowProgress)
-@@ -370,6 +384,8 @@
+@@ -374,6 +388,8 @@
  
  	Consistency();
  	CalcJoinOrder();

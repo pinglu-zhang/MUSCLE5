@@ -18,6 +18,7 @@ public:
 	float m_MinEAPass1 = DEFAULT_MIN_EA_SUPER4_PASS1;
 	float m_MinEAPass2 = DEFAULT_MIN_EA_SUPER4_PASS2;
 	bool m_SuperfamMode = false;
+	bool m_LargeScale = false;
 	DomainLengthPolicy m_DomainPolicy;
 
 	MultiSequence *m_InputSeqs = 0;

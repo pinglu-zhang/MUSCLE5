@@ -3,15 +3,18 @@
 @@ -10,0 +11,2 @@
 +#include "dispatch.h"
 +#include "cuda_transaln.h"
-@@ -387,0 +390 @@
+@@ -85 +87 @@
+-	const bool LargeScaleMode = UniqueCount >= LargeScaleMinSeqs;
++	const bool LargeScaleMode = !g_UseCudaBackend && UniqueCount >= LargeScaleMinSeqs;
+@@ -422,0 +425 @@
 +	if (g_UseCudaBackend && CudaSuper5AlignMembers(*this)) return;
-@@ -432 +435,4 @@
+@@ -467 +470,4 @@
 -	AssertSeqsEqInput(*m_ExtendedMSA);
 +	if (g_UseCudaBackend)
 +		CudaAssertSeqsEqInput(__FILE__, __LINE__, *m_ExtendedMSA);
 +	else
 +		AssertSeqsEqInput(*m_ExtendedMSA);
-@@ -661 +667,26 @@
+@@ -696 +702,26 @@
 -	S5.RunAndWrite(InputSeqs, Perm, OutputPattern);
 +	if (!g_UseCudaBackend)
 +		S5.RunAndWrite(InputSeqs, Perm, OutputPattern);

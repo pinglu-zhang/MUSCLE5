@@ -12,6 +12,7 @@ public:
 	USorter m_US;
 	float m_MinEA = FLT_MAX;
 	DomainLengthPolicy m_DomainPolicy;
+	bool m_LargeScale = false;
 
 	vector<uint> m_CentroidSeqIndexes;
 	vector<vector<uint> > m_CentroidIndexToSeqIndexes;

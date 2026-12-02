@@ -18,7 +18,8 @@ public:
 	vector<string> m_SeqIndexToPath;
 
 public:
-	void Run(MultiSequence &InputSeqs, float MinEA);
+	void Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *QueryOrder = nullptr);
+	void ClusterFragments(const vector<uint> &FragIndexes);
 	uint Search(uint SeqIndex, string &Path);
 	void AddSeqToIndex(uint SeqIndex);
 	float AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path);

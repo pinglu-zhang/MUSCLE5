@@ -11,10 +11,12 @@ void MPCFlat::Clear()
 	m_UniqueInputSeqs.Clear();
 	m_PrecomputedRefineBits.clear();
 	m_RefineBitPos = 0;
-	vector<float>().swap(m_AlnPost);
-	vector<float>().swap(m_AlnDPRows);
-	vector<char>().swap(m_AlnTB);
-	vector<vector<AlnEntry>>().swap(m_AlnBuckets);
+	// Keep the worker's alignment storage, including each stripe bucket.
+	m_AlnPost.clear();
+	m_AlnDPRows.clear();
+	m_AlnTB.clear();
+	for (auto &bucket : m_AlnBuckets)
+		bucket.clear();
 	if (m_MSA != 0)
 		delete m_MSA;
 	m_MSA = 0;
@@ -28,6 +30,8 @@ void MPCFlat::Clear()
 	m_JoinIndexes2.clear();
 	m_Weights.clear();
 	FreeSparsePosts();
+	m_ptrSparsePosts = &m_SparsePosts1;
+	m_ptrUpdatedSparsePosts = &m_SparsePosts2;
 	FreeProgMSAs();
 	}
 

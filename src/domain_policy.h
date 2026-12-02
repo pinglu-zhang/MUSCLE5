@@ -31,6 +31,7 @@ struct DomainLengthPolicy
 	{
 	DomainRegime m_Regime = DomainRegime::SingleDomain;
 	std::uint32_t m_MedLen = 0;
+	bool m_LargeScale = false;
 
 	// Filter the full EA candidate list only if at least 16 of the top 21 fail.
 	static constexpr unsigned kIncompProbeCount = 21;
@@ -42,14 +43,14 @@ struct DomainLengthPolicy
 
 	DomainLengthPolicy WithMedian(std::uint32_t medLen) const
 		{
-		if (!IsActive() || medLen == 0)
+		if (!m_LargeScale && (!IsActive() || medLen == 0))
 			return {};
-		return {m_Regime, medLen};
+		return {m_Regime, medLen, m_LargeScale};
 		}
 
 	DomainLengthPolicy Disabled() const
 		{
-		return {DomainRegime::SingleDomain, m_MedLen};
+		return {DomainRegime::SingleDomain, m_MedLen, m_LargeScale};
 		}
 
 	static std::uint32_t MedianLength(const MultiSequence &seqs)
@@ -112,11 +113,56 @@ struct DomainLengthPolicy
 		return {active ? DomainRegime::WideMultiDomain : DomainRegime::SingleDomain, med};
 		}
 
+	static unsigned FragmentFloor(const MultiSequence &uniqueSeqs)
+		{
+		auto lengths = GetLengths(uniqueSeqs);
+		if (lengths.empty()) return 0;
+		std::sort(lengths.begin(), lengths.end());
+		const auto med = lengths[lengths.size()/2];
+		const auto p75 = lengths[std::uint64_t(lengths.size())*75/100];
+		return std::min(140u, std::min(unsigned(std::uint64_t(p75)*65/100),
+		  std::max(30u, unsigned(std::uint64_t(med)*60/100))));
+		}
+
+	static DomainLengthPolicy AnalyzeLargeScale(const MultiSequence &coreSeqs)
+		{
+		auto lengths = GetLengths(coreSeqs);
+		if (lengths.empty()) return {DomainRegime::SingleDomain, 0, true};
+		std::sort(lengths.begin(), lengths.end());
+		const unsigned n = coreSeqs.GetSeqCount();
+		auto percentile = [&](unsigned p) { return lengths[std::uint64_t(n)*p/100]; };
+		const unsigned p10 = percentile(10), med = percentile(50), p90 = percentile(90);
+		const unsigned p95 = percentile(95), p99 = percentile(99);
+		const unsigned delta = std::max(25u, unsigned(std::uint64_t(med)*3/10));
+		Log("Large-scale core (%u seqs) P10/50/90/95/99 = %u/%u/%u/%u/%u\n",
+		  n, p10, med, p90, p95, p99);
+		// Require >=64 core sequences up to the median, plus either a bulk right tail
+		// (>= max(4, n/2000) exceeding 10/7x) or >=2 discrete multi-domain sequences
+		// jumping >=1.25x above P99 or reaching >=1.85x the core median.
+		if (!med || n < 64 || lengths[63] > med)
+			return {DomainRegime::SingleDomain, med, true};
+		const unsigned tBulk = lengths[n - std::max(4u, n/2000)];
+		const unsigned t2 = lengths[n - 2];
+		const bool bulkTail = ExceedsRatioStrict(tBulk, med, 10, 7) &&
+		  tBulk >= std::uint64_t(med) + delta;
+		const bool discreteTail = ExceedsRatioStrict(t2, med, 10, 7) &&
+		  t2 >= std::uint64_t(med) + delta &&
+		  (!ExceedsRatioStrict(p99, med, 23, 20) || AtLeastRatio(t2, p99, 5, 4) ||
+		   AtLeastRatio(t2, med, 37, 20));
+		if (!bulkTail && !discreteTail)
+			return {DomainRegime::SingleDomain, med, true};
+		const bool tight = AtLeastRatio(p10, med, 1, 2) && !ExceedsRatioStrict(p90, med, 6, 5);
+		return {tight ? DomainRegime::TightCoreMultiDomain : DomainRegime::WideMultiDomain, med, true};
+		}
+
 	// Irreversible greedy star-cluster absorption allows linker slack (+20/+25 aa).
 	bool RejectCentroidAbsorption(std::uint32_t queryLen, std::uint32_t centroidLen) const
 		{
 		if (!IsActive())
 			return false;
+		if (m_LargeScale)
+			return ExceedsRatioStrict(centroidLen, m_MedLen, 27, 20) &&
+			  ExceedsRatioStrict(centroidLen, queryLen, 5, 4) && centroidLen >= std::uint64_t(queryLen) + 25;
 		if (!IsTight())
 			return IsWideTail(queryLen, centroidLen);
 		if (!ExceedsRatioStrict(centroidLen, m_MedLen, 27, 20)) // 1.35x
@@ -129,9 +175,17 @@ struct DomainLengthPolicy
 	// Pairwise posterior expected accuracy uses a symmetric, soft length penalty.
 	bool IsCrossDomainPair(std::uint32_t len1, std::uint32_t len2) const
 		{
+		const auto lo = std::min(len1, len2), hi = std::max(len1, len2);
+		if (m_LargeScale)
+			{
+			if (!ExceedsRatioStrict(hi, lo, 10, 7)) return false;
+			if (!AtLeastRatio(lo, m_MedLen, 13, 20) && hi >= std::uint64_t(lo) + 25)
+				return true;
+			const auto delta = std::max(28u, unsigned(std::uint64_t(lo)*3/10));
+			return IsActive() && ExceedsRatioStrict(hi, m_MedLen, 27, 20) && hi >= std::uint64_t(lo) + delta;
+			}
 		if (!IsActive())
 			return false;
-		const auto lo = std::min(len1, len2), hi = std::max(len1, len2);
 		if (!IsTight())
 			return IsWideTail(lo, hi);
 		const auto delta = TightTailDelta(m_MedLen);
@@ -147,7 +201,7 @@ struct DomainLengthPolicy
 
 	float RescalePairEA(float ea, std::uint32_t len1, std::uint32_t len2) const
 		{
-		if (!IsActive())
+		if (!IsActive() && !m_LargeScale)
 			return ea;
 		asserta(len1 > 0 && len2 > 0);
 		if (!IsCrossDomainPair(len1, len2))
