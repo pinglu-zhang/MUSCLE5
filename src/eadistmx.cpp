@@ -2,6 +2,7 @@
 #include "muscle.h"
 #include "locallock.h"
 #include "domain_policy.h"
+#include "hmmrolling.h"
 
 void ProgressLogInputSummary(const string &FileName, const MultiSequence &Seqs);
 
@@ -25,6 +26,7 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
 	GetAllPairs(SeqCount, SeqIndexes1, SeqIndexes2);
 	uint PairCount = SIZE(SeqIndexes1);
 	asserta(SIZE(SeqIndexes1) == PairCount);
+	if (SparsePostVec) SparsePostVec->resize(PairCount);
 	uint PairCount2 = (SeqCount * (SeqCount - 1)) / 2;
 	asserta(PairCount == PairCount2);
 
@@ -50,15 +52,19 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
 		  "%u consensus seqs, mean EE %.2g", SeqCount, 1 - MeanEA);
 		Unlock();
 
-		string Path;
 		float EA;
 		if (SparsePostVec == 0)
-			EA = AlignPairFlat(Label1, Label2, Path);
+			{
+			const Sequence &X = GetGlobalInputSeqByLabel(Label1);
+			const Sequence &Y = GetGlobalInputSeqByLabel(Label2);
+			EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(X.GetLength(),Y.GetLength()));
+			}
 		else
 			{
+			string Path;
 			MySparseMx *SparsePost = new MySparseMx;
 			EA = AlignPairFlat_SparsePost(Label1, Label2, Path, SparsePost);
-			SparsePostVec->push_back(SparsePost);
+			(*SparsePostVec)[PairIndex] = SparsePost;
 			}
 		if (seq1->GetLength() > 0 && seq2->GetLength() > 0)
 			EA = Policy.RescalePairEA(EA, seq1->GetLength(), seq2->GetLength());

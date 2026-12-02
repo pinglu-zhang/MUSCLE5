@@ -3,6 +3,10 @@
 #include "hmmrolling.h"
 #include "hmmsimd.h"
 #include <limits>
+#include <new>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #if MUSCLE_HMM_SIMD && defined(__AVX2__)
 #include "hmmdiagonal.h"
 #endif
@@ -37,22 +41,126 @@ static void CalcRollingPostFallback(const byte *X, uint LX, const byte *Y, uint 
 		memmove(Fwd + size_t(i)*LY, Fwd + (size_t(i)+1)*Width+1, size_t(LY)*sizeof(float));
 	}
 
-static void CalcRollingPostWithPolicy(const byte *X, uint LX, const byte *Y, uint LY,
-  float *Fwd, bool guarded)
+bool CalcRollingPostInPlaceGuarded(const byte *X, uint LX, const byte *Y, uint LY,
+  float *Fwd, bool guarded, alnrow::RowSpan *Spans)
 	{
 #ifdef __AVX2__
-	if (diagonal_hmm::eligible(LX, LY) && diagonal_hmm::tryDiagonal(X,LX,Y,LY,Fwd,guarded))
-		return;
+	if (diagonal_hmm::eligible(LX, LY))
+		{
+		const auto result = diagonal_hmm::tryDiagonal(X,LX,Y,LY,Fwd,guarded,Spans);
+		if (result != diagonal_hmm::Output::Unavailable)
+			return result == diagonal_hmm::Output::Banded;
+		}
 #endif
 	CalcRollingPostFallback(X,LX,Y,LY,Fwd);
+	return false;
 	}
 
 void CalcRollingPostInPlace(const byte *X, uint LX, const byte *Y, uint LY,
   float *Fwd)
-	{ CalcRollingPostWithPolicy(X,LX,Y,LY,Fwd,false); }
+	{ CalcRollingPostInPlaceGuarded(X,LX,Y,LY,Fwd,false); }
+
+template<class T>
+static void ReleaseScratch(T *&buffer, size_t &capacity)
+	{
+#ifdef __linux__
+	if (buffer) munmap(buffer,capacity*sizeof(T));
+#else
+	delete[] buffer;
+#endif
+	buffer = nullptr;
+	capacity = 0;
+	}
+
+template<class T>
+static bool ReserveScratch(T *&buffer, size_t &capacity, size_t count)
+	{
+	if (count <= capacity) return true;
+	const size_t page = 4096/sizeof(T);
+	count = max(count, max((256u*1024)/sizeof(T), 2*capacity));
+	count = (count+page-1)/page*page;
+#ifdef __linux__
+	void *p = mmap(nullptr,count*sizeof(T),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+	if (p == MAP_FAILED) return false;
+#else
+	T *p = new (std::nothrow) T[count];
+	if (!p) return false;
+#endif
+	ReleaseScratch(buffer,capacity);
+	buffer = static_cast<T *>(p);
+	capacity = count;
+	return true;
+	}
+
+ClusteringHmmScratch::~ClusteringHmmScratch()
+	{
+	ReleaseScratch(Floats,FloatCapacity);
+	ReleaseScratch(TB,TBCapacity);
+	}
+
+void ClusteringHmmScratch::Trim()
+	{
+	const size_t limit = 64u*1024*1024;
+	if (FloatCapacity*sizeof(float) > limit) ReleaseScratch(Floats,FloatCapacity);
+	if (TBCapacity > limit-FloatCapacity*sizeof(float)) ReleaseScratch(TB,TBCapacity);
+	}
+
+float ClusteringHmmScratch::Compute(const byte *X, uint LX, const byte *Y, uint LY, bool guarded,
+  float MinEA, string *Path, MySparseMx *SparseOut)
+	{
+	const size_t Width = size_t(LY)+1;
+	if (!LX || !LY || uint64(LX)+1 > (64ULL*1024*1024)/(uint64(LY)+1))
+		return RetryScore;
+	const size_t Cells = (size_t(LX)+1)*Width;
+#ifdef __AVX2__
+	bool diagonal = diagonal_hmm::eligible(LX,LY);
+	if (diagonal && guarded && diagonal_hmm::useBand(LX,LY))
+		{
+		const auto result = diagonal_hmm::tryDiagonalBandedSparse(X,LX,Y,LY,SparseBuf);
+		if (result == diagonal_hmm::BandResult::Accepted)
+			{
+			if (SparseOut) SparseOut->FromSparseBuf(LX,LY,SparseBuf);
+			const float EA = alnrow::ScoreSparse(LX,LY,SparseBuf)/min(LX,LY);
+			if (Path && EA >= MinEA)
+				{
+				if (!ReserveScratch(TB,TBCapacity,Cells)) return RetryScore;
+				alnrow::ScoreWithTraceSparse(LX,LY,SparseBuf,TB);
+				TraceBackFlat(TB,LX,LY,*Path);
+				}
+			else if (Path) Path->clear();
+			return EA;
+			}
+		diagonal = result == diagonal_hmm::BandResult::Escaped;
+		}
+#endif
+	if (!ReserveScratch(Floats,FloatCapacity,Cells+Width*FWD_INSERT_FLOATS_PER_COLUMN))
+		return RetryScore;
+#ifdef __AVX2__
+	if (!diagonal || diagonal_hmm::calculateDense(X,LX,Y,LY,Floats) == diagonal_hmm::Output::Unavailable)
+#endif
+		CalcRollingPostFallback(X,LX,Y,LY,Floats);
+	if (SparseOut) SparseOut->FromPost(Floats,LX,LY);
+	float *Rows = Floats+Cells;
+	if (Path && Cells <= 256u*256u)
+		{
+		if (!ReserveScratch(TB,TBCapacity,Cells)) return RetryScore;
+		const float EA = CalcAlnFlat(Floats,LX,LY,Rows,TB,*Path)/min(LX,LY);
+		if (EA < MinEA) Path->clear();
+		return EA;
+		}
+	const float score = CalcAlnScoreFlat(Floats,LX,LY,Rows);
+	const float EA = score/min(LX,LY);
+	if (Path && EA >= MinEA)
+		{
+		if (!ReserveScratch(TB,TBCapacity,Cells)) return RetryScore;
+		CalcAlnFlat(Floats,LX,LY,Rows,TB,*Path);
+		}
+	else if (Path) Path->clear();
+	return EA;
+	}
 #endif
 
-static float *CalcPostWithPolicy(const string &LabelX, const string &LabelY,bool guarded)
+float *CalcPost(const string &LabelX, const string &LabelY, bool guarded)
 	{
 	uint LX = GetSeqLengthByGlobalLabel(LabelX);
 	uint LY = GetSeqLengthByGlobalLabel(LabelY);
@@ -83,7 +191,7 @@ static float *CalcPostWithPolicy(const string &LabelX, const string &LabelY,bool
 		if (diagonal_hmm::eligible(LX, LY))
 			{
 			Post = AllocPost(LX, LY);
-			if (diagonal_hmm::tryDiagonal(X,LX,Y,LY,Post,guarded))
+			if (diagonal_hmm::tryDiagonal(X,LX,Y,LY,Post,guarded) != diagonal_hmm::Output::Unavailable)
 				return Post;
 			myfree(Post);
 			}
@@ -113,11 +221,42 @@ static float *CalcPostWithPolicy(const string &LabelX, const string &LabelY,bool
 	}
 
 float *CalcPost(const string &LabelX, const string &LabelY)
-	{ return CalcPostWithPolicy(LabelX,LabelY,false); }
+	{ return CalcPost(LabelX,LabelY,false); }
 
 float *CalcProfilePost(const string &LabelX,const string &LabelY)
+	{ return CalcPost(LabelX,LabelY,Super5GuardedHmmPolicy()); }
+
+float CalcProfileEA(const Sequence &X, const Sequence &Y, MySparseMx &Out, ClusteringHmmScratch *Scratch)
 	{
-	const bool guarded=optset_super5 && g_Alpha==ALPHA_Amino && !optset_hmmin &&
-	  (!optset_perturb || opt_perturb==0);
-	return CalcPostWithPolicy(LabelX,LabelY,guarded);
+#if MUSCLE_HMM_SIMD
+	if (Scratch && !Mega::m_Loaded)
+		{
+		const float EA = Scratch->ScoreAndSparse(X,Y,Super5GuardedHmmPolicy(),Out);
+		if (EA != ClusteringHmmScratch::RetryScore) return EA;
+		}
+#endif
+	const uint LX = X.GetLength(), LY = Y.GetLength();
+	float *Post = CalcProfilePost(X.GetLabel(),Y.GetLabel());
+	Out.FromPost(Post,LX,LY);
+	float *Rows = AllocDPRows(LX,LY);
+	const float Score = CalcAlnScoreFlat(Post,LX,LY,Rows);
+	myfree(Rows);
+	myfree(Post);
+	return Score/min(LX,LY);
+	}
+
+float CalcClusteringEA(const Sequence &X, const Sequence &Y, bool guarded, ClusteringHmmScratch *WorkerScratch)
+	{
+#if MUSCLE_HMM_SIMD
+	if (!Mega::m_Loaded)
+		{
+		static thread_local ClusteringHmmScratch Local;
+		ClusteringHmmScratch &Scratch = WorkerScratch ? *WorkerScratch : Local;
+		const float EA = Scratch.Score(X,Y,guarded,0,nullptr);
+		if (!WorkerScratch) Scratch.Trim();
+		if (EA != ClusteringHmmScratch::RetryScore) return EA;
+		}
+#endif
+	string Path;
+	return AlignPairFlat(X.GetLabel(),Y.GetLabel(),Path,guarded);
 	}

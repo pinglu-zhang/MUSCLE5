@@ -3,6 +3,8 @@
 #include "domain_policy.h"
 #include "usorter.h"
 
+class ClusteringHmmScratch;
+
 class EACluster
 	{
 public:
@@ -21,7 +23,9 @@ public:
 	void Run(MultiSequence &InputSeqs, float MinEA);
 	void MakeClusterMFAs();
 	uint GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA);
-	float AlignSeqPair(const string &Label1, const string &Input2);
+	uint BestRankedCentroid(uint SeqIndex, float MinEA, float &BestEA,
+	  const vector<uint> &TopSeqIndexes, const unordered_map<uint,float> *Cached);
+	float AlignSeqPair(const string &Label1, const string &Label2, ClusteringHmmScratch *Scratch = nullptr);
 	void WriteMFAs(const string &FileNamePattern) const;
 	void GetClusterMFAs(vector<MultiSequence *> &MFAs) const;
 	void Validate() const;

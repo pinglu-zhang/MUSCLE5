@@ -3,6 +3,7 @@
 #include "mpcflat.h"
 #include "tree.h"
 #include "locallock.h"
+#include "hmmrolling.h"
 
 void MPCFlat::Clear()
 	{
@@ -237,6 +238,9 @@ void MPCFlat::CalcPosteriors()
 	uint PairCount = SIZE(m_Pairs);
 	asserta(PairCount > 0);
 	unsigned ThreadCount = GetRequestedThreadCount();
+#if MUSCLE_HMM_SIMD
+	vector<ClusteringHmmScratch> WorkerScratch(Mega::m_Loaded ? 0 : ThreadCount);
+#endif
 	uint PairCounter = 0;
 #pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
@@ -245,7 +249,11 @@ void MPCFlat::CalcPosteriors()
 		ProgressStep(PairCounter++, PairCount, "Calc posteriors");
 		Unlock();
 
-		CalcPosterior(PairIndex);
+		ClusteringHmmScratch *Scratch = nullptr;
+#if MUSCLE_HMM_SIMD
+		if (!WorkerScratch.empty()) Scratch = &WorkerScratch[omp_get_thread_num()];
+#endif
+		CalcPosterior(PairIndex,Scratch);
 		}
 	}
 

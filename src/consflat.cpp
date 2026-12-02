@@ -10,12 +10,18 @@
 
 namespace {
 constexpr uint Lanes = 8, BridgeBlock = 24, TargetBlock = 16;
-constexpr uint MaxSeqLength = 1024;
+constexpr uint MaxSeqLength = 16384;
 constexpr size_t RowBudget = 42u*1024*1024;
 constexpr size_t WorkerBudget = 4u*1024*1024;
 
+inline size_t EffectiveRowBudget(uint longest)
+	{ return longest <= 1024 ? RowBudget : 128u*1024*1024; }
+
+inline size_t EffectiveWorkerBudget(uint longest)
+	{ return longest <= 1024 ? WorkerBudget : 32u*1024*1024; }
+
 // Keys are offsets into the aligned block of left-hand vectors.
-static_assert(BridgeBlock*MaxSeqLength*Lanes <= uint64(UINT_MAX), "joined key exceeds offset range");
+static_assert(uint64(BridgeBlock)*MaxSeqLength*Lanes <= uint64(UINT_MAX), "joined key exceeds offset range");
 
 // Pool very similar bridge sequences in ordinary protein alignments.
 // All endpoint pairs and their sparse output coordinates are still evaluated.
@@ -23,12 +29,13 @@ struct BridgePlan
 	{
 	vector<uint> Weight, Mate, Active;
 
-	BridgePlan(const MPCFlat &M, uint Iter)
+	BridgePlan(const MPCFlat &M, uint Iter, uint Longest)
 		{
 		const uint N = M.GetSeqCount();
 		Weight.assign(N, 1);
 		Mate.assign(N, UINT_MAX);
-		if (optset_align && g_Alpha == ALPHA_Amino && !optset_hmmin &&
+		// Long -align inputs previously used every bridge in UpdateConsistencyExact.
+		if (Longest <= 1024 && optset_align && g_Alpha == ALPHA_Amino && !optset_hmmin &&
 		  (!optset_perturb || opt_perturb == 0) && N >= 128)
 			{
 			struct Edge { uint A,B; float Score; };
@@ -298,7 +305,7 @@ struct PairTiles
 	};
 
 bool UpdateTargets(MPCFlat &M, uint X, uint Lo, uint Hi, const vector<JoinedRows> &Right,
-  const vector<uint> &Base, uint MaxKeys, const BridgePlan &Plan)
+  const vector<uint> &Base, uint MaxKeys, const BridgePlan &Plan, size_t Budget)
 	{
 	const uint N = M.GetSeqCount(), LX = M.GetSeqLength(X);
 	const uint Blocks = (uint(Plan.Active.size())+BridgeBlock-1)/BridgeBlock;
@@ -310,7 +317,7 @@ bool UpdateTargets(MPCFlat &M, uint X, uint Lo, uint Hi, const vector<JoinedRows
 		Bytes += size_t(XY.m_Offsets[LX])*(sizeof(SumRow)+sizeof(uint))
 		  + size_t((LX+Lanes-1)/Lanes+1+XY.m_LY)*sizeof(uint);
 		}
-	if (Bytes > WorkerBudget)
+	if (Bytes > Budget)
 		return false;
 	PairTiles Pairs[TargetBlock];
 	for (uint Y = Lo; Y < Hi; ++Y)
@@ -394,7 +401,10 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 	const uint N = M.GetSeqCount(), Pairs = uint(M.m_Pairs.size());
 	if (N < 48 || N > 1024 || omp_in_parallel())
 		return false;
-	const BridgePlan Plan(M,Iter);
+	uint Longest = 0;
+	for (uint i = 0; i < N; ++i) Longest = max(Longest,M.GetSeqLength(i));
+	const size_t RowsBudget = EffectiveRowBudget(Longest), WorkBudget = EffectiveWorkerBudget(Longest);
+	const BridgePlan Plan(M,Iter,Longest);
 	const uint Blocks = (uint(Plan.Active.size())+BridgeBlock-1)/BridgeBlock;
 	vector<uint64> Need(N);
 	for (uint Y = 0; Y < N; ++Y)
@@ -457,10 +467,10 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 		{
 		uint Lo = Hi-1;
 		uint64 Bytes = Need[Lo];
-		while (Lo > 1 && Hi-Lo < TargetBlock && Bytes+Need[Lo-1] <= RowBudget)
+		while (Lo > 1 && Hi-Lo < TargetBlock && Bytes+Need[Lo-1] <= RowsBudget)
 			Bytes += Need[--Lo];
 		vector<JoinedRows> Right;
-		int Ready = Bytes <= RowBudget;
+		int Ready = Bytes <= RowsBudget;
 		if (Ready)
 			{
 			Right.resize((Hi-Lo)*Blocks);
@@ -485,7 +495,7 @@ bool UpdateConsistencyBlocks(MPCFlat &M, uint Threads, uint Iter)
 				{
 				try
 					{
-					if (UpdateTargets(M,x,Lo,Hi,Right,Base,MaxKeys,Plan))
+					if (UpdateTargets(M,x,Lo,Hi,Right,Base,MaxKeys,Plan,WorkBudget))
 						continue;
 					}
 				catch (const std::bad_alloc &)

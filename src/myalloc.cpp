@@ -5,52 +5,41 @@
 #include "profpos3.h"
 #include "profile3.h"
 #include "objmgr.h"
-
-static double g_SumAlloc;
-static double g_LastSumAlloc;
+#include <atomic>
 
 void *myalloc_(size_t n, size_t m)
-	{
-	void *p = 0;
-//#pragma omp critical
 	{
 	size_t Bytes = n*m;
 	asserta(Bytes/n == m);
 
-	static bool WarningDone;
-	if (!WarningDone)
+	// Only a single allocation above 1 GB triggers the memory-pressure check.
+	static std::atomic<bool> WarningDone(false);
+	if (Bytes > 1000000000 && !WarningDone.load(std::memory_order_relaxed))
 		{
-		g_SumAlloc += Bytes;
-		if (g_SumAlloc - g_LastSumAlloc > 1e9)
+		double RAM = GetPhysMemBytes();
+		double Alloced = GetMemUseBytes();
+		if (Alloced > RAM*0.9 && !WarningDone.exchange(true, std::memory_order_relaxed))
 			{
-			double RAM = GetPhysMemBytes();
-			double Alloced = GetMemUseBytes();
-			if (Alloced > RAM*0.9)
-				{
-				fprintf(stderr,
-				  "\n\n"
-				  "=========================================================\n"
-				  "WARNING: %.3g Gb memory allocated so far.\n"
-				  "This process may crash soon, or run slowly due to paging.\n"
-				  "Typical cause of excessive memory use is large dataset\n"
-				  "with long sequences (more than around 15k letters).\n"
-				  "=========================================================\n"
-				  "\n",
-				  Alloced/1e9);
-				WarningDone = true;
-				}
+			fprintf(stderr,
+			  "\n\n"
+			  "=========================================================\n"
+			  "WARNING: %.3g Gb memory allocated so far.\n"
+			  "This process may crash soon, or run slowly due to paging.\n"
+			  "Typical cause of excessive memory use is large dataset\n"
+			  "with long sequences (more than around 15k letters).\n"
+			  "=========================================================\n"
+			  "\n",
+			  Alloced/1e9);
 			}
-		g_LastSumAlloc = g_SumAlloc;
 		}
 
-	p = malloc(Bytes);
+	void *p = malloc(Bytes);
 	if (p == 0)
 		{
 		double Alloced = GetMemUseBytes();
 		Die("Out of memory mymalloc(%.3g), alloced %.3g bytes",
 		  double(Bytes), double(Alloced));
 		}
-	}
 	return p;
 	}
 

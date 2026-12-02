@@ -16,7 +16,7 @@
 +		CudaUSorterReset(this);
  	}
  
- uint USorter::CharsToWord(const byte *Chars)
+ uint USorter::CharsToWord(const byte *Chars) const
 @@ -74,6 +77,8 @@
  			m_Rows[Word].push_back(Index);
  		}
@@ -26,11 +26,13 @@
  	}
  
  void USorter::SearchSeq(const byte *Seq, uint L, vector<uint> &TopSeqIndexes,
-@@ -92,6 +97,8 @@
+@@ -92,6 +97,10 @@
  
  	if (L < m_WordLength)
  		return;
-+	if (g_UseCudaBackend && CudaUSorterSearchSingle(*this, Seq, L, TopSeqIndexes, TopWordCounts, Limit))
++	// A parallel ranking team shares the index. The device search reuses host result buffers.
++	if (g_UseCudaBackend && !omp_in_parallel() &&
++	    CudaUSorterSearchSingle(*this, Seq, L, TopSeqIndexes, TopWordCounts, Limit))
 +		return;
  	const uint WordCount = L + 1 - m_WordLength;
  	vector<uint> U(IndexSize, 0);

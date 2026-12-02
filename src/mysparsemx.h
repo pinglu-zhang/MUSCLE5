@@ -1,5 +1,7 @@
 #pragma once
 
+namespace alnrow { struct RowSpan; struct SparsePostBuf; }
+
 const float MIN_SPARSE_PROB = 0.01f;
 const float MIN_SPARSE_SCORE = logf(MIN_SPARSE_PROB); // -4.6
 
@@ -82,6 +84,8 @@ public:
 	void AllocLX(uint LX);
 	void AllocVec(uint Size);
 	void FromPost(const float *Post, uint LX, uint LY);
+	void FromPostSpans(const float *Post, uint LX, uint LY, const alnrow::RowSpan *Spans);
+	void FromSparseBuf(uint LX, uint LY, const alnrow::SparsePostBuf &Buf);
 	void UpdateFromPost(const MySparseMx &OldMx,
 	  const float *Post, uint SeqCount);
 	void GetColToRowLoHi(vector<uint> &ColToRowLo, vector<uint> &ColToRowHi) const;

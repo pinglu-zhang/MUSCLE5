@@ -1,8 +1,6 @@
 #include "myutils.h"
 #include "mysparsemx.h"
-#if defined(__AVX2__) && defined(__GNUC__)
-#include <immintrin.h>
-#endif
+#include "alnrowavx2.h"
 
 void MySparseMx::AllocVec(uint Size)
 	{
@@ -70,11 +68,10 @@ void MySparseMx::AllocLX(uint LX)
 #if 0//TRACE
 	Log("%p->AllocLX(%u) max %u\n", this, LX, m_MaxLX);
 #endif
-	if (LX <= m_MaxLX)
+	if (m_Offsets && LX <= m_MaxLX)
 		return;
 
-	if (m_MaxLX > 0)
-		myfree(m_Offsets);
+	myfree(m_Offsets);
 
 	m_MaxLX = LX + (m_MaxLX != 0 && LX <= UINT_MAX-128 ? 128 : 0);
 	m_Offsets = myalloc(uint, size_t(m_MaxLX)+1);
@@ -118,17 +115,62 @@ void MySparseMx::UpdateFromPost(const MySparseMx &OldMx,
 
 void MySparseMx::FromPost(const float *Post, uint LX, uint LY)
 	{
+	FromPostSpans(Post, LX, LY, nullptr);
+	}
+
+void MySparseMx::FromSparseBuf(uint LX, uint LY, const alnrow::SparsePostBuf &Buf)
+	{
+	m_LX = LX;
+	m_LY = LY;
+	AllocLX(LX);
+	// The decoder thresholds log scores. FromPost thresholds the rounded
+	// probability, which can fall just below the cutoff after expf.
+	m_VecSize = uint(std::count_if(Buf.Probs.begin(), Buf.Probs.end(),
+	  [](float p) { return p >= MIN_SPARSE_PROB; }));
+	AllocVec(m_VecSize);
+	uint offset = 0;
+	for (uint i = 0; i < LX; ++i)
+		{
+		m_Offsets[i] = offset;
+		for (uint k = Buf.Offsets[i]; k < Buf.Offsets[i+1]; ++k)
+			if (Buf.Probs[k] >= MIN_SPARSE_PROB)
+				{
+				SetProb_Offset(offset, Buf.Probs[k]);
+				SetCol_Offset(offset, Buf.Cols[k]);
+				++offset;
+				}
+		}
+	m_Offsets[LX] = offset;
+	assert(offset == m_VecSize);
+	}
+
+void MySparseMx::FromPostSpans(const float *Post, uint LX, uint LY, const alnrow::RowSpan *Spans)
+	{
 	asserta(sizeof(float) == sizeof(uint));
 	m_LX = LX;
 	m_LY = LY;
 
 	AllocLX(LX);
 	uint Offset = 0;
+#if defined(__AVX2__) && defined(__GNUC__)
+	const __m256 cutoff = _mm256_set1_ps(MIN_SPARSE_PROB);
+	auto mask = [cutoff](const float *p) {
+		return unsigned(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(p),cutoff,_CMP_GE_OQ)));
+		};
+#endif
 	for (uint i = 0; i < LX; ++i)
 		{
 		m_Offsets[i] = Offset;
-		for (uint j = 0; j < LY; ++j)
-			if (Post[i*LY + j] >= MIN_SPARSE_PROB)
+		const auto span = Spans ? Spans[i] : alnrow::RowSpan{0, LY};
+		if (span.lo >= span.hi) continue;
+		const float *row = Post + size_t(i)*LY;
+		uint j = span.lo;
+#if defined(__AVX2__) && defined(__GNUC__)
+		for (; span.hi-j >= 8; j += 8)
+			Offset += unsigned(__builtin_popcount(mask(row+j)));
+#endif
+		for (; j < span.hi; ++j)
+			if (row[j] >= MIN_SPARSE_PROB)
 				++Offset;
 		}
 	m_Offsets[LX] = Offset;
@@ -139,14 +181,14 @@ void MySparseMx::FromPost(const float *Post, uint LX, uint LY)
 	Offset = 0;
 	for (uint i = 0; i < LX; ++i)
 		{
-		uint j=0;
+		const auto span = Spans ? Spans[i] : alnrow::RowSpan{0, LY};
+		if (span.lo >= span.hi) continue;
+		const float *row = Post + size_t(i)*LY;
+		uint j = span.lo;
 #if defined(__AVX2__) && defined(__GNUC__)
-		const float *row=Post+size_t(i)*LY;
-		const __m256 cutoff=_mm256_set1_ps(MIN_SPARSE_PROB);
-		for (; LY-j>=8; j+=8)
+		for (; span.hi-j >= 8; j += 8)
 			{
-			const __m256 p=_mm256_loadu_ps(row+j);
-			unsigned keep=unsigned(_mm256_movemask_ps(_mm256_cmp_ps(p,cutoff,_CMP_GE_OQ)));
+			unsigned keep = mask(row+j);
 			while (keep)
 				{
 				const uint col=j+unsigned(__builtin_ctz(keep));
@@ -157,15 +199,13 @@ void MySparseMx::FromPost(const float *Post, uint LX, uint LY)
 				}
 			}
 #endif
-		for (; j < LY; ++j)
+		for (; j < span.hi; ++j)
 			{
-			float P = Post[size_t(i)*LY + j];
+			float P = row[j];
 			if (P >= MIN_SPARSE_PROB)
 				{
-				float *ptr_P = (float *) (m_ValueVec + 8*Offset);
-				uint *ptr_j = (uint *) (m_ValueVec + 8*Offset + 4);
-				*ptr_P = P;
-				*ptr_j = j;
+				SetProb_Offset(Offset,P);
+				SetCol_Offset(Offset,j);
 				++Offset;
 				}
 			}

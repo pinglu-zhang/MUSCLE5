@@ -26,7 +26,7 @@ void MPCFlat::CalcBwdFlat_MPCFlat(uint GSIX, uint LX,
 	CalcBwdFlat(X, LX, Y, LY, Flat);
 	}
 
-void MPCFlat::CalcPosterior(uint PairIndex)
+void MPCFlat::CalcPosterior(uint PairIndex, ClusteringHmmScratch *Scratch)
 	{
 	const pair<uint, uint> &Pair = GetPair(PairIndex);
 
@@ -44,33 +44,13 @@ void MPCFlat::CalcPosterior(uint PairIndex)
 		Die("HMM overflow, sequence lengths %u, %u (max ~21k)", LX, LY);
 		}
 
-	const string LabelX = string(m_MyInputSeqs->GetLabel(SeqIndexX));
-	const string LabelY = string(m_MyInputSeqs->GetLabel(SeqIndexY));
-
-	uint GSIX = GetGSIByLabel(LabelX);
-	uint GSIY = GetGSIByLabel(LabelY);
-
-	uint LX2 = GetSeqLengthByGSI(GSIX);
-	uint LY2 = GetSeqLengthByGSI(GSIY);
-	asserta(LX2 == LX);
-	asserta(LY2 == LY);
-
-	float *Post = CalcProfilePost(LabelX, LabelY);
-
+	const Sequence &X = GetGlobalInputSeqByLabel(m_MyInputSeqs->GetLabelStr(SeqIndexX));
+	const Sequence &Y = GetGlobalInputSeqByLabel(m_MyInputSeqs->GetLabelStr(SeqIndexY));
+	asserta(X.GetLength() == LX && Y.GetLength() == LY);
 	MySparseMx &SparsePost = GetSparsePost(PairIndex);
-	SparsePost.FromPost(Post, LX, LY);
-
-	const byte *X = GetBytePtr(SeqIndexX);
-	const byte *Y = GetBytePtr(SeqIndexY);
-	SparsePost.m_X = X;
-	SparsePost.m_Y = Y;
-
-	float *DPRows = AllocDPRows(LX, LY);
-	float Score = CalcAlnScoreFlat(Post, LX, LY, DPRows);
-	myfree(Post);
-	myfree(DPRows);
-
-	float EA = Score/min(LX, LY);
+	const float EA = CalcProfileEA(X,Y,SparsePost,Scratch);
+	SparsePost.m_X = GetBytePtr(SeqIndexX);
+	SparsePost.m_Y = GetBytePtr(SeqIndexY);
 	m_DistMx[SeqIndexX][SeqIndexY] = EA;
 	m_DistMx[SeqIndexY][SeqIndexX] = EA;
 	}

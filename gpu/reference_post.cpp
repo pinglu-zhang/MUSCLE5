@@ -6,5 +6,5 @@
 void CalcCudaReferencePost(const byte *x, unsigned lx, const byte *y, unsigned ly,
     float *work, bool guarded)
 {
-    CalcRollingPostWithPolicy(x, lx, y, ly, work, guarded);
+    CalcRollingPostInPlaceGuarded(x, lx, y, ly, work, guarded);
 }

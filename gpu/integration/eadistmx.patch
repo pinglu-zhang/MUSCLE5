@@ -6,10 +6,10 @@
  #include "domain_policy.h"
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
+ #include "hmmrolling.h"
  
  void ProgressLogInputSummary(const string &FileName, const MultiSequence &Seqs);
- 
-@@ -28,6 +30,9 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
+@@ -30,6 +32,9 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
  	uint PairCount2 = (SeqCount * (SeqCount - 1)) / 2;
  	asserta(PairCount == PairCount2);
  

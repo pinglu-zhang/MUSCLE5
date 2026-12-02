@@ -6,6 +6,7 @@
 #include "upgma5.h"
 #include "pprog.h"
 #include "treeperm.h"
+#include "hmmrolling.h"
 #include <algorithm>
 
 void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
@@ -250,8 +251,10 @@ void Super4::CoalesceVecMFAs(vector<MultiSequence *> &MFAs, uint MaxOrphanSize, 
 #pragma omp parallel for num_threads(min(ThreadCount, (uint) NC)) if(NC > 1) schedule(static)
 		for (int i = 0; i < NC; ++i)
 			{
-			string Path;
-			Scores[i] = AlignPairFlat(RepLabel[o], RepLabel[Cands[i]], Path);
+			const uint Target = Cands[i];
+			const Sequence &X = GetGlobalInputSeqByLabel(RepLabel[o]);
+			const Sequence &Y = GetGlobalInputSeqByLabel(RepLabel[Target]);
+			Scores[i] = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LO,RepLen[Target]));
 			}
 
 		uint BestT = UINT_MAX;

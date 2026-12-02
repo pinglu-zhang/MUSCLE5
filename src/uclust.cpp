@@ -4,9 +4,6 @@
 #include "hmmrolling.h"
 #include "hmmsimd.h"
 #include "mega.h"
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
 
 float UClust::AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path)
 	{
@@ -17,8 +14,9 @@ float UClust::AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path)
 	const string &Label2 = Seq2->m_Label;
 	asserta(Seq1 != 0);
 	asserta(Seq2 != 0);
-	float EA = AlignPairFlat(Label1, Label2, Path);
-	return EA;
+	const bool guarded = ClusteringGuardedHmmPolicy(GetSeqLengthByGlobalLabel(Label1),
+	  GetSeqLengthByGlobalLabel(Label2));
+	return AlignPairFlat(Label1, Label2, Path, guarded);
 	}
 
 void UClust::AddSeqToIndex(uint SeqIndex)
@@ -66,96 +64,18 @@ static void RankCentroids(UClust &U, uint Query, uint Limit, vector<uint> &Ranke
 		Ranked.resize(Limit);
 	}
 
-#if MUSCLE_HMM_SIMD && defined(__linux__)
-struct MmapScratch
-	{
-	float *Floats = nullptr;
-	char *TB = nullptr;
-	size_t FloatCapacity = 0, TBCapacity = 0;
-
-	MmapScratch() = default;
-	MmapScratch(const MmapScratch &) = delete;
-	MmapScratch &operator=(const MmapScratch &) = delete;
-	~MmapScratch()
-		{
-		Release(Floats,FloatCapacity);
-		Release(TB,TBCapacity);
-		}
-
-	template<class T>
-	static void Release(T *&Buffer, size_t &Capacity)
-		{
-		if (Buffer) munmap(Buffer,Capacity*sizeof(T));
-		Buffer = nullptr;
-		Capacity = 0;
-		}
-
-	template<class T>
-	static bool Reserve(T *&Buffer, size_t &Capacity, size_t Count)
-		{
-		if (Count <= Capacity) return true;
-		const size_t Page = 4096/sizeof(T);
-		const size_t MinCount = (256u*1024)/sizeof(T);
-		const size_t Grown = Capacity <= SIZE_MAX/2 ? Capacity*2 : Count;
-		Count = max(Count, max(MinCount, Grown));
-		Count = (Count+Page-1)/Page*Page;
-		void *p = mmap(nullptr, Count*sizeof(T), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-		if (p == MAP_FAILED) return false;
-		if (Buffer) munmap(Buffer,Capacity*sizeof(T));
-		Buffer = static_cast<T *>(p);
-		Capacity = Count;
-		return true;
-		}
-
-	void Trim()
-		{
-		const size_t Limit = 64u*1024*1024;
-		if (FloatCapacity*sizeof(float) > Limit)
-			Release(Floats,FloatCapacity);
-		if (TBCapacity > Limit-FloatCapacity*sizeof(float))
-			Release(TB,TBCapacity);
-		}
-	};
-
-// EA is nonnegative. Defer an oversized pair or failed mapping to the serial
-// caller, where AlignSeqPair can safely use MUSCLE's allocation accounting.
-static constexpr float RetryScore = -1.0f;
-static float ScoreCentroid(const Sequence &X, const Sequence &Y, MmapScratch &Scratch,
+#if MUSCLE_HMM_SIMD
+static constexpr float RetryScore = ClusteringHmmScratch::RetryScore;
+static float ScoreCentroid(const Sequence &X, const Sequence &Y, ClusteringHmmScratch &Scratch,
   float MinEA, string &Path)
 	{
-	const uint LX = X.GetLength(), LY = Y.GetLength();
-	const uint64 Width = uint64(LY)+1;
-	if (!LX || !LY || uint64(LX)+1 > (64ULL*1024*1024)/Width)
-		return RetryScore;
-	const size_t Cells = (size_t(LX)+1)*size_t(Width);
-	const size_t PostAndWorkFloats = Cells + size_t(Width)*FWD_INSERT_FLOATS_PER_COLUMN;
-	if (!Scratch.Reserve(Scratch.Floats,Scratch.FloatCapacity,PostAndWorkFloats))
-		return RetryScore;
-	float *Rows = Scratch.Floats+Cells;
-	CalcRollingPostInPlace(X.GetBytePtr(),LX,Y.GetBytePtr(),LY,Scratch.Floats);
-	if (Cells <= 256u*256u)
-		{
-		if (!Scratch.Reserve(Scratch.TB,Scratch.TBCapacity,Cells))
-			return RetryScore;
-		const float EA = CalcAlnFlat(Scratch.Floats,LX,LY,Rows,Scratch.TB,Path)/min(LX,LY);
-		if (EA < MinEA) Path.clear();
-		return EA;
-		}
-	const float EA = CalcAlnScoreFlat(Scratch.Floats,LX,LY,Rows)/min(LX,LY);
-	if (EA >= MinEA)
-		{
-		if (!Scratch.Reserve(Scratch.TB,Scratch.TBCapacity,Cells))
-			return RetryScore;
-		CalcAlnFlat(Scratch.Floats,LX,LY,Rows,Scratch.TB,Path);
-		}
-	else Path.clear();
-	return EA;
+	return Scratch.Score(X,Y,ClusteringGuardedHmmPolicy(X.GetLength(),Y.GetLength()),MinEA,&Path);
 	}
 
 // Each rank has a private result. Only the caller evaluates deferred pairs
 // and publishes the first passing rank, after the scoring team has joined.
 static bool SearchCentroidWave(UClust &U, uint Query, const vector<uint> &Ranked,
-  uint Requested, vector<MmapScratch> &Scratch, uint &Hit, string &Path)
+  uint Requested, vector<ClusteringHmmScratch> &Scratch, uint &Hit, string &Path)
 	{
 	const uint Count = SIZE(Ranked);
 	if (Count < 2 || Requested < 2 || Mega::m_Loaded)
@@ -172,7 +92,7 @@ static bool SearchCentroidWave(UClust &U, uint Query, const vector<uint> &Ranked
 			{
 			const string &Label = U.m_InputSeqs->GetLabelStr(Ranked[First+i]);
 			const Sequence &Y = GetGlobalInputSeqByLabel(Label);
-			MmapScratch &Work = Scratch[omp_get_thread_num()];
+			ClusteringHmmScratch &Work = Scratch[omp_get_thread_num()];
 			Scores[i] = ScoreCentroid(X,Y,Work,U.m_MinEA,Paths[i]);
 			}
 		for (uint w = 0; w < Team; ++w)
@@ -196,7 +116,7 @@ static bool SearchCentroidWave(UClust &U, uint Query, const vector<uint> &Ranked
 	}
 
 static uint SearchRanked(UClust &U, uint Query, const vector<uint> &Ranked,
-  uint Threads, vector<MmapScratch> &Scratch, string &Path)
+  uint Threads, vector<ClusteringHmmScratch> &Scratch, string &Path)
 	{
 	uint Hit;
 	if (SearchCentroidWave(U,Query,Ranked,Threads,Scratch,Hit,Path))
@@ -229,29 +149,29 @@ class CentroidQueryBatch
 	const uint Limit;
 	vector<const Sequence *> Seqs;
 	vector<Trial> Trials;
-	vector<MmapScratch> WorkerScratch;
+	vector<ClusteringHmmScratch> WorkerScratch;
 	uint Threads = 0;
 	uint Start = 0, End = 0, IndexSize = 0;
 
 	void Prepare(uint First)
 		{
 		Start = First;
-		const uint Count = min(uint(Trials.size()), uint(Order.size())-First);
-		End = Start + Count;
 		IndexSize = SIZE(U.m_CentroidSeqIndexes);
-		// The word sorter uses MUSCLE's process-wide allocation accounting.
-		// Keep ranking on the caller and parallelize only the pair scoring.
-		for (uint j = 0; j < Count; ++j)
-			RankCentroids(U, Order[First+j], Limit, Trials[j].Tried);
+		uint TargetBatch = uint(Trials.size());
+		if (IndexSize < Threads)
+			TargetBatch = min(TargetBatch, max(8u, 2u*IndexSize));
+		const uint Count = min(TargetBatch, uint(Order.size())-First);
+		End = Start + Count;
 #pragma omp parallel for num_threads(Threads) schedule(dynamic, 1)
 		for (int j = 0; j < (int) Count; ++j)
 			{
 			const uint Q = Order[First+j];
 			Trial &T = Trials[j];
+			RankCentroids(U,Q,Limit,T.Tried);
 			T.Hit = UINT_MAX;
 			T.Deferred.clear();
 			T.Path.clear();
-			MmapScratch &Work = WorkerScratch[omp_get_thread_num()];
+			ClusteringHmmScratch &Work = WorkerScratch[omp_get_thread_num()];
 			for (uint k = 0; k < T.Tried.size(); ++k)
 				{
 				const uint Target = T.Tried[k];
@@ -273,6 +193,86 @@ class CentroidQueryBatch
 		for (auto &Work : WorkerScratch) Work.Trim();
 		}
 
+	void RefreshFrom(uint First)
+		{
+		struct Delta
+			{
+			uint Query, Target;
+			float EA;
+			string Path;
+			};
+		const uint Count = End-First;
+		vector<vector<uint>> Ranked(Count);
+		vector<size_t> Starts(Count+1);
+		vector<Delta> Tasks;
+#pragma omp parallel for num_threads(Threads) if(Count > 2) schedule(static)
+		for (int s = 0; s < (int) Count; ++s)
+			RankCentroids(U,Order[First+s],Limit,Ranked[s]);
+		for (uint s = 0; s < Count; ++s)
+			{
+			const uint Q = Order[First+s];
+			const Trial &T = Trials[First+s-Start];
+			Starts[s] = Tasks.size();
+			for (uint target : Ranked[s])
+				{
+				if (target == T.Hit) break;
+				if (find(T.Tried.begin(),T.Tried.end(),target) == T.Tried.end())
+					Tasks.push_back({Q,target,RetryScore,{}});
+				}
+			}
+		Starts[Count] = Tasks.size();
+		if (!Tasks.empty())
+			{
+#pragma omp parallel for num_threads(Threads) if(Tasks.size() > 1) schedule(dynamic, 1)
+			for (int64_t j = 0; j < int64_t(Tasks.size()); ++j)
+				{
+				Delta &D = Tasks[j];
+				D.EA = ScoreCentroid(*Seqs[D.Query],*Seqs[D.Target],
+				  WorkerScratch[omp_get_thread_num()],U.m_MinEA,D.Path);
+				}
+			for (auto &Work : WorkerScratch) Work.Trim();
+			}
+		for (uint s = 0; s < Count; ++s)
+			{
+			Trial &T = Trials[First+s-Start];
+			const uint PriorHit = T.Hit;
+			T.Hit = UINT_MAX;
+			T.Tried.clear();
+			T.Deferred.clear();
+			size_t next = Starts[s];
+			// Tasks follow each query's new rank order. A cached miss needs
+			// no result slot. A retry defers the entire current suffix.
+			for (auto it = Ranked[s].begin(); it != Ranked[s].end(); ++it)
+				{
+				const uint target = *it;
+				if (target == PriorHit)
+					{
+					T.Hit = target;
+					T.Tried.push_back(target);
+					break;
+					}
+				if (next < Starts[s+1] && Tasks[next].Target == target)
+					{
+					Delta &D = Tasks[next++];
+					if (D.EA == RetryScore)
+						{
+						T.Deferred.assign(it,Ranked[s].end());
+						break;
+						}
+					if (D.EA >= U.m_MinEA)
+						{
+						T.Hit = target;
+						T.Path.swap(D.Path);
+						}
+					}
+				T.Tried.push_back(target);
+				if (T.Hit != UINT_MAX) break;
+				}
+			if (T.Hit == UINT_MAX) T.Path.clear();
+			}
+		IndexSize = SIZE(U.m_CentroidSeqIndexes);
+		}
+
 public:
 	CentroidQueryBatch(UClust &Owner, const vector<uint> &Queries, uint MaxRejects)
 	  : U(Owner), Order(Queries), Limit(MaxRejects)
@@ -284,41 +284,30 @@ public:
 		Seqs.resize(Order.size());
 		for (uint i = 0; i < Seqs.size(); ++i)
 			Seqs[i] = &GetGlobalInputSeqByLabel(U.m_InputSeqs->GetLabelStr(i));
-		Trials.resize(2*size_t(Threads));
-		WorkerScratch = vector<MmapScratch>(Threads);
+		Trials.resize(size_t(Threads)*(U.m_InputSeqs->GetMaxSeqLength() > 1024 ? 4 : 2));
+		WorkerScratch = vector<ClusteringHmmScratch>(Threads);
 		}
 	bool Available() const { return Threads != 0; }
 
 	uint Search(uint k, string &Path)
 		{
 		if (k == End)
+			{
+			if (U.m_CentroidSeqIndexes.empty())
+				{
+				Start = k;
+				End = k+1;
+				IndexSize = 0;
+				Path.clear();
+				return UINT_MAX;
+				}
 			Prepare(k);
+			}
+		if (SIZE(U.m_CentroidSeqIndexes) != IndexSize)
+			RefreshFrom(k);
 		Trial &T = Trials[k-Start];
-		if (SIZE(U.m_CentroidSeqIndexes) == IndexSize)
-			{
-			if (!T.Deferred.empty())
-				T.Hit = SearchRanked(U,Order[k],T.Deferred,Threads,WorkerScratch,T.Path);
-			Path.swap(T.Path);
-			return T.Hit;
-			}
-		const uint Q = Order[k];
-		vector<uint> Ranked, Untried;
-		RankCentroids(U, Q, Limit, Ranked);
-		// Every tried rank preceding the cached winner failed. A newly
-		// ranked target can supersede that winner only before its new rank.
-		bool ReachedHit = false;
-		for (uint Target : Ranked)
-			{
-			if (Target == T.Hit) { ReachedHit = true; break; }
-			if (find(T.Tried.begin(),T.Tried.end(),Target) == T.Tried.end())
-				Untried.push_back(Target);
-			}
-		if (!Untried.empty())
-			{
-			const uint Hit = SearchRanked(U,Q,Untried,Threads,WorkerScratch,Path);
-			if (Hit != UINT_MAX) return Hit;
-			}
-		if (!ReachedHit) { Path.clear(); return UINT_MAX; }
+		if (!T.Deferred.empty())
+			T.Hit = SearchRanked(U,Order[k],T.Deferred,Threads,WorkerScratch,T.Path);
 		Path.swap(T.Path);
 		return T.Hit;
 		}
@@ -336,10 +325,10 @@ uint UClust::Search(uint SeqIndex, string &Path)
 	uint ThreadCount = GetRequestedThreadCount();
 
 	uint CentroidSeqIndex = UINT_MAX;
-#if MUSCLE_HMM_SIMD && defined(__linux__)
+#if MUSCLE_HMM_SIMD
 	if (!Mega::m_Loaded)
 		{
-		vector<MmapScratch> Scratch(min(8u,ThreadCount));
+		vector<ClusteringHmmScratch> Scratch(min(8u,ThreadCount));
 		return SearchRanked(*this,SeqIndex,TopSeqIndexes,ThreadCount,Scratch,Path);
 		}
 #endif
@@ -388,7 +377,7 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA)
 #endif
 	vector<uint> Order;
 	InputSeqs.GetLengthOrder(Order);
-#if MUSCLE_HMM_SIMD && defined(__linux__)
+#if MUSCLE_HMM_SIMD
 	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
 #endif
 	uint LastLength = UINT_MAX;
@@ -411,7 +400,7 @@ void UClust::Run(MultiSequence &InputSeqs, float MinEA)
 
 		string &Path = m_SeqIndexToPath[SeqIndex];
 		uint RepSeqIndex;
-#if MUSCLE_HMM_SIMD && defined(__linux__)
+#if MUSCLE_HMM_SIMD
 		if (Batch.Available())
 			RepSeqIndex = Batch.Search(k, Path);
 		else

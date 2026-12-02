@@ -1,7 +1,10 @@
 #include "muscle.h"
 #include "eacluster.h"
 #include "domain_policy.h"
+#include "hmmrolling.h"
+#include "hmmsimd.h"
 #include <queue>
+#include <memory>
 
 void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
 	{
@@ -36,6 +39,121 @@ void EACluster::Clear()
 	m_ClusterMFAs.clear();
 	}
 
+namespace
+{
+void RankEACentroids(EACluster &EC, uint SeqIndex, float MinEA, vector<uint> &TopSeqIndexes)
+	{
+	uint L;
+	const byte *ByteSeq = EC.m_InputSeqs->GetByteSeq(SeqIndex, L);
+
+	vector<uint> TopWordCounts;
+	EC.m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
+	asserta(TopSeqIndexes.size() == TopWordCounts.size());
+	if (EC.m_DomainPolicy.IsActive() && SIZE(TopSeqIndexes) >= DomainLengthPolicy::kIncompProbeCount)
+		{
+		auto IsIncomp = [&](uint TargetIdx)
+			{
+			const uint LY = EC.m_InputSeqs->GetSequence(TargetIdx)->GetLength();
+			return EC.m_DomainPolicy.FailsPairEAFilter(L, LY, MinEA);
+			};
+		uint IncompTop = 0;
+		for (uint i = 0; i < DomainLengthPolicy::kIncompProbeCount; ++i)
+			if (IsIncomp(TopSeqIndexes[i]))
+				++IncompTop;
+		if (IncompTop >= DomainLengthPolicy::kIncompFilterMinHits)
+			{
+			uint OutCount = 0;
+			const uint RawCount = SIZE(TopSeqIndexes);
+			for (uint i = 0; i < RawCount; ++i)
+				{
+				if (IsIncomp(TopSeqIndexes[i]))
+					continue;
+				TopSeqIndexes[OutCount] = TopSeqIndexes[i];
+				++OutCount;
+				}
+			TopSeqIndexes.resize(OutCount);
+			}
+		}
+	}
+
+// Rankings depend on the current centroid index. A pair's EA depends only on its
+// two sequences and the domain policy, so it survives insertions and re-ranking.
+class EAClusterQueryBatch
+	{
+	struct Query
+		{
+		vector<uint> Ranked;
+		unordered_map<uint,float> Scores;
+		};
+	struct Task { uint SeqIndex, Target; float EA; };
+
+	EACluster &EC;
+	const float MinEA;
+	const uint ThreadCount;
+	uint First = 0, End = 0, RankedCentroids = 0;
+	vector<Query> Queries;
+#if MUSCLE_HMM_SIMD
+	vector<ClusteringHmmScratch> WorkerScratch;
+#endif
+
+	void RefreshFrom(uint SeqIndex)
+		{
+		RankedCentroids = SIZE(EC.m_CentroidSeqIndexes);
+		vector<Task> Tasks;
+		for (uint i = SeqIndex; i < End; ++i)
+			{
+			Query &Q = Queries[i-First];
+			RankEACentroids(EC,i,MinEA,Q.Ranked);
+			if (Q.Ranked.size() > ThreadCount) continue;
+			for (uint Target : Q.Ranked)
+				if (Q.Scores.find(Target) == Q.Scores.end())
+					Tasks.push_back({i, Target, 0});
+			}
+		if (Tasks.empty()) return;
+#pragma omp parallel for num_threads(ThreadCount) if(Tasks.size() > 1) schedule(dynamic, 1)
+		for (int i = 0; i < (int) Tasks.size(); ++i)
+			{
+			Task &T = Tasks[i];
+			ClusteringHmmScratch *Scratch = nullptr;
+#if MUSCLE_HMM_SIMD
+			Scratch = &WorkerScratch[omp_get_thread_num()];
+#endif
+			T.EA = EC.AlignSeqPair(EC.m_InputSeqs->GetLabelStr(T.SeqIndex),
+			  EC.m_InputSeqs->GetLabelStr(T.Target),Scratch);
+			}
+		for (const Task &T : Tasks)
+			Queries[T.SeqIndex-First].Scores.emplace(T.Target,T.EA);
+		}
+
+public:
+	EAClusterQueryBatch(EACluster &Owner, float Threshold, uint Threads)
+	  : EC(Owner), MinEA(Threshold), ThreadCount(Threads)
+#if MUSCLE_HMM_SIMD
+	  , WorkerScratch(Threads)
+#endif
+		{}
+
+	uint BestCentroid(uint SeqIndex, float &BestEA)
+		{
+		const uint Centroids = SIZE(EC.m_CentroidSeqIndexes);
+		if (SeqIndex == End)
+			{
+			First = SeqIndex;
+			const uint Cap = min(32u,max(4u,2*min(16u,Centroids)));
+			End = First + min(Cap,EC.m_InputSeqs->GetSeqCount()-First);
+			Queries.clear();
+			Queries.resize(End-First);
+			RefreshFrom(First);
+			}
+		else if (Centroids != RankedCentroids)
+			RefreshFrom(SeqIndex);
+
+		const Query &Q = Queries[SeqIndex-First];
+		return EC.BestRankedCentroid(SeqIndex,MinEA,BestEA,Q.Ranked,&Q.Scores);
+		}
+	};
+}
+
 void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 	{
 	AssertSameLabels(InputSeqs);
@@ -52,6 +170,10 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 	const float MinEE = (1 - MinEA);
 	uint ClusterCount = 0;
 	uint MemberCount = 0;
+	const uint Threads = GetRequestedThreadCount();
+	std::unique_ptr<EAClusterQueryBatch> Batch;
+	if (Threads >= 2 && InputSeqCount >= 16 && !Mega::m_Loaded && InputSeqs.GetMaxSeqLength() > 1024)
+		Batch.reset(new EAClusterQueryBatch(*this,MinEA,Threads));
 	for (uint SeqIndex = 0; SeqIndex < InputSeqCount; ++SeqIndex)
 		{
 		ProgressStep(SeqIndex, InputSeqCount,
@@ -60,7 +182,7 @@ void EACluster::Run(MultiSequence &InputSeqs, float MinEA)
 
 		const char *Label = m_InputSeqs->GetSequence(SeqIndex)->m_Label.c_str();
 		float BestEA;
-		uint CentroidIndex = GetBestCentroid(SeqIndex, MinEA, BestEA);
+		uint CentroidIndex = Batch ? Batch->BestCentroid(SeqIndex,BestEA) : GetBestCentroid(SeqIndex,MinEA,BestEA);
 		m_SeqIndexToCentroidIndex[SeqIndex] = CentroidIndex;
 		if (CentroidIndex == UINT_MAX)
 			{
@@ -111,45 +233,17 @@ struct CentroidCompletion
 
 uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 	{
-	uint CentroidCount = SIZE(m_CentroidSeqIndexes);
-	if (CentroidCount == 0)
-		return UINT_MAX;
-
-	uint L;
-	const byte *ByteSeq = m_InputSeqs->GetByteSeq(SeqIndex, L);
-
+	if (m_CentroidSeqIndexes.empty()) return UINT_MAX;
 	vector<uint> TopSeqIndexes;
-	vector<uint> TopWordCounts;
-	m_US.SearchSeq(ByteSeq, L, TopSeqIndexes, TopWordCounts);
-	if (m_DomainPolicy.IsActive() && SIZE(TopSeqIndexes) >= DomainLengthPolicy::kIncompProbeCount)
-		{
-		auto IsIncomp = [&](uint TargetIdx)
-			{
-			const uint LY = m_InputSeqs->GetSequence(TargetIdx)->GetLength();
-			return m_DomainPolicy.FailsPairEAFilter(L, LY, MinEA);
-			};
-		uint IncompTop = 0;
-		for (uint i = 0; i < DomainLengthPolicy::kIncompProbeCount; ++i)
-			if (IsIncomp(TopSeqIndexes[i]))
-				++IncompTop;
-		if (IncompTop >= DomainLengthPolicy::kIncompFilterMinHits)
-			{
-			uint OutCount = 0;
-			const uint RawCount = SIZE(TopSeqIndexes);
-			for (uint i = 0; i < RawCount; ++i)
-				{
-				if (IsIncomp(TopSeqIndexes[i]))
-					continue;
-				TopSeqIndexes[OutCount] = TopSeqIndexes[i];
-				TopWordCounts[OutCount] = TopWordCounts[i];
-				++OutCount;
-				}
-			TopSeqIndexes.resize(OutCount);
-			TopWordCounts.resize(OutCount);
-			}
-		}
+	RankEACentroids(*this,SeqIndex,MinEA,TopSeqIndexes);
+	return BestRankedCentroid(SeqIndex,MinEA,BestEA,TopSeqIndexes,nullptr);
+	}
+
+uint EACluster::BestRankedCentroid(uint SeqIndex, float MinEA, float &BestEA,
+  const vector<uint> &TopSeqIndexes, const unordered_map<uint,float> *Cached)
+	{
+	const uint CentroidCount = SIZE(m_CentroidSeqIndexes);
 	const uint TopCount = SIZE(TopSeqIndexes);
-	asserta(SIZE(TopWordCounts) == TopCount);
 	if (TopCount == 0)
 		return UINT_MAX;
 
@@ -171,9 +265,21 @@ uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 		return (BestEA >= MinEA && (BestEA > 0.9 || BestEA - EA > 0.3)) ||
 		  (BestEA < MinEA - 0.3 && Rank > 20);
 		};
+	if (Cached && TopCount == Workers)
+		{
+		for (uint Rank = 0; Rank < TopCount; ++Rank)
+			Consider(Rank,Cached->at(TopSeqIndexes[Rank]));
+		return BestCentroidIndex;
+		}
 	auto Score = [&](uint Rank)
 		{
-		return AlignSeqPair(Label, m_InputSeqs->GetLabelStr(TopSeqIndexes[Rank]));
+		const uint Target = TopSeqIndexes[Rank];
+		if (Cached)
+			{
+			const auto it = Cached->find(Target);
+			if (it != Cached->end()) return it->second;
+			}
+		return AlignSeqPair(Label, m_InputSeqs->GetLabelStr(Target));
 		};
 	if (Workers == 1)
 		{
@@ -210,6 +316,7 @@ uint EACluster::GetBestCentroid(uint SeqIndex, float MinEA, float &BestEA)
 		ToScore.push_back(C);
 		Ready[C.Worker] = 0;
 		};
+	const uint L = m_InputSeqs->GetSeqLength(SeqIndex);
 	const uint Base = TopCount / Workers;
 	const uint Extra = TopCount % Workers;
 	uint First = 0;
@@ -305,18 +412,13 @@ void EACluster::MakeClusterMFAs()
 	AssertSameSeqsVec(*m_InputSeqs, m_ClusterMFAs);
 	}
 
-float EACluster::AlignSeqPair(const string &Label1, const string &Label2)
+float EACluster::AlignSeqPair(const string &Label1, const string &Label2, ClusteringHmmScratch *Scratch)
 	{
-	const uint L1 = GetSeqLengthByGlobalLabel(Label1), L2 = GetSeqLengthByGlobalLabel(Label2);
-	asserta(L1 > 0 && L2 > 0);
-	vector<float> Rows(2*(size_t(L2)+1));
-	float *Post = CalcPost(Label1,Label2);
-	const float Score = CalcAlnScoreFlat(Post,L1,L2,Rows.data());
-	myfree(Post);
-	// AlignPairFlat returned a rounded EA before domain rescaling. The
-	// policy uses original input lengths even when the HMM resolves a
-	// temporary consensus under the same label.
-	const volatile float EA = Score/min(L1,L2);
+	const Sequence &X = GetGlobalInputSeqByLabel(Label1), &Y = GetGlobalInputSeqByLabel(Label2);
+	const uint LX = X.GetLength(), LY = Y.GetLength();
+	asserta(LX > 0 && LY > 0);
+	// Round before rescaling with the original input lengths, including for temporary labels.
+	const volatile float EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(LX,LY),Scratch);
 	return m_DomainPolicy.RescalePairEA(EA, GetSequenceByGlobalLabel(Label1)->GetLength(),
 	  GetSequenceByGlobalLabel(Label2)->GetLength());
 	}

@@ -21,79 +21,43 @@ float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
 // Allocate here to avoid race condition with push_back() in loop
 	SparsePosts.resize(PairCount);
 
-	int PairCounter = 0;
-	uint ThreadCount = GetRequestedThreadCount();
+	const uint ThreadCount = GetRequestedThreadCount();
+	const uint Min = min(SeqCount1, SeqCount2), Max = max(SeqCount1, SeqCount2);
+	vector<float> EAs(PairCount);
+#if MUSCLE_HMM_SIMD
+	vector<ClusteringHmmScratch> WorkerScratch(Mega::m_Loaded ? 0 : ThreadCount);
+#endif
+	int PairCounter = 0, LastProgress = -1;
 	float SumEA = 0;
-#pragma omp parallel for num_threads(ThreadCount)
+#pragma omp parallel for num_threads(ThreadCount) schedule(dynamic, 4)
 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
 		{
-		uint Min = min(SeqCount1, SeqCount2);
-		uint Max = max(SeqCount1, SeqCount2);
-		Lock();
-		ProgressStep(PairCounter++, PairCount,
-		  "%s [%u x %u, %u pairs]",
-		  ProgressStr.c_str(), Min, Max, PairCount);
-		Unlock();
+		int Done;
+#pragma omp atomic capture
+		Done = PairCounter++;
+		if ((Done & 15) == 0 || Done+1 == (int) PairCount)
+			{
+			Lock();
+			if (Done > LastProgress)
+				{
+				ProgressStep(Done, PairCount, "%s [%u x %u, %u pairs]", ProgressStr.c_str(), Min, Max, PairCount);
+				LastProgress = Done;
+				}
+			Unlock();
+			}
 
-		uint SeqIndex1 = SeqIndexes1[PairIndex];
-		uint SeqIndex2 = SeqIndexes2[PairIndex];
-		asserta(SeqIndex1 < SeqCount1);
-		asserta(SeqIndex2 < SeqCount2);
-		const string &Label1 = MSA1.GetLabelStr(SeqIndex1);
-		const string &Label2 = MSA2.GetLabelStr(SeqIndex2);
-		const uint L1 = GetSeqLengthByGlobalLabel(Label1);
-		const uint L2 = GetSeqLengthByGlobalLabel(Label2);
-
-		//const uint GSI1 = GetGSIByLabel(Label1);
-		//const uint GSI2 = GetGSIByLabel(Label2);
-		//const uint L1 = GetSeqLengthByGSI(GSI1);
-		//const uint L2 = GetSeqLengthByGSI(GSI2);
-
-		////const Sequence *gapped_seq1 = MSA1.GetSequence(SeqIndex1);
-		////const Sequence *gapped_seq2 = MSA2.GetSequence(SeqIndex2);
-		////Sequence *seq1 = gapped_seq1->CopyDeleteGaps();
-		////Sequence *seq2 = gapped_seq2->CopyDeleteGaps();
-		////const byte *ByteSeq1 = seq1->GetBytePtr();
-		////const byte *ByteSeq2 = seq2->GetBytePtr();
-		////const uint L1 = seq1->GetLength();
-		////const uint L2 = seq2->GetLength();
-
-		//float *Fwd = AllocFB(L1, L2);
-		//float *Bwd = AllocFB(L1, L2);
-		float *Post = CalcProfilePost(Label1, Label2);
-
-		//CalcFwdFlat_PProg(GSI1, L1, GSI2, L2, Fwd);
-		//CalcBwdFlat_PProg(GSI1, L1, GSI2, L2, Bwd);
-
-		////CalcFwdFlat(ByteSeq1, L1, ByteSeq2, L2, Fwd);
-		////CalcBwdFlat(ByteSeq1, L1, ByteSeq2, L2, Bwd);
-
-		////DeleteSequence(seq1);
-		////DeleteSequence(seq2);
-
-		//CalcPostFlat(Fwd, Bwd, L1, L2, Post);
-		//delete Fwd;
-		//delete Bwd;
-
-		float *DPRows = AllocDPRows(L1, L2);
-		char *TB = AllocTB(L1, L2);
-
-		string Path;
-		float Score = CalcAlnFlat(Post, L1, L2, DPRows, TB, Path);
-		myfree(DPRows);
-		myfree(TB);
-
+		const uint SeqIndex1 = SeqIndexes1[PairIndex], SeqIndex2 = SeqIndexes2[PairIndex];
+		asserta(SeqIndex1 < SeqCount1 && SeqIndex2 < SeqCount2);
+		const Sequence &X = GetGlobalInputSeqByLabel(MSA1.GetLabelStr(SeqIndex1));
+		const Sequence &Y = GetGlobalInputSeqByLabel(MSA2.GetLabelStr(SeqIndex2));
 		MySparseMx *SparsePost = new MySparseMx;
-		asserta(SparsePost);
-		SparsePost->FromPost(Post, L1, L2);
+		ClusteringHmmScratch *Scratch = nullptr;
+#if MUSCLE_HMM_SIMD
+		if (!WorkerScratch.empty()) Scratch = &WorkerScratch[omp_get_thread_num()];
+#endif
+		EAs[PairIndex] = CalcProfileEA(X,Y,*SparsePost,Scratch);
 		SparsePosts[PairIndex] = SparsePost;
-		myfree(Post);
-
-		float EA = Score/min(L1, L2);
-		Lock();
-		SumEA += EA;
-		Unlock();
 		}
-	float AvgEA = SumEA/PairCount;
-	return AvgEA;
+	for (float EA : EAs) SumEA += EA;
+	return SumEA/PairCount;
 	}

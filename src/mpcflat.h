@@ -13,6 +13,8 @@ static const uint DEFAULT_CONSISTENCY_ITERS_FLAT = 2;
 static const uint DEFAULT_REFINE_ITERS_FLAT = 100;
 
 // Multi-threaded ProbCons, flat memory layout
+class ClusteringHmmScratch;
+
 class MPCFlat
 	{
 public:
@@ -71,7 +73,7 @@ public:
 	void InitSeqs(MultiSequence *InputSeqs);
 	void InitPairs();
 	void InitDistMx();
-	void CalcPosterior(uint PairIndex);
+	void CalcPosterior(uint PairIndex, ClusteringHmmScratch *Scratch = nullptr);
 	void CalcPosteriors();
 	void Consistency();
 	void ConsIter(uint Iter);

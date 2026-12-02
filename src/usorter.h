@@ -12,9 +12,9 @@ public:
 public:
 	void Init();
 	void AddSeq(const byte *Seq, uint L, uint SeqIndex);
-	uint CharsToWord(const byte *Chars);
-	uint CharsToWord_Nucleo(const byte *Chars);
-	uint CharsToWord_Amino(const byte *Chars);
+	uint CharsToWord(const byte *Chars) const;
+	uint CharsToWord_Nucleo(const byte *Chars) const;
+	uint CharsToWord_Amino(const byte *Chars) const;
 	void SearchSeq(const byte *Seq, uint L,
 	  vector<uint> &TopSeqIndexes, vector<uint> &TopWordCounts);
 	void SearchSeq(const byte *Seq, uint L,

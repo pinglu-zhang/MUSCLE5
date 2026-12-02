@@ -1,4 +1,5 @@
 #pragma once
+#include <cassert>
 #include <memory>
 #include <new>
 
@@ -77,9 +78,32 @@ struct DynamicWorkspace
 	std::unique_ptr<int[]> indices;
 	std::unique_ptr<float[]> scores;
 	std::unique_ptr<Boundary[]> boundary;
+	std::unique_ptr<float[]> fwdTape;
+	size_t tapeCapacity = 0;
 	unsigned pitch = 0, boundarySize = 0;
 	Emissions<int *,float *> emissions;
 	Diagonal<float *> ring[3];
+
+	bool reserveTape(size_t count)
+		{
+		if (count <= tapeCapacity) return true;
+		count = max(count, tapeCapacity + tapeCapacity/2);
+		std::unique_ptr<float[]> tape(new (std::nothrow) float[count]);
+		if (!tape) return false;
+		fwdTape.swap(tape);
+		tapeCapacity = count;
+		return true;
+		}
+
+	void resetRing(unsigned ny)
+		{
+		float *rows = emissions.ey + pitch;
+		const unsigned rowPitch = (ny+16+7) & ~7u;
+		memset(rows,0,3*States*rowPitch*sizeof(float));
+		for (auto &d : ring)
+			for (auto &s : d.s)
+				{ s = rows; rows += rowPitch; }
+		}
 
 	bool prepare(const byte *x,unsigned nx,const byte *y,unsigned ny,bool band)
 		{
@@ -105,12 +129,7 @@ struct DynamicWorkspace
 		float *values = reinterpret_cast<float *>((uintptr_t(scores.get())+31) & ~uintptr_t(31));
 		emissions = {ids, ids+pitch, values, values+pitch};
 		emissions.init(x,nx,y,ny);
-		float *rows = values+2*pitch;
-		const unsigned rowPitch = (ny+16+7) & ~7u;
-		memset(rows,0,3*States*rowPitch*sizeof(float));
-		for (auto &d : ring)
-			for (auto &s : d.s)
-				{ s = rows; rows += rowPitch; }
+		resetRing(ny);
 		return true;
 		}
 	};
@@ -130,9 +149,47 @@ static void decode(float *out, const float *matches, int d,int ny,int lo,int hi,
 		}
 	}
 
+__attribute__((optimize("no-tree-vectorize","no-associative-math")))
+static void decodeSparse(const float *fwd, const float *bwd, int d, int lo, int len,
+  float total, alnrow::SparsePostBuf &sparse)
+	{
+	auto append = [&](int k, float score)
+		{
+		const int j = lo+k;
+		const float prob = score >= LOG_ONE ? 1.0f : expf(score);
+		sparse.revTriples.push_back({uint32_t(d-j-1), uint32_t(j-1), prob});
+		};
+	int k = 0;
+	for (; len-k >= 8; k += 8)
+		{
+		const V sum = rounded(_mm256_add_ps(load(fwd+k), load(bwd+k)));
+		const V sc = _mm256_sub_ps(sum, splat(total));
+		unsigned keep = unsigned(_mm256_movemask_ps(_mm256_cmp_ps(sc,splat(MIN_SPARSE_SCORE),_CMP_GE_OQ)));
+		if (keep)
+			{
+			alignas(32) float scores[8];
+			_mm256_store_ps(scores, sc);
+			do
+				{
+				const int bit = __builtin_ctz(keep);
+				append(k+bit, scores[bit]);
+				keep &= keep-1;
+				}
+			while (keep);
+			}
+		}
+	for (; k < len; ++k)
+		{
+		volatile float sum = fwd[k]+bwd[k];
+		const float score = sum-total;
+		if (score >= MIN_SPARSE_SCORE) append(k, score);
+		}
+	}
+
 template<int Radius, class Work>
 static bool calculate(const byte *X,int nx,const byte *Y,int ny,float *out,
-  Work &work, Boundary *boundary = nullptr)
+  Work &work, Boundary *boundary = nullptr, alnrow::RowSpan *spans = nullptr,
+  alnrow::SparsePostBuf *sparse = nullptr, float *tape = nullptr)
 	{
 #include "hmmscores.h"
 	const auto &e = work.emissions;
@@ -141,7 +198,11 @@ static bool calculate(const byte *X,int nx,const byte *Y,int ny,float *out,
 	// escape through any match or insertion state retries the full matrix.
 	auto center = [nx,ny](int d) { return (d*ny+(nx+ny)/2)/(nx+ny); };
 	if (Radius)
-		std::fill_n(out,size_t(nx)*ny,0.0f);
+		{
+		if (sparse) sparse->revTriples.clear();
+		else if (spans) std::fill_n(spans,nx,alnrow::RowSpan{uint32_t(ny),0});
+		else std::fill_n(out,size_t(nx)*ny,0.0f);
+		}
 	zeroCell(*old,0);
 	zeroCell(*prev,0);
 	zeroCell(*prev,1);
@@ -168,7 +229,14 @@ static bool calculate(const byte *X,int nx,const byte *Y,int ny,float *out,
 			put(cur->s[JY]+j,logadd(load(prev->s[JY]+j-1)+splat(tJJ),left+splat(tMJ))+ey);
 			}
 		if (d==2) cur->s[M][1]=tSM+MatchScore[X[0]][Y[0]];
-		for (int j=lo;j<=hi;++j) out[(d-j-1)*ny+j-1]=cur->s[M][j];
+		if (Radius && sparse)
+			{
+			const int len = hi-lo+1;
+			std::memcpy(tape, cur->s[M]+lo, size_t(len)*sizeof(float));
+			tape += len;
+			}
+		else
+			for (int j=lo;j<=hi;++j) out[(d-j-1)*ny+j-1]=cur->s[M][j];
 		if (d<=nx && (!Radius || mid<=Radius))
 			{
 			zeroCell(*cur,0);
@@ -261,7 +329,24 @@ static bool calculate(const byte *X,int nx,const byte *Y,int ny,float *out,
 				zeroCell(*cur,hi+1);
 				}
 			}
-		decode(out,cur->s[M],d,ny,lo,hi,total);
+		if (Radius && sparse)
+			{
+			const int len = hi-lo+1;
+			tape -= len;
+			decodeSparse(tape, cur->s[M]+lo, d, lo, len, total, *sparse);
+			}
+		else
+			decode(out,cur->s[M],d,ny,lo,hi,total);
+		if (Radius && spans)
+			for (int j=lo;j<=hi;++j)
+				{
+				auto &span=spans[d-j-1];
+				// For a fixed row the backward sweep visits descending,
+				// consecutive columns. The first one is the exclusive end.
+				assert(span.hi == 0 || span.lo == uint32_t(j));
+				if (span.hi == 0) span.hi = uint32_t(j);
+				span.lo = uint32_t(j-1);
+				}
 		std::swap(old,prev); std::swap(prev,cur);
 		}
 	return true;
@@ -273,24 +358,27 @@ inline bool useBand(int nx,int ny)
 	return shorter>=160 && 5*shorter>=3*longer;
 	}
 
-template<class Work>
-static void calculateGuarded(const byte *x,int nx,const byte *y,int ny,float *out,
-  Work &work, Boundary *boundary)
+enum class Output { Unavailable, Dense, Banded };
+enum class BandResult { Accepted, Escaped, Unavailable };
+
+static DynamicWorkspace &dynamicWorkspace()
 	{
-	if (calculate<48>(x,nx,y,ny,out,work,boundary))
-		return;
-	calculate<0>(x,nx,y,ny,out,work);
+	static thread_local DynamicWorkspace work;
+	return work;
 	}
 
-static void calculateShort(const byte *x, int nx, const byte *y, int ny, float *out,bool guarded)
+static Output calculateDense(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out)
 	{
-	Workspace<ShortLimit> work(x, nx, y, ny);
-	if (guarded && useBand(nx,ny))
+	if (nx <= ShortLimit && ny <= ShortLimit)
 		{
-		Boundary boundary[2*ShortLimit+1];
-		calculateGuarded(x,nx,y,ny,out,work,boundary);
+		Workspace<ShortLimit> work(x,nx,y,ny);
+		calculate<0>(x,nx,y,ny,out,work);
+		return Output::Dense;
 		}
-	else calculate<0>(x,nx,y,ny,out,work);
+	auto &work = dynamicWorkspace();
+	if (!work.prepare(x,nx,y,ny,false)) return Output::Unavailable;
+	calculate<0>(x,nx,y,ny,out,work);
+	return Output::Dense;
 	}
 
 inline bool eligible(unsigned nx, unsigned ny)
@@ -299,21 +387,66 @@ inline bool eligible(unsigned nx, unsigned ny)
 	  (nx >= 32 && ny >= 32 && nx <= LargeLimit && ny <= LargeLimit);
 	}
 
-// The caller has checked eligible(). Long pairs historically used the full
-// rolling matrix, including when the profile policy requests a guard.
-static bool tryDiagonal(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out,bool guarded)
+template<int Radius>
+static BandResult tryBand(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out,
+  DynamicWorkspace &work, alnrow::RowSpan *spans, alnrow::SparsePostBuf *sparse)
 	{
-	if (nx <= ShortLimit && ny <= ShortLimit)
+	if (sparse && !work.reserveTape((size_t(nx)+ny+1)*(2*Radius+1)))
+		return BandResult::Unavailable;
+	return calculate<Radius>(x,nx,y,ny,out,work,work.boundary.get(),spans,sparse,work.fwdTape.get())
+	  ? BandResult::Accepted : BandResult::Escaped;
+	}
+
+// Both output layouts use the same artificial edges and radius retries.
+static BandResult tryBands(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out,
+  alnrow::RowSpan *spans, alnrow::SparsePostBuf *sparse)
+	{
+	auto &work = dynamicWorkspace();
+	if (!work.prepare(x,nx,y,ny,true)) return BandResult::Unavailable;
+	const unsigned longest = max(nx,ny);
+	if (longest <= MediumLimit)
+		return tryBand<48>(x,nx,y,ny,out,work,spans,sparse);
+	if (longest <= 2560)
 		{
-		calculateShort(x,nx,y,ny,out,guarded);
-		return true;
+		const auto result = tryBand<96>(x,nx,y,ny,out,work,spans,sparse);
+		if (result != BandResult::Escaped) return result;
+		work.resetRing(ny);
 		}
-	const bool band = guarded && nx <= MediumLimit && ny <= MediumLimit && useBand(nx,ny);
-	static thread_local DynamicWorkspace work;
-	if (!work.prepare(x,nx,y,ny,band))
-		return false;
-	if (band) calculateGuarded(x,nx,y,ny,out,work,work.boundary.get());
-	else calculate<0>(x,nx,y,ny,out,work);
-	return true;
+	const auto result = tryBand<256>(x,nx,y,ny,out,work,spans,sparse);
+	if (result != BandResult::Escaped || longest <= 2560 || min(nx,ny) <= MediumLimit)
+		return result;
+	work.resetRing(ny);
+	return tryBand<512>(x,nx,y,ny,out,work,spans,sparse);
+	}
+
+// The caller has checked eligible() and useBand(). Only an accepted attempt
+// publishes CSR rows. A later attempt starts a fresh backward sweep.
+static BandResult tryDiagonalBandedSparse(const byte *x,unsigned nx,const byte *y,unsigned ny,
+  alnrow::SparsePostBuf &sparse)
+	{
+	try
+		{
+		const auto result = tryBands(x,nx,y,ny,nullptr,nullptr,&sparse);
+		if (result == BandResult::Accepted)
+			{
+			sparse.BuildRows(nx);
+			sparse.RowScratch.reserve(2*size_t(ny)+1);
+			}
+		return result;
+		}
+	catch (const std::bad_alloc &) { return BandResult::Unavailable; }
+	}
+
+// The caller has checked eligible().
+static Output tryDiagonal(const byte *x,unsigned nx,const byte *y,unsigned ny,float *out,
+  bool guarded, alnrow::RowSpan *spans = nullptr)
+	{
+	if (guarded && useBand(nx,ny))
+		{
+		const auto result = tryBands(x,nx,y,ny,out,spans,nullptr);
+		if (result == BandResult::Accepted) return Output::Banded;
+		if (result == BandResult::Unavailable) return Output::Unavailable;
+		}
+	return calculateDense(x,nx,y,ny,out);
 	}
 } // namespace diagonal_hmm

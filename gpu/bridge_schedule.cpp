@@ -10,7 +10,7 @@ bool BuildCudaBridgeSchedule(MPCFlat &, unsigned, CudaBridgeSchedule &)
 	return false;
 	}
 #else
-static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys)
+static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys,size_t budget)
 	{
 	const uint LX=M.GetSeqLength(X);
 	// Dense or unusual inputs can use the existing pair kernel independently.
@@ -22,7 +22,7 @@ static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys)
 		Bytes += size_t(nnz)*(sizeof(SumRow)+sizeof(uint))
 		  + size_t((LX+Lanes-1)/Lanes+1+XY.m_LY)*sizeof(uint);
 		}
-	return Bytes<=WorkerBudget;
+	return Bytes<=budget;
 	}
 
 // Reproduce the CPU grouping because cross-block pairs have a different
@@ -31,7 +31,10 @@ bool BuildCudaBridgeSchedule(MPCFlat &m,unsigned iter,CudaBridgeSchedule &out)
 	{
 	const unsigned n=m.GetSeqCount();
 	if (n<48 || n>1024 || omp_in_parallel()) return false;
-	BridgePlan plan(m,iter);
+	unsigned longest=0;
+	for (unsigned i=0;i<n;++i) longest=max(longest,m.GetSeqLength(i));
+	const size_t rowBudget=EffectiveRowBudget(longest), workBudget=EffectiveWorkerBudget(longest);
+	BridgePlan plan(m,iter,longest);
 	const unsigned blocks=(unsigned(plan.Active.size())+BridgeBlock-1)/BridgeBlock;
 	vector<uint64> need(n);
 	for (unsigned i=0;i<n;++i) need[i]=uint64(blocks)*(m.GetSeqLength(i)+1)*sizeof(uint);
@@ -57,10 +60,10 @@ bool BuildCudaBridgeSchedule(MPCFlat &m,unsigned iter,CudaBridgeSchedule &out)
 	for (unsigned hi=n;hi>1;)
 		{
 		unsigned lo=hi-1;uint64 used=need[lo];
-		while (lo>1 && hi-lo<TargetBlock && used+need[lo-1]<=RowBudget) used+=need[--lo];
-		if (used<=RowBudget)
+		while (lo>1 && hi-lo<TargetBlock && used+need[lo-1]<=rowBudget) used+=need[--lo];
+		if (used<=rowBudget)
 			for (unsigned x=0;x<lo;++x)
-				if (cudaTargetsFit(m,x,lo,hi,maxKeys))
+				if (cudaTargetsFit(m,x,lo,hi,maxKeys,workBudget))
 					fill(out.blocked.begin()+x*n+lo,out.blocked.begin()+x*n+hi,1);
 		hi=lo;
 		}

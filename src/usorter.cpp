@@ -22,7 +22,7 @@ void USorter::Init()
 	m_Rows.resize(m_DictSize);
 	}
 
-uint USorter::CharsToWord(const byte *Chars)
+uint USorter::CharsToWord(const byte *Chars) const
 	{
 	if (g_Alpha == ALPHA_Amino)
 		return CharsToWord_Amino(Chars);
@@ -32,7 +32,7 @@ uint USorter::CharsToWord(const byte *Chars)
 	return UINT_MAX;
 	}
 
-uint USorter::CharsToWord_Amino(const byte *Chars)
+uint USorter::CharsToWord_Amino(const byte *Chars) const
 	{
 	uint Word = 0;
 	for (uint i = 0; i < m_WordLength; ++i)
@@ -46,7 +46,7 @@ uint USorter::CharsToWord_Amino(const byte *Chars)
 	return Word;
 	}
 
-uint USorter::CharsToWord_Nucleo(const byte *Chars)
+uint USorter::CharsToWord_Nucleo(const byte *Chars) const
 	{
 	uint Word = 0;
 	for (uint i = 0; i < m_WordLength; ++i)
