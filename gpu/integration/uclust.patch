@@ -85,7 +85,55 @@
  				D.EA = ScoreCentroid(*Seqs[D.Query],*Seqs[D.Target],
  				  WorkerScratch[omp_get_thread_num()],U.m_MinEA,D.Path);
  				}
-@@ -434,7 +479,7 @@
+@@ -407,0 +453,33 @@
++	const bool verifyRanks = g_UseCudaBackend && getenv("MUSCLE_CUDA_VERIFY");
++	vector<vector<uint>> deviceRanks;
++	if (g_UseCudaBackend && CudaUSorterActive() && FragIndexes.size() >= 64 &&
++	  m_US.m_IndexSeqIndexes.size() >= 128)
++		{
++		deviceRanks.resize(FragIndexes.size());
++		vector<const byte *> seqs;
++		vector<uint> lengths;
++		vector<USorterGpuCand> hits;
++		for (size_t k = 0; k < FragIndexes.size(); )
++			{
++			const uint count = uint(min<size_t>(256,FragIndexes.size()-k));
++			seqs.resize(count);
++			lengths.resize(count);
++			for (uint j = 0; j < count; ++j)
++				{
++				const Sequence &seq = *m_InputSeqs->GetSequence(FragIndexes[k+j]);
++				seqs[j] = seq.GetBytePtr();
++				lengths[j] = seq.GetLength();
++				}
++			if (!CudaUSorterRankBatch(m_US,seqs.data(),lengths.data(),count,FragMaxRejects,hits))
++				{ deviceRanks.clear(); break; }
++			for (uint j = 0; j < count; ++j)
++				for (uint i = 0; i < FragMaxRejects; ++i)
++					{
++					const auto &hit = hits[j*FragMaxRejects+i];
++					if (!hit.count) break;
++					deviceRanks[k+j].push_back(m_US.m_IndexSeqIndexes[hit.targetIdx]);
++					}
++			k += count;
++			}
++		}
++
+@@ -424,0 +503,13 @@
++				if (!deviceRanks.empty())
++					{
++					ranks[p].swap(deviceRanks[k+p]);
++					if (verifyRanks)
++						{
++						vector<uint> expected;
++						const bool previous = CudaUSorterSetBypass(true);
++						m_US.SearchSeq(x.GetBytePtr(),x.GetLength(),expected,WordCounts,FragMaxRejects);
++						CudaUSorterSetBypass(previous);
++						if (expected != ranks[p]) Die("CUDA fragment rank mismatch at query %u",FragIndexes[k+p]);
++						}
++					continue;
++					}
+@@ -434,7 +525,7 @@
  					if (!ranks[p].empty())
  						tasks[count++] = {m_InputSeqs->GetSequence(FragIndexes[k+p]),
  						  m_InputSeqs->GetSequence(ranks[p][0]), p};
@@ -94,7 +142,7 @@
  				  [&](size_t p, float ea, uint, uint, const AlnSpanStats &) { firstEA[p] = ea; });
  				}
  #endif
-@@ -532,6 +577,8 @@
+@@ -532,6 +623,8 @@
  	if (!QueryOrder) InputSeqs.GetLengthOrder(LengthOrder);
  	const vector<uint> &Order = QueryOrder ? *QueryOrder : LengthOrder;
  	const uint QueryCount = SIZE(Order);
@@ -103,7 +151,7 @@
  #if MUSCLE_HMM_SIMD
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
  #endif
-@@ -623,11 +670,67 @@
+@@ -623,11 +716,96 @@
  void UClust::ClusterShard(const vector<uint> &Queries, const vector<uint> &BandRank, uint MinBand,
    uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
  	{
@@ -113,6 +161,17 @@
 +	CudaClusterWorkerScope shardWorker(CudaBatchDeviceEligible() && Stride > 1 &&
 +	  omp_get_thread_num() < int(CudaScoreWorkerLimit()));
  	USorter Bands[4];
++	const bool device = CudaBatchDeviceEligible();
++	struct ShardSorterScope
++		{
++		USorter *bands;
++		bool active, previous;
++		~ShardSorterScope()
++			{
++			if (active) for (uint i = 0; i < 4; ++i) CudaUSorterReset(bands+i);
++			CudaUSorterSetBypass(previous);
++			}
++		} shardSorters{Bands,device,CudaUSorterSetBypass(!device)};
  	for (auto &B : Bands) B.Init();
  	vector<uint> Cand, Ranked(MAX_REJECTS), WordCounts;
  	vector<float> Scores(MAX_REJECTS);
@@ -123,8 +182,11 @@
 +	vector<ShardRank> snapshots;
 +	vector<vector<uint>> words, targets;
 +	vector<uint> overlaps, added[4];
++	constexpr uint GpuLimit = MAX_REJECTS*6;
++	vector<USorterGpuCand> baseRanks[4], plannedRanks[4];
++	uint baseSize[4] = {};
 +	auto rank = [&](const Sequence &X, uint b, bool relaxed, uint *out, vector<uint> &cand,
-+	  vector<uint> &counts, USorter *bands, const vector<uint> *delta, size_t j)
++	  vector<uint> &counts, USorter *bands, const vector<uint> *delta, size_t j, bool planned = false)
 +		{
 +		const uint L = X.GetLength();
 +		const uint probe = relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
@@ -136,13 +198,32 @@
 +			if (!delta) index.SearchSeq(X.GetBytePtr(), L, cand, counts, limit);
 +			else
 +				{
-+				const auto &base = snapshots[j].counts[band-b];
-+				if (delta[band].empty()) index.RankFromCounts(base,limit,cand);
++				const auto &cached = delta[band].empty() ? baseRanks[band] : plannedRanks[band];
++				if ((delta[band].empty() || planned) && !cached.empty())
++					{
++					cand.clear();
++					for (uint r = 0; r < limit; ++r)
++						{
++						const auto &hit = cached[j*GpuLimit+r];
++						if (!hit.count) break;
++						cand.push_back(index.m_IndexSeqIndexes[hit.targetIdx]);
++						}
++					}
 +				else
 +					{
-+					counts = base;
-+					for (uint k : delta[band]) counts.push_back(overlaps[j*words.size()+k]);
-+					index.RankFromCounts(counts,limit,cand);
++					auto &base = snapshots[j].counts[band-b];
++					if (base.empty() && baseSize[band])
++						{
++						Bands[band].CountWords(words[j],base);
++						base.resize(baseSize[band]);
++						}
++					if (delta[band].empty()) index.RankFromCounts(base,limit,cand);
++					else
++						{
++						counts = base;
++						for (uint k : delta[band]) counts.push_back(overlaps[j*words.size()+k]);
++						index.RankFromCounts(counts,limit,cand);
++						}
 +					}
 +				}
 +			for (uint t : cand)
@@ -158,20 +239,16 @@
 +		if (MinBand == 0 && m_DomainPolicy.IsActive() && b+1 < 4) collect(b+1,MAX_REJECTS*4);
 +		return count;
 +		};
-+	const bool device = CudaBatchDeviceEligible();
 +	const bool verifyRanks = device && getenv("MUSCLE_CUDA_VERIFY");
-+	struct ShardSorterScope
-+		{
-+		bool previous;
-+		ShardSorterScope() : previous(CudaUSorterSetBypass(true)) {}
-+		~ShardSorterScope() { CudaUSorterSetBypass(previous); }
-+		} shardSorterScope;
 +	size_t batchStart = First, batchEnd = First;
 +	vector<vector<CudaShardTrial>> prefetched;
++	vector<vector<uint>> revised;
++	vector<uint> predicted[4];
++	vector<std::pair<uint,uint>> predictedSizes;
  	for (size_t k = First; k < Queries.size(); k += Stride)
  		{
  		const uint q = Queries[k];
-@@ -642,28 +745,115 @@
+@@ -642,28 +820,199 @@
  			}
  		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
  		const bool Relaxed = MinEA < m_MinEA;
@@ -186,7 +263,7 @@
 +					size += Bands[i+1].m_IndexSeqIndexes.size();
 +				widest = max(widest,size);
 +				}
-+			const size_t window = max(size_t(1),min(size_t(128),(size_t(64)<<20)/sizeof(uint)/widest));
++			const size_t window = max(size_t(1),min(size_t(256),(size_t(64)<<20)/sizeof(uint)/widest));
 +			const uint n = uint(min(window,1+(Queries.size()-1-k)/Stride));
 +			batchStart = k;
 +			batchEnd = k+size_t(n)*Stride;
@@ -198,6 +275,8 @@
 +			vector<float> thresholds(n);
 +			snapshots.clear();
 +			snapshots.resize(n);
++			vector<const byte *> pointers(n);
++			vector<uint> lengths(n);
 +			const uint workers = min(ScoreThreads, 8u);
 +#pragma omp parallel for num_threads(workers) if(workers > 1) schedule(static)
 +			for (int j = 0; j < int(n); ++j)
@@ -205,17 +284,33 @@
 +				const uint id = queries[j] = Queries[k+size_t(j)*Stride];
 +				const Sequence &seq = *m_InputSeqs->GetSequence(id);
 +				const uint band = bands[j] = LengthBand(seq.GetLength(),m_DomainPolicy);
++				pointers[j] = seq.GetBytePtr();
++				lengths[j] = seq.GetLength();
 +				targets[j].clear();
 +				words[j].clear();
 +				if (band < MinBand) continue;
 +				thresholds[j] = IsProtectedBandSeq(band,BandRank[id]) ? m_MinEA : RoundMinEA;
-+				uint out[MAX_REJECTS];
-+				vector<uint> cand, counts;
 +				Bands[band].EncodeWords(seq.GetBytePtr(),seq.GetLength(),words[j]);
-+				Bands[band].CountWords(words[j],snapshots[j].counts[0]);
-+				if (MinBand == 0 && m_DomainPolicy.IsActive() && band+1 < 4)
-+					Bands[band+1].CountWords(words[j],snapshots[j].counts[1]);
-+				const uint nr = rank(seq,band,thresholds[j]<m_MinEA,out,cand,counts,Bands,added,j);
++				}
++			for (uint i = 0; i < 4; ++i)
++				{
++				baseRanks[i].clear();
++				plannedRanks[i].clear();
++				baseSize[i] = uint(Bands[i].m_IndexSeqIndexes.size());
++				const bool needed = std::any_of(bands.begin(),bands.end(),[&](uint b) {
++				  return b >= MinBand && (b == i || (!MinBand && m_DomainPolicy.IsActive() && b+1 == i));
++				});
++				if (needed && baseSize[i] >= 256)
++					CudaUSorterRankBatch(Bands[i],pointers.data(),lengths.data(),n,GpuLimit,baseRanks[i]);
++				}
++#pragma omp parallel for num_threads(workers) if(workers > 1) schedule(static)
++			for (int j = 0; j < int(n); ++j)
++				{
++				if (bands[j] < MinBand) continue;
++				uint out[MAX_REJECTS];
++				vector<uint> cand,counts;
++				const Sequence &seq = *m_InputSeqs->GetSequence(queries[j]);
++				const uint nr = rank(seq,bands[j],thresholds[j]<m_MinEA,out,cand,counts,Bands,added,j);
 +				targets[j].assign(out,out+nr);
 +				}
 +			CudaShardWordOverlaps(words,Bands[0].m_DictSize,overlaps);
@@ -223,35 +318,89 @@
 +			const bool packets = BatchHmmEnabled(m_MillionScale);
 +			CudaPrefetchShard(*m_InputSeqs,queries,targets,thresholds,packets,prefetched);
 +
-+			// Predict admissions from scores against the frozen index. Prefetch
-+			// changed ranks in bulk. Only the serial loop below commits them.
-+			USorter projected[4];
-+			vector<uint> predicted[4];
-+			for (uint i = 0; i < 4; ++i)
-+				projected[i].m_IndexSeqIndexes = Bands[i].m_IndexSeqIndexes;
-+			vector<vector<uint>> revised(n);
-+			for (uint j = 0; j < n; ++j)
++			// New centroids can change both the candidates and the order of
++			// equal counts. Refine the speculative admission prefix in batches.
++			// The real loop below commits in input order against its live prefix.
++			predictedSizes.resize(n);
++			revised = targets;
++			auto admission = [&](uint j, bool &unknown)
 +				{
-+				const uint band = bands[j];
-+				if (band < MinBand) continue;
-+				const Sequence &seq = *m_InputSeqs->GetSequence(queries[j]);
-+				if (!predicted[band].empty() || (band+1 < 4 && !predicted[band+1].empty()))
++				const auto &ids = revised[j];
++				const auto &trials = prefetched[j];
++				for (uint r = 0; r < ids.size(); ++r)
 +					{
-+					uint out[MAX_REJECTS];
-+					const uint nr = rank(seq,band,thresholds[j]<m_MinEA,out,Cand,WordCounts,
-+					  projected,predicted,j);
-+					revised[j].assign(out,out+nr);
-+					if (revised[j] == targets[j]) revised[j].clear();
++					const auto it = std::find_if(trials.begin(),trials.end(),
++					  [&](const CudaShardTrial &t) { return t.target == ids[r]; });
++					if (it == trials.end()) { unknown = true; continue; }
++					if (r && packets && ids.size() >= 4)
++						{
++						if (it->batch < 0) unknown = true;
++						if (it->batch < thresholds[j]) continue;
++						}
++					if (it->scalar < 0) unknown = true;
++					if (it->scalar >= thresholds[j]) return false;
 +					}
-+				if (seq.GetLength() >= Bands[band].m_WordLength &&
-+				  std::none_of(prefetched[j].begin(),prefetched[j].end(),
-+				    [&](const CudaShardTrial &t) { return t.scalar >= thresholds[j]; }))
++				return lengths[j] >= Bands[bands[j]].m_WordLength;
++				};
++			vector<uint> rankedPrefix[4];
++			for (unsigned round = 0; round < 4; ++round)
++				{
++				USorter projected[4];
++				vector<uint> sizes[4];
++				for (uint i = 0; i < 4; ++i)
 +					{
-+					predicted[band].push_back(j);
-+					projected[band].m_IndexSeqIndexes.push_back(queries[j]);
++					predicted[i].clear();
++					sizes[i].resize(n);
++					projected[i].m_IndexSeqIndexes = Bands[i].m_IndexSeqIndexes;
 +					}
++				vector<byte> admits(n,0);
++				for (uint j = 0; j < n; ++j)
++					{
++					const uint b = bands[j];
++					for (uint i = 0; i < 4; ++i) sizes[i][j] = uint(predicted[i].size());
++					predictedSizes[j] = {sizes[b][j], b < 3 ? sizes[b+1][j] : 0u};
++					bool unknown = false;
++					if (b >= MinBand && admission(j,unknown))
++						{
++						admits[j] = 1;
++						predicted[b].push_back(j);
++						}
++					}
++				for (uint i = 0; i < 4; ++i)
++					{
++					if (predicted[i] == rankedPrefix[i]) continue;
++					plannedRanks[i].clear();
++					rankedPrefix[i] = predicted[i];
++					if (!baseRanks[i].empty() && !predicted[i].empty())
++						CudaUSorterRankAdded(Bands[i],n,GpuLimit,overlaps,predicted[i],sizes[i],plannedRanks[i]);
++					}
++				vector<vector<uint>> missing(n);
++				vector<uint> delta[4];
++				bool complete = true;
++				for (uint j = 0; j < n; ++j)
++					{
++					const uint b = bands[j];
++					if (b < MinBand) continue;
++					if (sizes[b][j] || (!MinBand && m_DomainPolicy.IsActive() && b < 3 && sizes[b+1][j]))
++						{
++						uint out[MAX_REJECTS];
++						const Sequence &seq = *m_InputSeqs->GetSequence(queries[j]);
++						const uint nr = rank(seq,b,thresholds[j]<m_MinEA,out,Cand,WordCounts,projected,delta,j,true);
++						revised[j].assign(out,out+nr);
++						}
++					else revised[j] = targets[j];
++					bool unknown = false;
++					if (admission(j,unknown) != bool(admits[j])) complete = false;
++					if (unknown) { complete = false; missing[j] = revised[j]; }
++					if (admits[j])
++						{
++						delta[b].push_back(j);
++						projected[b].m_IndexSeqIndexes.push_back(queries[j]);
++						}
++					}
++				if (complete) break;
++				CudaPrefetchShard(*m_InputSeqs,queries,missing,thresholds,packets,prefetched);
 +				}
-+			CudaPrefetchShard(*m_InputSeqs,queries,revised,thresholds,packets,prefetched);
 +			}
  		uint Count = 0;
 -		auto collect = [&](uint band, uint probe)
@@ -274,11 +423,23 @@
 +			Count = uint(targets[slot].size());
 +			std::copy(targets[slot].begin(),targets[slot].end(),Ranked.begin());
 +			}
++		else if (device && predictedSizes[slot].first == added[b].size() &&
++		  std::equal(added[b].begin(),added[b].end(),predicted[b].begin()) &&
++		  (MinBand || !m_DomainPolicy.IsActive() || b == 3 ||
++		   (predictedSizes[slot].second == added[b+1].size() &&
++		    std::equal(added[b+1].begin(),added[b+1].end(),predicted[b+1].begin()))))
++			{
++			const auto &ids = revised[slot];
++			Count = uint(ids.size());
++			std::copy(ids.begin(),ids.end(),Ranked.begin());
++			}
 +		else Count = rank(X,b,Relaxed,Ranked.data(),Cand,WordCounts,Bands,device ? added : nullptr,slot);
 +		if (verifyRanks)
 +			{
 +			uint reference[MAX_REJECTS];
++			const bool previous = CudaUSorterSetBypass(true);
 +			const uint nr = rank(X,b,Relaxed,reference,Cand,WordCounts,Bands,nullptr,0);
++			CudaUSorterSetBypass(previous);
 +			if (Count != nr || !std::equal(reference,reference+nr,Ranked.begin()))
 +				Die("CUDA shard rank mismatch for sequence %u",q);
 +			}
@@ -304,7 +465,7 @@
  #if MUSCLE_HMM_SIMD
  			if (!Mega::m_Loaded)
  				{
-@@ -686,9 +876,14 @@
+@@ -686,9 +1035,14 @@
  			else
  				{
  				BatchHmmTask tasks[MAX_REJECTS];
@@ -321,7 +482,7 @@
  				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
  				for (uint r = 1; r < Count; ++r)
  					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)
-@@ -697,7 +892,11 @@
+@@ -697,7 +1051,11 @@
  			}
  		else
  #endif
@@ -334,7 +495,7 @@
  			{
  			const uint Team = min(ScoreThreads, Count);
  #pragma omp parallel num_threads(Team)
-@@ -722,6 +921,7 @@
+@@ -722,6 +1080,7 @@
  			{
  			Path.clear();
  			Bands[b].AddSeq(X.GetBytePtr(), L, q);
@@ -342,3 +503,5 @@
  			}
  		}
  	}
+@@ -731,0 +1091 @@
++	CudaSharedInputScope sharedWords(g_UseCudaBackend && Order.size() > ShardTarget);

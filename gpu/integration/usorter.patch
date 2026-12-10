@@ -12,7 +12,7 @@
  
  	m_Rows.clear();
  	m_Rows.resize(m_DictSize);
-+	if (g_UseCudaBackend && !omp_in_parallel()) CudaUSorterReset(this);
++	if (g_UseCudaBackend && (!omp_in_parallel() || CudaResidentWorker())) CudaUSorterReset(this);
  	}
  
  uint USorter::CharsToWord(const byte *Chars) const
@@ -20,7 +20,7 @@
  			m_Rows[Word].push_back(Index);
  		}
  	m_IndexSeqIndexes.push_back(SeqIndex);
-+	if (g_UseCudaBackend && !omp_in_parallel()) CudaUSorterAddSeq(this, Seq, L, SeqIndex);
++	if (g_UseCudaBackend && (!omp_in_parallel() || CudaResidentWorker())) CudaUSorterAddSeq(this, Seq, L, SeqIndex);
  	}
  
  namespace {

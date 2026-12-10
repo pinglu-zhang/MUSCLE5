@@ -240,14 +240,24 @@ bool cudaBlockedConsistency(MPCFlat &m)
         auto &bounds = cw.bounds;
         auto &blocked = cw.blocked;
         auto &dense = pairHmmWorkspace().matrix;
-        dense.reserve(std::size_t(std::min(tileRows, residues)) * residues);
+        const bool tiled = indexed && !exactLarge && n >= 256;
+        const size_t pitch = tiled ? ((size_t(residues)+31)&~size_t(31)) : residues;
+        dense.reserve(std::size_t(std::min(tileRows, residues)) * pitch);
         a.reserve(nnz);
         links.reserve(nnz);
         neighbors.reserve(2 * nnz);
         ds.reserve(residues + 1);
         owner.upload(owners.data(), owners.size());
         Graph g{links.ptr, neighbors.ptr, nullptr, ds.ptr, owner.ptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, dense.ptr, residues, n, 0};
+            nullptr, dense.ptr, residues, n, 0, 0, nullptr};
+        if (tiled) {
+            g.panelRows = std::min(tileRows,residues);
+            std::vector<unsigned> panelStarts(n);
+            for (unsigned i = 0; i < n; ++i)
+                panelStarts[i] = (start[i]&~31u)*g.panelRows + (start[i]&31u);
+            cw.panelStarts.upload(panelStarts.data(),n);
+            g.panelStarts = cw.panelStarts.ptr;
+        }
         auto &termStarts = cw.termStarts;
         unsigned termCapacity = 2 * nnz;
         const unsigned *termBase[2] = {};
@@ -361,7 +371,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                     ++hi;
                 const unsigned rows = start[hi] - start[lo], edges = firstEdge[hi] - firstEdge[lo];
                 if (edges) {
-                    checkCuda(cudaMemset(dense.ptr, 0, std::size_t(rows) * residues * sizeof(float)));
+                    checkCuda(cudaMemsetAsync(dense.ptr,0,size_t(g.panelRows ? g.panelRows : rows)*pitch*sizeof(float)));
                     if (exactLarge)
                         updateExactTile(g, src.ptr, dst.ptr, lo, hi, start[lo], rows, bySequence);
                     else {
@@ -512,12 +522,13 @@ void syncPairHmmModel(PairHmmWorkspace &ws)
     }
 }
 
-bool useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs,
-    const std::vector<IdPair> &pairs, std::vector<Prepared> &work)
+namespace {
+const PairHmmWorkspace *sharedInput = nullptr;
+
+bool prepareResidentInput(PairHmmWorkspace &ws)
 {
     const unsigned n = GetGlobalMSSeqCount();
-    if (!optset_super5 || n < 64 || ws.inputTableDeclined || CudaResidentWorker())
-        return false;
+    if (!optset_super5 || n < 64 || ws.inputTableDeclined) return false;
     if (ws.inputOffsets.empty()) {
         std::vector<unsigned> starts(n+1);
         std::size_t total = 0, freeBytes = 0, deviceBytes = 0;
@@ -554,24 +565,59 @@ bool useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs
             return false;
         }
     }
-    std::vector<int> offsets;
-    offsets.reserve(seqs.size());
-    for (const auto &s : seqs) {
-        auto it = ws.inputOffsets.find(s.data);
-        if (it == ws.inputOffsets.end()) return false; // A new Super4 consensus.
-        offsets.push_back(int(it->second));
-    }
     if (!ws.inputEdgesReady) {
         launchInputEdges(ws.model.ptr, ws.inputLetters.ptr, ws.inputStarts.ptr, n, ws.inputEdges.ptr);
         checkCuda(cudaGetLastError());
         ws.inputEdgesReady = true;
+    }
+    return true;
+}
+}
+
+CudaSharedInputScope::CudaSharedInputScope(bool enable)
+{
+    if (!enable || sharedInput || !CudaDeviceEligible() || omp_in_parallel()) return;
+    auto &ws = pairHmmWorkspace();
+    try {
+        WaitCudaContextWarmup();
+        syncPairHmmModel(ws);
+        if (!prepareResidentInput(ws)) return;
+        // Finish the upload before workers on independent streams read the table.
+        checkCuda(cudaStreamSynchronize(nullptr));
+        sharedInput = &ws;
+        owner = true;
+    } catch (const std::exception &e) {
+        ws.inputEdgesReady = false;
+        ReportCudaFallback("shared input",e.what());
+    }
+}
+
+CudaSharedInputScope::~CudaSharedInputScope()
+{
+    if (owner) sharedInput = nullptr;
+}
+
+const PairHmmWorkspace *useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs,
+    const std::vector<IdPair> &pairs, std::vector<Prepared> &work)
+{
+    const PairHmmWorkspace *source = sharedInput;
+    if (!source) {
+        if (CudaResidentWorker() || !prepareResidentInput(ws)) return nullptr;
+        source = &ws;
+    }
+    std::vector<int> offsets;
+    offsets.reserve(seqs.size());
+    for (const auto &s : seqs) {
+        auto it = source->inputOffsets.find(s.data);
+        if (it == source->inputOffsets.end()) return nullptr; // A new Super4 consensus.
+        offsets.push_back(int(it->second));
     }
     for (Prepared &w : work) {
         const auto &ids = pairs[w.index];
         w.job.x = offsets[ids.a];
         w.job.y = offsets[ids.b];
     }
-    return true;
+    return source;
 }
 
 void assignSparsePost(MySparseMx &out, const Job &j, const Result &r, const unsigned *offsets, const Entry *entries)

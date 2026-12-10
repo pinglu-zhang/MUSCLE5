@@ -14,7 +14,11 @@ using gpu_pairs::USorterTargetTriple;
 
 constexpr unsigned kAminoDictSize = 8000;
 constexpr unsigned kNucleoDictSize = 65536;
-constexpr unsigned kInitialTargetCap = 4096;
+using gpu_pairs::WordTile;
+using gpu_pairs::WordTileSize;
+struct PostingTile {
+    StreamBuffer<unsigned> offsets, postings;
+};
 
 inline unsigned encodeAminoWord3(const unsigned char *chars)
 {
@@ -66,15 +70,15 @@ struct GpuUSorterInstance {
     unsigned dictSize = kAminoDictSize;
     unsigned hostTargetCount = 0;
     unsigned syncedTargetCount = 0;
-    std::size_t targetCap = 0;
+    std::vector<std::unique_ptr<PostingTile>> tiles;
+    std::vector<USorterTargetTriple> openTile;
+    StreamBuffer<WordTile> descriptors;
+    StreamBuffer<USorterGpuCand> rankScratch, ranked;
+    StreamBuffer<unsigned> overlaps, added, prefixes;
 
     std::vector<USorterTargetTriple> pendingTriples;
     std::vector<std::uint16_t> encodeScratch;
     std::vector<std::uint16_t> touchedWords;
-
-    std::uint16_t *d_wordTargetCounts = nullptr;
-    USorterTargetTriple *d_triples = nullptr;
-    std::size_t d_triplesCap = 0;
 
     std::uint32_t *d_qOffsets = nullptr;
     std::size_t d_qOffsetsCap = 0;
@@ -110,8 +114,13 @@ struct GpuUSorterInstance {
 
     void freeDevice()
     {
-        if (d_wordTargetCounts) { safeCudaFree(d_wordTargetCounts); d_wordTargetCounts = nullptr; }
-        if (d_triples) { safeCudaFree(d_triples); d_triples = nullptr; }
+        tiles.clear();
+        descriptors.clear();
+        rankScratch.clear();
+        ranked.clear();
+        overlaps.clear();
+        added.clear();
+        prefixes.clear();
         if (d_qOffsets) { safeCudaFree(d_qOffsets); d_qOffsets = nullptr; }
         if (d_qWords) { safeCudaFree(d_qWords); d_qWords = nullptr; }
         if (d_qMults) { safeCudaFree(d_qMults); d_qMults = nullptr; }
@@ -126,8 +135,6 @@ struct GpuUSorterInstance {
         h_outUValid = false;
         lastQueryCount = 0;
         lastIndexSize = 0;
-        targetCap = 0;
-        d_triplesCap = 0;
         d_qOffsetsCap = 0;
         d_qTermsCap = 0;
         d_outUCap = 0;
@@ -135,66 +142,58 @@ struct GpuUSorterInstance {
         syncedTargetCount = 0;
     }
 
-    void ensureTargetCapacity(unsigned neededTargets)
-    {
-        if (neededTargets <= targetCap)
-            return;
-        const std::size_t initCap = (dictSize == kNucleoDictSize) ? 1024u : kInitialTargetCap;
-        std::size_t newCap = targetCap ? targetCap : initCap;
-        while (newCap < neededTargets)
-            newCap *= 2;
-
-        std::uint16_t *newBuf = nullptr;
-        checkCuda(cudaMalloc(reinterpret_cast<void **>(&newBuf),
-            std::size_t(dictSize) * newCap * sizeof(std::uint16_t)));
-        checkCuda(cudaMemset(newBuf, 0,
-            std::size_t(dictSize) * newCap * sizeof(std::uint16_t)));
-        if (d_wordTargetCounts && syncedTargetCount > 0) {
-            checkCuda(cudaMemcpy2D(
-                newBuf, newCap * sizeof(std::uint16_t),
-                d_wordTargetCounts, targetCap * sizeof(std::uint16_t),
-                syncedTargetCount * sizeof(std::uint16_t), dictSize,
-                cudaMemcpyDeviceToDevice));
-        }
-        if (d_wordTargetCounts)
-            checkCuda(cudaFree(d_wordTargetCounts));
-        d_wordTargetCounts = newBuf;
-        targetCap = newCap;
-    }
-
+    // Final tiles are immutable. Rebuild only the open suffix when the
+    // serial cluster loop admits more centroids. Empty-word targets still
+    // occupy an index and can affect the CPU tie permutation.
     void syncToDevice()
     {
-        if (syncedTargetCount == hostTargetCount && pendingTriples.empty())
-            return;
-        ensureTargetCapacity(hostTargetCount);
-        if (!pendingTriples.empty()) {
-            const std::size_t n = pendingTriples.size();
-            if (n > d_triplesCap) {
-                if (d_triples) { safeCudaFree(d_triples); d_triples = nullptr; }
-                d_triplesCap = std::max(n, std::size_t(65536));
-                checkCuda(cudaMalloc(reinterpret_cast<void **>(&d_triples),
-                    d_triplesCap * sizeof(USorterTargetTriple)));
-            }
-            const std::size_t bytes = n * sizeof(USorterTargetTriple);
-            checkCuda(cudaMemcpy(d_triples, pendingTriples.data(), bytes, cudaMemcpyHostToDevice));
-            CudaStats().bytesToDevice += bytes;
-            gpu_pairs::launchUSorterScatterTargetWords(
-                d_triples, unsigned(n), d_wordTargetCounts, targetCap);
-            pendingTriples.clear();
+        if (hostTargetCount == syncedTargetCount) return;
+        size_t pos = 0;
+        const unsigned last = (hostTargetCount-1)/WordTileSize;
+        for (unsigned t = syncedTargetCount/WordTileSize; t <= last; ++t) {
+            if (t == tiles.size()) tiles.emplace_back(new PostingTile);
+            const size_t first = pos;
+            while (pos < pendingTriples.size() && pendingTriples[pos].targetIdx/WordTileSize == t)
+                ++pos;
+            openTile.insert(openTile.end(),pendingTriples.begin()+first,pendingTriples.begin()+pos);
+            std::vector<unsigned> offsets(dictSize+1);
+            for (const auto &hit : openTile) ++offsets[hit.word+1];
+            for (unsigned w = 0; w < dictSize; ++w) offsets[w+1] += offsets[w];
+            auto cursor = offsets;
+            std::vector<unsigned> postings(openTile.size());
+            for (const auto &hit : openTile)
+                postings[cursor[hit.word]++] = (unsigned(hit.mult)<<16) | (hit.targetIdx % WordTileSize);
+            tiles[t]->offsets.upload(offsets.data(),offsets.size());
+            tiles[t]->postings.upload(postings.data(),postings.size());
+            if (t < last || hostTargetCount % WordTileSize == 0) openTile.clear();
         }
+        std::vector<WordTile> views;
+        for (const auto &t : tiles) views.push_back({t->offsets.ptr,t->postings.ptr});
+        descriptors.upload(views.data(),views.size());
+        pendingTriples.clear();
         syncedTargetCount = hostTargetCount;
     }
 };
 
 std::mutex &registryMutex()
 {
+    // Each resident shard owns its four indexes until its pass finishes.
+    if (CudaResidentWorker()) {
+        static thread_local std::mutex local;
+        return local;
+    }
     static std::mutex m;
     return m;
 }
 
 std::unordered_map<const USorter *, std::unique_ptr<GpuUSorterInstance>> &registry()
 {
-    static std::unordered_map<const USorter *, std::unique_ptr<GpuUSorterInstance>> map;
+    using Map = std::unordered_map<const USorter *, std::unique_ptr<GpuUSorterInstance>>;
+    if (CudaResidentWorker()) {
+        static thread_local Map local;
+        return local;
+    }
+    static Map map;
     return map;
 }
 
@@ -207,7 +206,7 @@ bool runCountAndExtractLocked(
     const unsigned *queryLens,
     unsigned queryCount,
     unsigned baseIndexSize,
-    bool extractCands)
+    bool extractCands, unsigned rankLimit = 0)
 {
     std::vector<std::uint32_t> qOffsets(queryCount + 1, 0);
     std::vector<std::uint16_t> qWords;
@@ -273,16 +272,24 @@ bool runCountAndExtractLocked(
     const std::size_t totalOut = std::size_t(queryCount) * baseIndexSize;
     if (totalOut > inst.d_outUCap) {
         if (inst.d_outU) { safeCudaFree(inst.d_outU); inst.d_outU = nullptr; }
-        inst.d_outUCap = std::max<std::size_t>(totalOut, 256 * 1024);
+        inst.d_outUCap = std::max({totalOut, inst.d_outUCap+inst.d_outUCap/2, size_t(256*1024)});
         checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_outU),
             inst.d_outUCap * sizeof(std::uint32_t)));
     }
 
     gpu_pairs::launchUSorterCountWordsBatch(
-        inst.d_wordTargetCounts, inst.targetCap, baseIndexSize, queryCount,
+        inst.descriptors.ptr, baseIndexSize, queryCount,
         inst.d_qOffsets, inst.d_qWords, inst.d_qMults, inst.d_outU);
 
-    if (extractCands) {
+    if (rankLimit) {
+        const size_t returned = size_t(queryCount)*rankLimit;
+        inst.rankScratch.reserve(totalOut);
+        inst.ranked.reserve(returned);
+        gpu_pairs::launchUSorterRank(inst.d_outU,baseIndexSize,queryCount,rankLimit,
+            inst.rankScratch.ptr,inst.ranked.ptr);
+        inst.h_cands.reserve(returned);
+        inst.ranked.download(inst.h_cands.ptr,returned);
+    } else if (extractCands) {
         if (queryCount > inst.d_queryMetaCap) {
             if (inst.d_maxU) { safeCudaFree(inst.d_maxU); inst.d_maxU = nullptr; }
             if (inst.d_candCounts) { safeCudaFree(inst.d_candCounts); inst.d_candCounts = nullptr; }
@@ -316,8 +323,8 @@ bool runCountAndExtractLocked(
     inst.lastQueryCount = queryCount;
     inst.lastIndexSize = baseIndexSize;
     const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
-    if (!extractCands || verify) {
-        inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096), false);
+    if ((!extractCands && !rankLimit) || verify) {
+        inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096));
         const std::size_t outBytes = totalOut * sizeof(std::uint32_t);
         checkCuda(cudaMemcpy(inst.h_outU.ptr, inst.d_outU, outBytes, cudaMemcpyDeviceToHost));
         CudaStats().bytesToHost += outBytes;
@@ -464,6 +471,62 @@ bool CudaUSorterCountAndExtractBatch(
     }
 }
 
+bool CudaUSorterRankBatch(const USorter &us, const unsigned char *const *queries,
+    const unsigned *lengths, unsigned count, unsigned limit, std::vector<USorterGpuCand> &ranks)
+{
+    const size_t size = us.m_IndexSeqIndexes.size();
+    if (!CudaUSorterActive() || !count || !limit || limit > kMaxUSorterGpuCands || !size || size >= INT_MAX)
+        return false;
+    std::lock_guard<std::mutex> lock(registryMutex());
+    auto it = registry().find(&us);
+    if (it == registry().end() || !it->second->valid || it->second->hostTargetCount != size)
+        return false;
+    auto &inst = *it->second;
+    try {
+        if (!runCountAndExtractLocked(&us,inst,queries,lengths,count,unsigned(size),false,limit))
+            return false;
+        ranks.assign(inst.h_cands.ptr,inst.h_cands.ptr+size_t(count)*limit);
+        return true;
+    } catch (const std::exception &e) {
+        ReportCudaFallback("USorter rank",e.what());
+        inst.valid = false;
+        inst.freeDevice();
+        return false;
+    }
+}
+
+bool CudaUSorterRankAdded(const USorter &us, unsigned count, unsigned limit,
+    const std::vector<unsigned> &overlaps, const std::vector<unsigned> &added,
+    const std::vector<unsigned> &prefixes, std::vector<USorterGpuCand> &ranks)
+{
+    std::lock_guard<std::mutex> lock(registryMutex());
+    auto it = registry().find(&us);
+    if (it == registry().end() || !it->second->valid) return false;
+    auto &inst = *it->second;
+    const unsigned size = inst.lastIndexSize;
+    if (!count || !limit || limit > kMaxUSorterGpuCands || count != inst.lastQueryCount ||
+        size != us.m_IndexSeqIndexes.size() || size+added.size() >= INT_MAX || added.empty() ||
+        prefixes.size() != count || overlaps.size() != size_t(count)*count ||
+        *std::max_element(added.begin(),added.end()) >= count ||
+        *std::max_element(prefixes.begin(),prefixes.end()) > added.size()) return false;
+    try {
+        inst.overlaps.upload(overlaps.data(),overlaps.size());
+        inst.added.upload(added.data(),added.size());
+        inst.prefixes.upload(prefixes.data(),prefixes.size());
+        inst.rankScratch.reserve(size_t(count)*(size+added.size()));
+        inst.ranked.reserve(size_t(count)*limit);
+        inst.h_cands.reserve(size_t(count)*limit,false);
+        gpu_pairs::launchUSorterRank(inst.d_outU,size,count,limit,inst.rankScratch.ptr,
+            inst.ranked.ptr,inst.overlaps.ptr,inst.added.ptr,inst.prefixes.ptr,unsigned(added.size()));
+        inst.ranked.download(inst.h_cands.ptr,size_t(count)*limit);
+        ranks.assign(inst.h_cands.ptr,inst.h_cands.ptr+size_t(count)*limit);
+        return true;
+    } catch (const std::exception &e) {
+        ReportCudaFallback("USorter rank",e.what());
+        return false;
+    }
+}
+
 const std::uint32_t *CudaUSorterEnsureHostCounts(
     const USorter *us,
     unsigned queryCount,
@@ -482,7 +545,7 @@ const std::uint32_t *CudaUSorterEnsureHostCounts(
     if (!inst.h_outUValid) {
         try {
             const std::size_t totalOut = std::size_t(queryCount) * baseIndexSize;
-            inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096), false);
+            inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096));
             const std::size_t outBytes = totalOut * sizeof(std::uint32_t);
             checkCuda(cudaMemcpy(inst.h_outU.ptr, inst.d_outU, outBytes, cudaMemcpyDeviceToHost));
             CudaStats().bytesToHost += outBytes;

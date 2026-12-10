@@ -229,51 +229,71 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
     }
 }
 
-void scatterProfile(CachedBuildPost &cache, MPCFlat &m, unsigned cols1, unsigned cols2,
-    unsigned n1, unsigned n2, const unsigned *host1, const unsigned *host2, const unsigned *deviceIds)
+BpScatterInput profileInputs(CachedBuildPost &cache, const unsigned *deviceIds,
+    unsigned n1, unsigned n2, unsigned cols2)
 {
-    const unsigned cells = cols1 * cols2;
-    const int bits = 32 - __builtin_clz(cells);
-    checkCuda(cudaMemsetAsync(cache.post.ptr, 0, size_t(cells) * sizeof(float)));
-    const BpScatterInput input{deviceIds, deviceIds + n1, cache.lengths.ptr, cache.d_pairValBase.ptr,
+    return {deviceIds, deviceIds + n1, cache.lengths.ptr, cache.d_pairValBase.ptr,
         cache.d_pairRowBase.ptr, cache.d_pairTransRowBase.ptr, cache.posToCol1.ptr, cache.posToCol2.ptr,
         cache.residentRowOffsets.ptr, cache.fullTransRowOffsets.ptr, cache.residentCols.ptr,
         cache.fullTransCols.ptr, cache.residentProbs.ptr, cache.fullTransProbs.ptr,
         cache.seqCount, n2, cols2, cache.maxSeqLen};
+}
 
-    // Only the prefix offsets cross PCIe. The kernels already have the sequence
-    // IDs, both orientations of the CSR, and the profile coordinate maps.
-    std::vector<unsigned> starts;
-    unsigned count = 0;
-    size_t firstPair = 0;
-    auto flush = [&] {
-        if (count) {
-            cache.scatterStarts.upload(starts.data(), starts.size());
-            cache.keys.reserve(count);
-            cache.values.reserve(count);
-            cache.sortedKeys.reserve(count);
-            cache.sortedValues.reserve(count);
-            cache.sortScratch.reserve(buildPostSortBytes(count, bits));
-            scatterBuildPost(input, firstPair, unsigned(starts.size()), cache.scatterStarts.ptr,
-                cache.keys.ptr, cache.values.ptr, cache.sortedKeys.ptr, cache.sortedValues.ptr,
-                count, bits, cache.sortScratch.ptr, cache.sortScratch.capacity, cache.post.ptr);
-        }
-        firstPair += starts.size();
-        starts.clear();
-        count = 0;
-    };
+constexpr unsigned MaxScatterPairs = 65536;
+struct ScatterRange {
+    size_t first;
+    unsigned pairs, entries;
+};
+
+// Prefix offsets are local to each bounded radix sort. Concatenating the
+// chunks in profile order preserves the order in which a cell receives sums.
+template<class Submit>
+void scatterRanges(CachedBuildPost &cache, MPCFlat &m, unsigned n1, unsigned n2,
+    const unsigned *host1, const unsigned *host2, unsigned *starts, bool packed, Submit submit)
+{
+    ScatterRange range{};
     for (unsigned a = 0; a < n1; ++a) {
         for (unsigned b = 0; b < n2; ++b) {
             const unsigned x = host1[a], y = host2[b];
             const unsigned pair = m.GetPairIndex(std::min(x,y), std::max(x,y));
             const unsigned nnz = cache.pairNnzHost[pair];
-            if (size_t(count) + nnz > 2u * 1024 * 1024 || starts.size() == 65536)
-                flush();
-            starts.push_back(count);
-            count += nnz;
+            if (range.pairs && (size_t(range.entries)+nnz > 2u*1024*1024 || range.pairs == MaxScatterPairs)) {
+                submit(range);
+                range.first += range.pairs;
+                range.pairs = range.entries = 0;
+            }
+            starts[(packed ? range.first : 0)+range.pairs] = range.entries;
+            ++range.pairs;
+            range.entries += nnz;
         }
     }
-    flush();
+    if (range.pairs) submit(range);
+}
+
+void scatterRange(CachedBuildPost &cache, const BpScatterInput &input, const ScatterRange &range,
+    const unsigned *starts, unsigned bits)
+{
+    const unsigned count = range.entries;
+    if (!count) return;
+    cache.keys.reserve(count);
+    cache.values.reserve(count);
+    cache.sortedKeys.reserve(count);
+    cache.sortedValues.reserve(count);
+    cache.sortScratch.reserve(buildPostSortBytes(count, bits));
+    scatterBuildPost(input,range.first,range.pairs,starts,
+        cache.keys.ptr,cache.values.ptr,cache.sortedKeys.ptr,cache.sortedValues.ptr,
+        count,bits,cache.sortScratch.ptr,cache.sortScratch.capacity,cache.post.ptr);
+}
+
+void scatterProfile(CachedBuildPost &cache, const BpScatterInput &input, unsigned cols1, unsigned cols2,
+    const std::vector<ScatterRange> &ranges, const unsigned *starts)
+{
+    const unsigned cells = cols1 * cols2;
+    const int bits = 32 - __builtin_clz(cells);
+    checkCuda(cudaMemsetAsync(cache.post.ptr, 0, size_t(cells) * sizeof(float)));
+    for (const auto &range : ranges) {
+        scatterRange(cache,input,range,starts+range.first,bits);
+    }
 }
 
 bool ensureBuildPostCache(MPCFlat &m)
@@ -659,7 +679,15 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
         if (!leaf && cache.hasFullTranspose) {
             const unsigned words1 = (cols1+31)/32, words2 = (cols2+31)/32;
             const size_t leftWords = size_t(n1)*words1;
-            const size_t bytes = (n1+n2+leftWords+size_t(n2)*words2)*sizeof(unsigned);
+            const size_t pairs = size_t(n1)*n2;
+            const bool directRows = cols2 <= 1792 && pairs >= 64 && pairs <= 1024;
+            const bool scatter = !directRows && pairs >= 128 &&
+                (n < 400 || n > 1024 || pairs >= 8192 ||
+                 std::max(cols1,cols2) > 3 * stridePos2);
+            const size_t mapWords = size_t(n1)+n2+leftWords+size_t(n2)*words2;
+            // Larger joins stream prefix offsets in chunks after uploading their maps.
+            const bool packedStarts = scatter && pairs <= MaxScatterPairs;
+            const size_t bytes = (mapWords+(packedStarts ? pairs : 0))*sizeof(unsigned);
             cache.h_joinPack.reserve(bytes);
             auto *smi1 = reinterpret_cast<unsigned *>(cache.h_joinPack.ptr);
             unsigned *smi2 = smi1+n1;
@@ -676,17 +704,33 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
                 const unsigned len = packProfileRow(seq.GetCharPtr(),cols2,masks+leftWords+size_t(i)*words2);
                 asserta(len==cache.seqLenHost[smi2[i]]);
             }
+            std::vector<ScatterRange> ranges;
+            if (packedStarts)
+                scatterRanges(cache,m,n1,n2,smi1,smi2,smi1+mapWords,true,
+                    [&](const ScatterRange &range) { ranges.push_back(range); });
             cache.d_joinPack.upload(cache.h_joinPack.ptr,bytes);
             const auto *ids = reinterpret_cast<const unsigned *>(cache.d_joinPack.ptr);
-            const bool scatter = size_t(n1)*n2 >= 128 &&
-                (n < 400 || n > 1024 || size_t(n1)*n2 >= 8192 ||
-                 std::max(cols1,cols2) > 3 * stridePos2);
             if (scatter) cache.posToCol1.reserve(size_t(stridePos2)*n1);
             else cache.col1ToPos1.reserve(size_t(cols1)*n1);
             cache.posToCol2.reserve(size_t(stridePos2)*n2);
             launchProfileMaps(ids+n1+n2,n1,n2,cols1,cols2,stridePos2,cache.col1ToPos1.ptr,cache.posToCol2.ptr,scatter ? cache.posToCol1.ptr : nullptr);
-            if (scatter) scatterProfile(cache,m,cols1,cols2,n1,n2,smi1,smi2,ids);
-            else if (!launchBuildPostAccumulateFull(
+            if (directRows)
+                launchOrderedProfileRows(profileInputs(cache,ids,n1,n2,cols2),cache.col1ToPos1.ptr,
+                    n1,cols1,cache.post.ptr);
+            else if (packedStarts)
+                scatterProfile(cache,profileInputs(cache,ids,n1,n2,cols2),cols1,cols2,ranges,ids+mapWords);
+            else if (scatter) {
+                // Reuse a bounded host/device prefix buffer on large joins.
+                std::vector<unsigned> starts(MaxScatterPairs);
+                const auto input = profileInputs(cache,ids,n1,n2,cols2);
+                const unsigned cells = cols1*cols2, bits = 32-__builtin_clz(cells);
+                checkCuda(cudaMemsetAsync(cache.post.ptr,0,size_t(cells)*sizeof(float)));
+                scatterRanges(cache,m,n1,n2,smi1,smi2,starts.data(),false,[&](const ScatterRange &range) {
+                    if (!range.entries) return;
+                    cache.scatterStarts.upload(starts.data(),range.pairs);
+                    scatterRange(cache,input,range,cache.scatterStarts.ptr,bits);
+                });
+            } else if (!launchBuildPostAccumulateFull(
                     n,cols1,cols2,n1,n2,stridePos2,ids,ids+n1,
                     cache.col1ToPos1.ptr, cache.posToCol2.ptr,
                     cache.d_pairValBase.ptr, cache.d_pairRowBase.ptr, cache.d_pairTransRowBase.ptr,

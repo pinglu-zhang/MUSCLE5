@@ -857,11 +857,11 @@ __global__ void packPaths(DeviceBatch b, const unsigned *offsets, char *packed)
         packed[offset+j] = src[j];
 }
 
-__global__ void pack(DeviceBatch b)
+__global__ void pack(DeviceBatch b, unsigned capacity)
 {
     const Job job=b.jobs[blockIdx.x];
     const Result r=b.results[blockIdx.x];
-    if (!r.nnz) return;
+    if (!r.nnz || r.start > capacity || r.nnz > capacity-r.start) return;
     const int lane=threadIdx.x&31, tileCols=(job.ny+31)/32;
     const unsigned *offsets=b.rows+job.rows;
     const float *mat=b.matrix+job.cells;
@@ -948,8 +948,8 @@ void launchPackPaths(DeviceBatch b, unsigned count, const unsigned *offsets, cha
     packPaths<<<count,128>>>(b, offsets, packed);
 }
 
-void launchPack(DeviceBatch b,int jobs)
+void launchPack(DeviceBatch b,int jobs,unsigned capacity)
 {
-    pack<<<jobs,256>>>(b);
+    pack<<<jobs,256>>>(b,capacity);
 }
 }

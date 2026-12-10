@@ -130,12 +130,12 @@ bool CudaHasStreamOrderedAllocator()
         // Traceback synchronizes between joins. Keep enough pool backing for
         // the next HMM batch, scaled to the selected device's capacity.
         cudaMemPool_t pool;
-        cudaDeviceProp prop{};
         std::uint64_t threshold = 0;
-        if (cudaGetDeviceProperties(&prop, GetCudaDeviceId()) == cudaSuccess &&
-            cudaDeviceGetDefaultMemPool(&pool, GetCudaDeviceId()) == cudaSuccess &&
+        if (cudaDeviceGetDefaultMemPool(&pool, GetCudaDeviceId()) == cudaSuccess &&
             cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) == cudaSuccess) {
-            const auto retained = std::min<std::uint64_t>(6ULL << 30, prop.totalGlobalMem / 16);
+            size_t freeBytes = 0, totalBytes = 0;
+            if (cudaMemGetInfo(&freeBytes,&totalBytes) != cudaSuccess) freeBytes = 0;
+            const auto retained = std::min<std::uint64_t>(24ULL << 30, freeBytes/3);
             threshold = std::max(threshold, retained);
             if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
                 cudaGetLastError();
@@ -233,9 +233,8 @@ bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligib
     }
 
     g_CudaDeviceEligible = workloadEligible;
-    // Super5 can overlap context creation with dereplication and indexing.
-    // Direct alignment reaches the first posterior batch immediately.
-    if (workloadEligible && optset_super5)
+    // Dereplication and pair enumeration can overlap primary context creation.
+    if (workloadEligible)
         startCudaContextWarmup();
     return g_CudaDeviceEligible;
 }

@@ -2,6 +2,7 @@
 #include "cuda_pair_types.h"
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <stdexcept>
 
 namespace gpu_pairs {
@@ -471,6 +472,91 @@ __global__ void addSortedCells(const unsigned *keys, const float *values, unsign
     }
     for (; i < count && keys[i] == cell; ++i) sum = __fadd_rn(sum,values[i]);
     post[cell] = sum;
+}
+
+// One CTA owns a profile row. Prefix offsets put each pair's entries in
+// the same order as BuildPost. Integer masks identify all contributors to
+// a cell; its first lane performs the floating-point additions in order.
+__global__ void orderedProfileRows(BpScatterInput in, const std::int16_t *positions,
+    unsigned n1, float *post)
+{
+    constexpr unsigned Threads = 128, Warps = Threads/32;
+    using Scan = cub::BlockScan<unsigned, Threads>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned columns[Threads];
+    __shared__ float values[Threads];
+    extern __shared__ unsigned masks[];
+    float *row = reinterpret_cast<float *>(masks+Warps*in.cols2);
+    const unsigned tid = threadIdx.x, lane = tid&31, warp = tid/32;
+    for (unsigned i = tid; i < Warps*in.cols2; i += Threads) masks[i] = 0;
+    for (unsigned i = tid; i < in.cols2; i += Threads) row[i] = 0.f;
+    __syncthreads();
+    for (unsigned first = 0; first < n1*in.n2; first += Threads) {
+        const unsigned order = first+tid, a = order/in.n2, b = order%in.n2;
+        unsigned begin = 0, end = 0;
+        const std::uint16_t *cols = nullptr;
+        const float *probs = nullptr;
+        if (a < n1) {
+            const int x = positions[size_t(blockIdx.x)*n1+a];
+            if (x >= 0) {
+                const unsigned u = in.sequenceIds1[a], v = in.sequenceIds2[b];
+                const unsigned lo = min(u,v), hi = max(u,v);
+                const size_t pair = size_t(lo)*(2*in.seqCount-1-lo)/2 + hi-lo-1;
+                const auto *offsets = u < v ? in.rows+in.rowsBase[pair] :
+                    in.transRows+in.transRowsBase[pair];
+                const auto base = in.valuesBase[pair];
+                cols = (u < v ? in.cols : in.transCols)+base;
+                probs = (u < v ? in.probs : in.transProbs)+base;
+                begin = offsets[x]; end = offsets[x+1];
+            }
+        }
+        unsigned offset, total;
+        Scan(scan).ExclusiveSum(end-begin,offset,total);
+        const unsigned *map = in.map2+size_t(b)*in.stride;
+        for (unsigned block = 0; block < total; block += Threads) {
+            const unsigned lo = max(offset,block), hi = min(offset+(end-begin),block+Threads);
+            for (unsigned j = lo; j < hi; ++j) {
+                const unsigned k = begin+(j-offset);
+                columns[j-block] = map[cols[k]];
+                values[j-block] = probs[k];
+            }
+            __syncthreads();
+            const bool valid = block+tid < total;
+            const unsigned c = valid ? columns[tid] : 0;
+            unsigned *hits = masks+c*Warps;
+            if (valid) atomicOr(hits+warp,1u<<lane);
+            __syncthreads();
+            bool leader = valid && !(hits[warp]&((1u<<lane)-1));
+            for (unsigned w = 0; w < warp && leader; ++w) leader = !hits[w];
+            if (leader) {
+                float sum = row[c];
+                for (unsigned w = warp; w < Warps; ++w) {
+                    unsigned bits = hits[w];
+                    while (bits) {
+                        sum = __fadd_rn(sum,values[32*w+__ffs(bits)-1]);
+                        bits &= bits-1;
+                    }
+                }
+                row[c] = sum;
+            }
+            __syncthreads();
+            if (leader) {
+#pragma unroll
+                for (unsigned w = 0; w < Warps; ++w) hits[w] = 0;
+            }
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+    for (unsigned j = tid; j < in.cols2; j += Threads)
+        post[size_t(blockIdx.x)*in.cols2+j] = row[j];
+}
+
+void launchOrderedProfileRows(BpScatterInput in, const std::int16_t *positions,
+    unsigned n1, unsigned rows, float *post)
+{
+    orderedProfileRows<<<rows,128,5*in.cols2*sizeof(unsigned)>>>(in,positions,n1,post);
+    checkBpCuda(cudaGetLastError());
 }
 
 std::size_t buildPostSortBytes(unsigned count, int bits)

@@ -34,3 +34,13 @@ void CudaProfilePosteriors(const MultiSequence &a, const MultiSequence &b,
     const vector<unsigned> &rows, const vector<unsigned> &cols,
     vector<MySparseMx *> &posts, vector<float> &scores, vector<unsigned char> &done,
     const char *progressDesc = nullptr);
+
+// Published on the parent thread for the lifetime of a parallel cluster pass.
+struct CudaSharedInputScope {
+    explicit CudaSharedInputScope(bool enable);
+    ~CudaSharedInputScope();
+    CudaSharedInputScope(const CudaSharedInputScope &) = delete;
+    CudaSharedInputScope &operator=(const CudaSharedInputScope &) = delete;
+private:
+    bool owner = false;
+};

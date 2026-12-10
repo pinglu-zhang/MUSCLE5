@@ -12,43 +12,99 @@ inline void checkKernel(cudaError_t status)
         throw std::runtime_error(cudaGetErrorString(status));
 }
 
-__global__ void scatterTargetWordsKernel(
-    const USorterTargetTriple * __restrict__ triples,
-    unsigned count,
-    std::uint16_t * __restrict__ wordTargetCounts,
-    std::size_t targetCap)
+// A block computes one query against one postings tile. Eight lanes share
+// each query word; integer additions commute even for repeated words.
+__global__ void countWordsBatchKernel(const WordTile *tiles, unsigned indexSize,
+    const unsigned *offsets, const std::uint16_t *words, const std::uint16_t *mults, unsigned *out)
 {
-    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count)
-        return;
-    const USorterTargetTriple t = triples[idx];
-    wordTargetCounts[std::size_t(t.word) * targetCap + t.targetIdx] = t.mult;
+    __shared__ unsigned counts[WordTileSize];
+    const unsigned tid = threadIdx.x, q = blockIdx.y;
+    for (unsigned i = tid; i < WordTileSize; i += blockDim.x) counts[i] = 0;
+    __syncthreads();
+    const WordTile tile = tiles[blockIdx.x];
+    for (unsigned k = offsets[q]+tid/8; k < offsets[q+1]; k += blockDim.x/8) {
+        const unsigned word = words[k], mult = mults[k];
+        const unsigned end = tile.offsets[word+1];
+        for (unsigned j = tile.offsets[word]+(tid&7); j < end; j += 8) {
+            const unsigned hit = tile.postings[j];
+            atomicAdd(&counts[hit & (WordTileSize-1)], mult*(hit >> 16));
+        }
+    }
+    __syncthreads();
+    const unsigned base = blockIdx.x*WordTileSize;
+    for (unsigned i = tid; i < min(WordTileSize,indexSize-base); i += blockDim.x)
+        out[size_t(q)*indexSize+base+i] = counts[i];
 }
 
-__global__ void countWordsBatchKernel(
-    const std::uint16_t * __restrict__ wordTargetCounts,
-    std::size_t targetCap,
-    unsigned indexSize,
-    const std::uint32_t * __restrict__ qOffsets,
-    const std::uint16_t * __restrict__ qWords,
-    const std::uint16_t * __restrict__ qMults,
-    std::uint32_t * __restrict__ outU)
+// Mirror the stock middle-pivot Hoare sort. Each lane exchanges one pair
+// from the two disjoint ends of the partition. Even excluded lower counts
+// participate because their positions determine the order of tied hits.
+__global__ void rankQueries(const unsigned *counts, unsigned baseSize, unsigned limit,
+    USorterGpuCand *work, USorterGpuCand *ranked, const unsigned *overlaps,
+    const unsigned *added, const unsigned *prefixes, unsigned addedCount)
 {
-    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned q = blockIdx.y;
-    if (t >= indexSize)
-        return;
-
-    const std::uint32_t beg = qOffsets[q];
-    const std::uint32_t end = qOffsets[q + 1];
-    std::uint32_t acc = 0;
-    for (std::uint32_t k = beg; k < end; ++k) {
-        const std::uint16_t w = qWords[k];
-        const std::uint16_t m = qMults[k];
-        const std::uint16_t c = wordTargetCounts[std::size_t(w) * targetCap + t];
-        acc += std::uint32_t(m) * std::uint32_t(c);
+    __shared__ int2 pending[32];
+    const unsigned lane = threadIdx.x;
+    const unsigned size = baseSize + (prefixes ? prefixes[blockIdx.x] : 0);
+    auto *row = work+size_t(blockIdx.x)*(baseSize+addedCount);
+    const auto *values = counts+size_t(blockIdx.x)*baseSize;
+    for (unsigned i = lane; i < size; i += 32) {
+        const unsigned value = i < baseSize ? values[i] : overlaps[size_t(blockIdx.x)*gridDim.x+added[i-baseSize]];
+        row[i] = {value,i};
     }
-    outU[std::size_t(q) * indexSize + t] = acc;
+    __syncwarp();
+    int left = 0, right = int(size)-1, depth = 0;
+    while (true) {
+        if (left < right) {
+            const unsigned pivot = row[left+(right-left)/2].count;
+            int i = left, j = right;
+            while (j-i >= 63) {
+                const auto a = row[i+lane], b = row[j-lane];
+                const unsigned low = __ballot_sync(~0u,a.count <= pivot);
+                const unsigned high = __ballot_sync(~0u,b.count >= pivot);
+                const unsigned swaps = min(__popc(low),__popc(high));
+                const int ai = __fns(low,0,lane+1), bi = __fns(high,0,lane+1);
+                USorterGpuCand av{__shfl_sync(~0u,a.count,ai&31),__shfl_sync(~0u,a.targetIdx,ai&31)};
+                USorterGpuCand bv{__shfl_sync(~0u,b.count,bi&31),__shfl_sync(~0u,b.targetIdx,bi&31)};
+                if (lane < swaps) { row[i+ai] = bv; row[j-bi] = av; }
+                __syncwarp();
+                i += __popc(low) == swaps ? 32 : __fns(low,0,swaps+1);
+                j -= __popc(high) == swaps ? 32 : __fns(high,0,swaps+1);
+            }
+            if (!lane) {
+                while (i <= j) {
+                    while (row[i].count > pivot) ++i;
+                    while (row[j].count < pivot) --j;
+                    if (i <= j) {
+                        const auto a = row[i]; row[i++] = row[j]; row[j--] = a;
+                    }
+                }
+            }
+            i = __shfl_sync(~0u,i,0);
+            j = __shfl_sync(~0u,j,0);
+            __syncwarp();
+            const bool needRight = i < right && unsigned(i) < limit;
+            if (left < j && needRight) {
+                // Process the smaller interval first to bound stack depth.
+                const bool smallLeft = j-left < right-i;
+                if (!lane) pending[depth] = smallLeft ? make_int2(i,right) : make_int2(left,j);
+                ++depth;
+                if (smallLeft) right = j; else left = i;
+            } else if (left < j) right = j;
+            else if (needRight) left = i;
+            else left = right;
+        } else if (depth) {
+            __syncwarp();
+            const int2 next = pending[--depth]; left = next.x; right = next.y;
+        } else break;
+    }
+    const unsigned top = row[0].count;
+    const unsigned cutoff = top < 2 ? ~0u : max(1u,top/2-1);
+    for (unsigned k = lane; k < limit; k += 32) {
+        USorterGpuCand hit{0,0};
+        if (k < size && row[k].count >= cutoff) hit = row[k];
+        ranked[size_t(blockIdx.x)*limit+k] = hit;
+    }
 }
 
 // Per-query block (256 threads): finds maxU across [0, indexSize), computes
@@ -120,35 +176,19 @@ __global__ void extractQueryCandidatesKernel(
 
 } // namespace
 
-void launchUSorterScatterTargetWords(
-    const USorterTargetTriple *triples,
-    unsigned count,
-    std::uint16_t *wordTargetCounts,
-    std::size_t targetCap)
+void launchUSorterCountWordsBatch(const WordTile *tiles, unsigned indexSize, unsigned queryCount,
+    const unsigned *offsets, const std::uint16_t *words, const std::uint16_t *mults, unsigned *counts)
 {
-    if (!count)
-        return;
-    scatterTargetWordsKernel<<<(count + 255u) / 256u, 256u>>>(
-        triples, count, wordTargetCounts, targetCap);
+    const dim3 grid((indexSize+WordTileSize-1)/WordTileSize,queryCount);
+    countWordsBatchKernel<<<grid,128>>>(tiles,indexSize,offsets,words,mults,counts);
     checkKernel(cudaGetLastError());
 }
 
-void launchUSorterCountWordsBatch(
-    const std::uint16_t *wordTargetCounts,
-    std::size_t targetCap,
-    unsigned indexSize,
-    unsigned queryCount,
-    const std::uint32_t *qOffsets,
-    const std::uint16_t *qWords,
-    const std::uint16_t *qMults,
-    std::uint32_t *outU)
+void launchUSorterRank(const unsigned *counts, unsigned size, unsigned queries, unsigned limit,
+    USorterGpuCand *scratch, USorterGpuCand *ranked, const unsigned *overlaps,
+    const unsigned *added, const unsigned *prefixes, unsigned addedCount)
 {
-    if (!indexSize || !queryCount)
-        return;
-    const dim3 grid((indexSize + 255u) / 256u, queryCount);
-    countWordsBatchKernel<<<grid, 256u>>>(
-        wordTargetCounts, targetCap, indexSize,
-        qOffsets, qWords, qMults, outU);
+    rankQueries<<<queries,32>>>(counts,size,limit,scratch,ranked,overlaps,added,prefixes,addedCount);
     checkKernel(cudaGetLastError());
 }
 

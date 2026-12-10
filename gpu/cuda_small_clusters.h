@@ -28,6 +28,6 @@ struct CudaClusterWorkerScope {
 private:
     bool active;
 };
-unsigned CudaClusterWorkerCount(Super4 &owner, const vector<uint> &order,
-    const vector<uint64> &pairCounts, unsigned threads);
+void CudaPlanClusterWorkers(Super4 &owner, const vector<uint> &order, const vector<uint64> &pairCounts,
+    unsigned threads, vector<vector<uint>> &queues);
 unsigned CudaScoreWorkerLimit();

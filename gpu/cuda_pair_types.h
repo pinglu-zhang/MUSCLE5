@@ -48,5 +48,5 @@ void launchBatchScores(DeviceBatch, int jobs, int maxY, bool spans);
 void launchTraceBatchPaths(DeviceBatch, unsigned jobs);
 void launchPackPaths(DeviceBatch, unsigned count, const unsigned *offsets, char *packed);
 void launchSpans(DeviceBatch, int jobs);
-void launchPack(DeviceBatch, int jobs);
+void launchPack(DeviceBatch, int jobs, unsigned capacity = ~0u);
 }

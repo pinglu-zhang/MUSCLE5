@@ -22,6 +22,9 @@ struct BpScatterInput {
     unsigned seqCount, n2, cols2, stride;
 };
 
+void launchOrderedProfileRows(BpScatterInput input, const std::int16_t *positions,
+    unsigned n1, unsigned rows, float *post);
+
 std::size_t buildPostSortBytes(unsigned count, int bits);
 void scatterBuildPost(const BpScatterInput &input, std::size_t firstPair, unsigned pairCount,
     const unsigned *starts, unsigned *keys, float *values, unsigned *sortedKeys, float *sortedValues,

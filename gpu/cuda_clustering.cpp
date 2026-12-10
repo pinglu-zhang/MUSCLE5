@@ -214,6 +214,7 @@ void cpuCountAgainstUSorter(
     unsigned indexSize,
     std::uint32_t *outU)
 {
+    if (!indexSize) return;
     std::memset(outU, 0, indexSize * sizeof(std::uint32_t));
     for (std::size_t k = 0; k < qw.words.size(); ++k) {
         const unsigned w = qw.words[k];
@@ -528,8 +529,9 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     constexpr unsigned kBatchSize = 256;
     std::vector<CompactSeqWords> batchWords(kBatchSize);
     std::vector<std::vector<std::uint16_t>> threadScratch(requestedThreads, std::vector<std::uint16_t>(dictSize, 0));
-    std::vector<std::vector<unsigned>> threadOrder(requestedThreads);
-    std::vector<std::vector<USorterGpuCand>> threadCandScratch(requestedThreads);
+    std::vector<std::vector<unsigned>> threadOrder(team);
+    std::vector<USorterGpuCand> gpuRanks;
+    const unsigned rankLimit = useLenGuard ? wideLimit : maxRejects;
 
     std::vector<const byte *> queryPtrs(kBatchSize);
     std::vector<unsigned> queryLens(kBatchSize);
@@ -583,110 +585,45 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
             encodeDistinctWords(queryPtrs[j], queryLens[j], wordLen, dictSize, threadScratch[tid], batchWords[j]);
         }
 
-        const std::uint32_t *baseUPtr = nullptr;
-        const unsigned *baseMaxUPtr = nullptr;
-        const unsigned *baseCandCntPtr = nullptr;
-        const USorterGpuCand *baseCandsPtr = nullptr;
         const bool useGpu = CudaDeviceEligible();
-        const unsigned minGpuUSIndex = CudaForceGpuKernels() ? 128u : 512u;
-        bool countedOnGpu = false;
-        if (useGpu && baseUSIndexSize >= minGpuUSIndex) {
-            countedOnGpu = CudaUSorterCountAndExtractBatch(
-                &U.m_US, queryPtrs.data(), queryLens.data(),
-                count, baseUSIndexSize,
-                baseUPtr, baseMaxUPtr, baseCandCntPtr, baseCandsPtr);
-        }
-        if (!countedOnGpu && baseUSIndexSize > 0) {
-            batchUCpu.resize(std::size_t(count) * baseUSIndexSize);
-#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
-            for (int j = 0; j < int(count); ++j) {
-                cpuCountAgainstUSorter(U.m_US, batchWords[j], baseUSIndexSize,
-                    batchUCpu.data() + std::size_t(j) * baseUSIndexSize);
-            }
-            baseUPtr = batchUCpu.data();
-        }
-
-        const std::vector<unsigned> emptyAdded;
-        std::vector<byte> needFallback(count, 0);
-        std::vector<std::vector<std::uint32_t>> fallbackRows(count);
-        auto baseRow = [&](unsigned j) -> const std::uint32_t * {
-            if (!baseUSIndexSize) return nullptr;
-            if (baseUPtr) return baseUPtr + std::size_t(j) * baseUSIndexSize;
-            auto &row = fallbackRows[j];
+        const bool countedOnGpu = useGpu && baseUSIndexSize >= (CudaForceGpuKernels() ? 128u : 512u) &&
+            rankLimit <= kMaxUSorterGpuCands && CudaUSorterRankBatch(U.m_US,queryPtrs.data(),
+                queryLens.data(),count,rankLimit,gpuRanks);
+        std::vector<std::vector<std::uint32_t>> repairRows(count);
+        auto baseRow = [&](unsigned j) -> const unsigned * {
+            if (!countedOnGpu) return batchUCpu.data()+size_t(j)*baseUSIndexSize;
+            auto &row = repairRows[j];
             if (row.empty()) {
                 row.resize(baseUSIndexSize);
-                cpuCountAgainstUSorter(U.m_US, batchWords[j], baseUSIndexSize, row.data());
+                cpuCountAgainstUSorter(U.m_US,batchWords[j],baseUSIndexSize,row.data());
             }
             return row.data();
         };
-        std::atomic<bool> anyFallback{false};
+        auto installRank = [&](const USorter &index, unsigned j, std::vector<unsigned> &result) {
+            result.clear();
+            const auto *hits = gpuRanks.data()+size_t(j)*rankLimit;
+            for (unsigned r = 0; r < rankLimit && hits[r].count; ++r) {
+                const unsigned id = index.m_IndexSeqIndexes[hits[r].targetIdx];
+                if (useLenGuard && policy.RejectCentroidAbsorption(queryLens[j],seqs[id]->GetLength()))
+                    continue;
+                result.push_back(id);
+                if (result.size() == maxRejects) break;
+            }
+        };
+        if (!countedOnGpu) batchUCpu.resize(std::max<size_t>(1,size_t(count)*baseUSIndexSize));
 #pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
         for (int j = 0; j < int(count); ++j) {
-            const int tid = omp_get_thread_num();
-            initTried[j].clear();
-            initMinU[j] = 1u;
-            if (queryLens[j] >= wordLen && baseUSIndexSize > 0) {
-                if (countedOnGpu) {
-                    if (!tryRankFastFromExtracted(
-                            U.m_US, baseUSIndexSize,
-                            baseMaxUPtr[j], baseCandCntPtr[j],
-                            baseCandsPtr + std::size_t(j) * kMaxUSorterGpuCands,
-                            emptyAdded, nullptr, maxRejects,
-                            threadCandScratch[tid], initTried[j], initMinU[j])) {
-                        needFallback[j] = 1;
-                        anyFallback.store(true, std::memory_order_relaxed);
-                    } else if (useLenGuard && !initTried[j].empty() &&
-                               hasAnyUClustLenIncomp(queryLens[j], policy, seqs, initTried[j])) {
-                        unsigned dummyMin = 1u;
-                        if (!tryRankFastFromExtracted(
-                                U.m_US, baseUSIndexSize,
-                                baseMaxUPtr[j], baseCandCntPtr[j],
-                                baseCandsPtr + std::size_t(j) * kMaxUSorterGpuCands,
-                                emptyAdded, nullptr, wideLimit,
-                                threadCandScratch[tid], initTried[j], dummyMin)) {
-                            needFallback[j] = 2;
-                            anyFallback.store(true, std::memory_order_relaxed);
-                        } else {
-                            filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
-                        }
-                    }
-                } else {
-                    const std::uint32_t *uRow = baseUPtr + std::size_t(j) * baseUSIndexSize;
-                    initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
-                        maxRejects, threadOrder[tid], initTried[j]);
-                    if (useLenGuard && !initTried[j].empty() &&
-                        hasAnyUClustLenIncomp(queryLens[j], policy, seqs, initTried[j])) {
-                        rankFromCounts(U.m_US, uRow, baseUSIndexSize,
-                            wideLimit, threadOrder[tid], initTried[j]);
-                        filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
-                    }
-                }
-            }
-        }
-        if (anyFallback.load(std::memory_order_relaxed)) {
-            if (std::count_if(needFallback.begin(),needFallback.end(),
-                    [](byte why) { return why != 0; }) >= count/4 && !baseUPtr)
-                baseUPtr = CudaUSorterEnsureHostCounts(&U.m_US,count,baseUSIndexSize);
-#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
-            for (int j = 0; j < int(count); ++j) {
-                if (!needFallback[j])
-                    continue;
-                const int tid = omp_get_thread_num();
-                const std::uint32_t *uRow = baseRow(j);
-                if (needFallback[j] == 1) {
-                    initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
-                        maxRejects, threadOrder[tid], initTried[j]);
-                    if (useLenGuard && !initTried[j].empty() &&
-                        hasAnyUClustLenIncomp(queryLens[j], policy, seqs, initTried[j])) {
-                        rankFromCounts(U.m_US, uRow, baseUSIndexSize,
-                            wideLimit, threadOrder[tid], initTried[j]);
-                        filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
-                    }
-                } else {
-                    initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
-                        wideLimit, threadOrder[tid], initTried[j]);
-                    filterUClustLenIncompAndCap(queryLens[j], policy, maxRejects, seqs, initTried[j]);
-                }
+            if (countedOnGpu) {
+                installRank(U.m_US,j,initTried[j]);
+                const unsigned best = gpuRanks[size_t(j)*rankLimit].count;
+                initMinU[j] = best < 2 ? 1 : std::max(1u,best/2-1);
+            } else {
+                unsigned *row = batchUCpu.data()+size_t(j)*baseUSIndexSize;
+                cpuCountAgainstUSorter(U.m_US,batchWords[j],baseUSIndexSize,row);
+                initMinU[j] = rankFromCounts(U.m_US,row,baseUSIndexSize,rankLimit,
+                    threadOrder[omp_get_thread_num()],initTried[j]);
+                if (useLenGuard)
+                    filterUClustLenIncompAndCap(queryLens[j],policy,maxRejects,seqs,initTried[j]);
             }
         }
 
@@ -780,7 +717,6 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
 
         std::vector<unsigned> addedLocalIndices;
         addedLocalIndices.reserve(count);
-        std::vector<USorterGpuCand> candBuf;
         std::vector<std::uint32_t> mergedU;
         std::vector<unsigned> orderBuf;
         std::vector<unsigned> ranked;
@@ -791,50 +727,61 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         auto rankCurrent = [&](const USorter &index, const std::vector<unsigned> &added,
             unsigned j, std::vector<unsigned> &result) {
             const auto *row = intraCounts.data()+size_t(j)*count;
-            auto rankWithLimit = [&](unsigned lim) {
-                unsigned cutoff;
-                if (!countedOnGpu || !tryRankFastFromExtracted(index,baseUSIndexSize,
-                    baseMaxUPtr[j],baseCandCntPtr[j],baseCandsPtr+size_t(j)*kMaxUSorterGpuCands,
-                    added,row,lim,candBuf,result,cutoff))
-                    rankFallbackWithAdded(index,baseRow(j),baseUSIndexSize,added,row,lim,
-                        mergedU,orderBuf,result);
-            };
-            rankWithLimit(maxRejects);
-            if (useLenGuard && hasAnyUClustLenIncomp(queryLens[j],policy,seqs,result)) {
-                rankWithLimit(wideLimit);
-                filterUClustLenIncompAndCap(queryLens[j],policy,maxRejects,seqs,result);
-            }
+            rankFallbackWithAdded(index,baseRow(j),baseUSIndexSize,added,row,rankLimit,
+                mergedU,orderBuf,result);
+            if (useLenGuard) filterUClustLenIncompAndCap(queryLens[j],policy,maxRejects,seqs,result);
         };
 
         // A changed centroid prefix can introduce a new target or reorder a
         // tied base prefix. Batch those otherwise serial HMM cache misses.
         // Actual admissions below are still based on the current exact index.
+        std::vector<unsigned> predicted, prefix(count);
+        std::vector<std::vector<unsigned>> projectedRanks(count);
         if (useGpu && count >= 32) {
             USorter projected;
             projected.m_IndexSeqIndexes = U.m_US.m_IndexSeqIndexes;
-            std::vector<unsigned> predicted;
+            // Guess the admissions from scores already in the window. The
+            // exact prefix (including identities) is checked before every commit.
+            for (unsigned j = 0; j < count; ++j) {
+                prefix[j] = unsigned(predicted.size());
+                if (queryLens[j] < wordLen) continue;
+                const unsigned q = Order[batchStart+j];
+                auto hit = [&](unsigned target) {
+                    auto it = pairLookup.find(packPairKey(q,target));
+                    if (it == pairLookup.end()) return false;
+                    const unsigned i = it->second;
+                    return i < gpuDone.size() && gpuDone[i] && gpuScores[i] >= U.m_MinEA;
+                };
+                if (std::none_of(initTried[j].begin(),initTried[j].end(),hit) &&
+                    std::none_of(predicted.begin(),predicted.end(),[&](unsigned k) {
+                        return hit(Order[batchStart+k]);
+                    })) {
+                    projected.m_IndexSeqIndexes.push_back(q);
+                    predicted.push_back(j);
+                }
+            }
+            const bool revised = countedOnGpu && !predicted.empty() &&
+                CudaUSorterRankAdded(U.m_US,count,rankLimit,intraCounts,predicted,prefix,gpuRanks);
+            std::vector<unsigned> delta;
             std::vector<std::pair<unsigned,unsigned>> missing;
             const unsigned base = unsigned(pairLookup.size());
             for (unsigned j = 0; j < count; ++j) {
                 if (queryLens[j] < wordLen) continue;
-                if (predicted.empty()) ranked = initTried[j];
-                else rankCurrent(projected,predicted,j,ranked);
+                auto &planned = projectedRanks[j];
+                if (!prefix[j]) planned = initTried[j];
+                else if (revised) installRank(projected,j,planned);
+                else {
+                    delta.assign(predicted.begin(),predicted.begin()+prefix[j]);
+                    rankCurrent(projected,delta,j,planned);
+                }
                 const unsigned q = Order[batchStart+j];
-                bool hit = false;
-                for (unsigned target : ranked) {
+                for (unsigned target : planned) {
                     const auto slot = pairLookup.emplace(packPairKey(q,target),base+unsigned(missing.size()));
                     if (slot.second) missing.emplace_back(q,target);
                     else {
                         const unsigned i = slot.first->second;
-                        if (i < gpuDone.size() && gpuDone[i] && gpuScores[i] >= U.m_MinEA) {
-                            hit = true;
-                            break;
-                        }
+                        if (i < gpuDone.size() && gpuDone[i] && gpuScores[i] >= U.m_MinEA) break;
                     }
-                }
-                if (!hit) {
-                    projected.m_IndexSeqIndexes.push_back(q);
-                    predicted.push_back(j);
                 }
             }
             appendScores(missing,base);
@@ -856,6 +803,9 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                 ranked.clear();
             } else if (addedLocalIndices.empty()) {
                 ranked = initTried[j];
+            } else if (prefix[j] == addedLocalIndices.size() &&
+                       std::equal(addedLocalIndices.begin(),addedLocalIndices.end(),predicted.begin())) {
+                ranked = projectedRanks[j];
             } else {
                 rankCurrent(U.m_US,addedLocalIndices,j,ranked);
             }

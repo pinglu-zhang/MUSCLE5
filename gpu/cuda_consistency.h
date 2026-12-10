@@ -15,6 +15,8 @@ struct Graph {
     unsigned *bounds;
     float *dense;
     unsigned residues,n,activeCount;
+    unsigned panelRows;
+    const unsigned *panelStarts;
 };
 void indexCsr(Graph,const CsrPair *,unsigned count,const unsigned *rows,const Entry *,
     float *prob,unsigned *keys,unsigned *ids);

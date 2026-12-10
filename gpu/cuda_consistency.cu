@@ -122,22 +122,36 @@ __global__ void groupIndexed(Graph g, const float *p, const unsigned *starts,
         const float weight = float(g.weight[z]);
         for (unsigned j = 0; j < count; ++j) {
             const Neighbor v = g.neighbors[first + j];
-            g.terms[out + prefix - count + j] = {v.residue, p[v.edge] * weight};
+            // Encode the gather address once for all left panels in this pass.
+            const unsigned pos = g.panelRows ? (v.residue&~31u)*g.panelRows+(v.residue&31u) : v.residue;
+            g.terms[out + prefix - count + j] = {pos, p[v.edge] * weight};
         }
         out += __shfl_sync(0xffffffff, prefix, 31);
     }
     if (!lane) bounds[groups] = out;
 }
 
+template<bool Tiled>
+struct PanelRow {
+    float *data;
+    unsigned stride;
+    __device__ PanelRow(Graph g, unsigned row) :
+        data(g.dense+size_t(row)*(Tiled ? 32 : g.residues)), stride(g.panelRows) {}
+    __device__ __forceinline__ float &operator[](unsigned z) const {
+        return data[Tiled ? size_t(z&~31u)*stride+(z&31u) : z];
+    }
+};
+template<bool Tiled>
 __global__ void expand(Graph g,const float *p,unsigned row0)
 {
     const unsigned row=row0+blockIdx.x;
-    float *dst=g.dense+size_t(blockIdx.x)*g.residues;
+    const PanelRow<Tiled> dst(g,blockIdx.x);
     for (unsigned k=g.offsets[row]+threadIdx.x;k<g.offsets[row+1];k+=blockDim.x) {
         const Neighbor e=g.neighbors[k];dst[e.residue]=p[e.edge];
     }
 }
-__device__ float mateEvidence(Graph g,const float *left,const float *p,unsigned y,unsigned z,
+template<bool Tiled>
+__device__ float mateEvidence(Graph g,PanelRow<Tiled> left,const float *p,unsigned y,unsigned z,
     const unsigned *bySequence)
 {
     if (bySequence) {
@@ -161,6 +175,7 @@ __device__ float mateEvidence(Graph g,const float *left,const float *p,unsigned 
     }
     return a;
 }
+template<bool Tiled>
 __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,unsigned edge0,unsigned count,float inv,
     const unsigned *bySequence, unsigned firstBlock, unsigned endBlock)
 {
@@ -172,7 +187,7 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
     const unsigned k=edge0+group;
     const Link e=g.links[k];const unsigned x=g.owner[e.x],y=g.owner[e.y];
     if (!g.blocked[x*g.n+y]) return;
-    const float *left=g.dense+size_t(e.x-row0)*g.residues;
+    const PanelRow<Tiled> left(g,e.x-row0);
     const unsigned blocks=(g.activeCount+Bridges-1)/Bridges;
     const unsigned *bound=g.bounds+e.y*(blocks+1);
     const unsigned mask=0xffu<<(threadIdx.x&24);
@@ -183,8 +198,20 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
         if (n>=16) {
             tail=start+(n/8)*8;
             float s=lane?0.f:sum;
-            for (unsigned j=start+lane;j<tail;j+=8) {
-                const Term t=g.terms[j];s=fmaf(left[t.residue],t.probability,s);
+            unsigned j = start+lane;
+            for (; j+24 < tail; j += 32) {
+                float values[4], weights[4];
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) {
+                    const Term t = g.terms[j+8*i];
+                    values[i] = left.data[t.residue]; weights[i] = t.probability;
+                }
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) s = __fmaf_rn(values[i],weights[i],s);
+            }
+            for (; j < tail; j += 8) {
+                const Term t = g.terms[j];
+                s = __fmaf_rn(left.data[t.residue],t.probability,s);
             }
             // The stock GCC 9.4 CPU object reduces its eight FMA accumulators
             // as ((0+7)+(1+2)) + ((3+4)+(5+6)). Mirror each rounding step.
@@ -200,7 +227,7 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
             float value = 0.f, probability = 0.f;
             if (lane < width) {
                 const Term t = g.terms[tail+lane];
-                value = left[t.residue];
+                value = left.data[t.residue];
                 probability = t.probability;
             }
             // Every lane participates in the shuffle; only lane zero's
@@ -276,12 +303,13 @@ __global__ void exactByTarget(Graph g, const float *prob, float *updated, unsign
     }
 }
 
+template<bool Encoded>
 __device__ unsigned firstBridge(const Term *terms, const unsigned *owner, unsigned first,
     unsigned end, unsigned z)
 {
     while (first < end) {
         const unsigned mid = first+(end-first)/2;
-        if (owner[terms[mid].residue] < z) first = mid+1;
+        if ((Encoded ? terms[mid].residue : owner[terms[mid].residue]) < z) first = mid+1;
         else end = mid;
     }
     return first;
@@ -289,6 +317,7 @@ __device__ unsigned firstBridge(const Term *terms, const unsigned *owner, unsign
 
 // The compact active list already contains all default contributions in
 // order. Only the two endpoint mates override their default bridge weight.
+template<bool Tiled>
 __global__ void pooledActiveEdges(Graph g, const float *prob, float *out, unsigned row0,
     unsigned edge0, unsigned count, float inv, const unsigned *bySequence)
 {
@@ -300,7 +329,7 @@ __global__ void pooledActiveEdges(Graph g, const float *prob, float *out, unsign
     if (g.blocked[x*g.n+y]) return;
     const unsigned groups = (g.activeCount+Bridges-1)/Bridges;
     const unsigned *bounds = g.bounds+size_t(e.y)*(groups+1);
-    const float *left = g.dense+size_t(e.x-row0)*g.residues;
+    const PanelRow<Tiled> left(g,e.x-row0);
     unsigned first = bounds[0], end = bounds[groups];
     unsigned a = g.mate[x], b = g.mate[y];
     if (a == y) a = g.n;
@@ -309,12 +338,21 @@ __global__ void pooledActiveEdges(Graph g, const float *prob, float *out, unsign
     float sum = 2.f*prob[k];
     for (unsigned i = 0; ; ++i) {
         const unsigned z = i < 2 ? mates[i] : g.n;
-        const unsigned stop = z < g.n ? firstBridge(g.terms,g.owner,first,end,z) : end;
-        for (unsigned j = first; j < stop; ++j) {
+        const unsigned stop = z < g.n ? firstBridge<Tiled>(g.terms,g.owner,first,end,Tiled ? g.panelStarts[z] : z) : end;
+        unsigned j = first;
+        for (; stop-j >= 8; j += 8) {
+            float values[8], weights[8];
+#pragma unroll
+            for (unsigned h = 0; h < 8; ++h) {
+                const Term t = g.terms[j+h];
+                values[h] = left.data[t.residue]; weights[h] = t.probability;
+            }
+#pragma unroll
+            for (unsigned h = 0; h < 8; ++h) sum = __fmaf_rn(values[h],weights[h],sum);
+        }
+        for (; j < stop; ++j) {
             const Term t = g.terms[j];
-            // The only non-unit active weight is two. Its power-of-two
-            // scaling is exact on either factor of these bounded probabilities.
-            sum = __fmaf_rn(left[t.residue],t.probability,sum);
+            sum = __fmaf_rn(left.data[t.residue],t.probability,sum);
         }
         if (z >= g.n) break;
         const unsigned *offsets = bySequence+size_t(e.y)*g.n+z;
@@ -328,7 +366,7 @@ __global__ void pooledActiveEdges(Graph g, const float *prob, float *out, unsign
     out[k] = __fmul_rn(sum,inv);
 }
 
-template<bool UnitWeights>
+template<bool UnitWeights, bool Tiled>
 __global__ void pooledEdges(Graph g,const float *p,float *out,unsigned row0,unsigned edge0,unsigned count,float inv)
 {
     const unsigned tid=blockIdx.x*blockDim.x+threadIdx.x;
@@ -336,13 +374,13 @@ __global__ void pooledEdges(Graph g,const float *p,float *out,unsigned row0,unsi
     const unsigned k=edge0+tid;
     const Link e=g.links[k];const unsigned x=g.owner[e.x],y=g.owner[e.y];
     if (g.blocked[x*g.n+y]) return;
-    const float *left=g.dense+size_t(e.x-row0)*g.residues;
+    const PanelRow<Tiled> left(g,e.x-row0);
     const unsigned a=g.mate[x],b=g.mate[y];
     float sum=2.f*p[k];
     for (unsigned j=g.offsets[e.y];j<g.offsets[e.y+1];++j) {
         if (UnitWeights) {
             const Term t = g.terms[j];
-            sum = __fmaf_rn(left[t.residue], t.probability, sum);
+            sum = __fmaf_rn(left.data[t.residue], t.probability, sum);
         } else {
             const Neighbor v = g.neighbors[j];
             const unsigned z = g.owner[v.residue];
@@ -382,7 +420,7 @@ void updateExactTile(Graph g, const float *p, float *out, unsigned seqLo, unsign
 {
     expandByBridge<<<rows,128>>>(g, p, row0, rows);
     // The A100 has 40 MiB L2. Leave room for the right rows and partial sums.
-    const unsigned slice = std::max(1u, unsigned((16ULL << 20) * g.n /
+    const unsigned slice = std::max(1u, unsigned((32ULL << 20) * g.n /
         (sizeof(float) * size_t(rows) * g.residues)));
     for (unsigned z = 0; z < g.n; z += slice)
         exactByTarget<<<(g.residues+3)/4,128>>>(g,p,out,seqLo,seqHi,row0,rows,
@@ -444,27 +482,36 @@ void groupTerms(Graph g,const float *p,const unsigned *termStarts,const unsigned
     }
     group<<<(g.residues+127)/128,128>>>(g,p,termStarts);
 }
-void updateTile(Graph g, const float *p, float *out, unsigned row0, unsigned rows,
+template<bool Tiled>
+void updatePanel(Graph g, const float *p, float *out, unsigned row0, unsigned rows,
     unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled)
 {
-    expand<<<rows,128>>>(g,p,row0);
+    expand<Tiled><<<rows,128>>>(g,p,row0);
     if (hasBlocked) {
         const unsigned blocks = (g.activeCount+Bridges-1)/Bridges;
-        const unsigned slice = g.n < 256 ? blocks : std::max(1u,unsigned((20ULL << 20)*g.n /
+        const unsigned slice = g.n < 256 ? blocks : std::max(2u,unsigned((32ULL << 20)*g.n /
             (sizeof(float)*size_t(rows)*g.residues*Bridges)));
         for (unsigned b = 0; b < blocks; b += slice)
-            blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,
+            blockedEdges<Tiled><<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,
                 bySequence,b,std::min(b+slice,blocks));
     }
     if (hasPooled) {
         // With unit weights, groupTerms emitted every neighbor with its exact
         // probability. The compact term offsets equal the original row offsets.
         if (g.activeCount == g.n)
-            pooledEdges<true><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+            pooledEdges<true,Tiled><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
         else if (bySequence && g.activeCount)
-            pooledActiveEdges<<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
+            pooledActiveEdges<Tiled><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
         else
-            pooledEdges<false><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+            pooledEdges<false,Tiled><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
     }
+}
+void updateTile(Graph g, const float *p, float *out, unsigned row0, unsigned rows,
+    unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled)
+{
+    if (bySequence && g.n >= 256)
+        updatePanel<true>(g,p,out,row0,rows,edge0,edges,bySequence,hasBlocked,hasPooled);
+    else
+        updatePanel<false>(g,p,out,row0,rows,edge0,edges,bySequence,hasBlocked,hasPooled);
 }
 }

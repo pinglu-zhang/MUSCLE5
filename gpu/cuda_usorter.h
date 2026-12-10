@@ -20,21 +20,17 @@ struct USorterTargetTriple {
     std::uint16_t mult;
 };
 
-void launchUSorterScatterTargetWords(
-    const USorterTargetTriple *triples,
-    unsigned count,
-    std::uint16_t *wordTargetCounts,
-    std::size_t targetCap);
+constexpr unsigned WordTileSize = 512;
+struct WordTile {
+    const unsigned *offsets;
+    const unsigned *postings;
+};
 
-void launchUSorterCountWordsBatch(
-    const std::uint16_t *wordTargetCounts,
-    std::size_t targetCap,
-    unsigned indexSize,
-    unsigned queryCount,
-    const std::uint32_t *qOffsets,
-    const std::uint16_t *qWords,
-    const std::uint16_t *qMults,
-    std::uint32_t *outU);
+void launchUSorterCountWordsBatch(const WordTile *tiles, unsigned indexSize, unsigned queryCount,
+    const unsigned *offsets, const std::uint16_t *words, const std::uint16_t *mults, unsigned *counts);
+void launchUSorterRank(const unsigned *counts, unsigned indexSize, unsigned queryCount,
+    unsigned limit, USorterGpuCand *scratch, USorterGpuCand *ranked, const unsigned *overlaps = nullptr,
+    const unsigned *added = nullptr, const unsigned *prefixes = nullptr, unsigned addedCount = 0);
 
 void launchUSorterExtractCandidates(
     const std::uint32_t *outU,
@@ -86,3 +82,10 @@ bool CudaUSorterSearchSingle(
 
 // Return the same qualifying prefix (including tie order) as stock USorter.
 unsigned CudaRankWordCounts(const unsigned *counts, unsigned size, unsigned limit, unsigned *order);
+
+// Return up to limit qualifying entries per query, in stock partition order.
+bool CudaUSorterRankBatch(const USorter &us, const unsigned char *const *queries,
+    const unsigned *lengths, unsigned count, unsigned limit, std::vector<USorterGpuCand> &ranks);
+bool CudaUSorterRankAdded(const USorter &us, unsigned count, unsigned limit,
+    const std::vector<unsigned> &overlaps, const std::vector<unsigned> &added,
+    const std::vector<unsigned> &prefixes, std::vector<USorterGpuCand> &ranks);

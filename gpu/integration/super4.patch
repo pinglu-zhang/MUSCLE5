@@ -1,6 +1,6 @@
 --- src/super4.cpp
 +++ integration/super4.cpp
-@@ -7,7 +7,10 @@
+@@ -7,7 +7,11 @@
  #include "pprog.h"
  #include "treeperm.h"
  #include "hmmrolling.h"
@@ -9,10 +9,11 @@
 +#include "cuda_clustering.h"
 +#include "cuda_small_clusters.h"
 +#include <future>
++#include <atomic>
  #include <algorithm>
  
  void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
-@@ -343,7 +346,7 @@
+@@ -343,7 +347,7 @@
  			BatchHmmTask tasks[kCoalesceMaxPairTrials];
  			for (int i = 0; i < NC; ++i)
  				tasks[i] = {&X, MFAs[Cands[i]]->GetSequence(0), size_t(i)};
@@ -21,7 +22,7 @@
  			}
  		else
  #endif
-@@ -574,7 +577,8 @@
+@@ -574,7 +578,8 @@
  		{
  		const uint n = uniques[c];
  		// Division keeps the outlier test exact without overflowing 4*pairs.
@@ -31,7 +32,7 @@
  		const bool outer = n <= maxOuterSeqs && (bigCount >= 8 ? (n < 32 || pairs[c] <= totalPairs/4) :
  		  (n < 32 && pairs[c] < maxOuterPairs));
  		if (n > 1 && outer)
-@@ -592,6 +596,7 @@
+@@ -592,6 +597,7 @@
  		outerParallel[small[k]] = true;
  
  	uint completed = 0;
@@ -39,7 +40,7 @@
  	for (uint c = 0; c < ClusterCount; ++c)
  		{
  		if (uniques[c] == 1)
-@@ -599,36 +604,114 @@
+@@ -599,36 +605,131 @@
  			AssertSameLabels(*m_ClusterMFAs[c]);
  			m_ClusterMSAs[c] = new MultiSequence;
  			m_ClusterMSAs[c]->Copy(*m_ClusterMFAs[c]);
@@ -60,34 +61,51 @@
 +		};
 +	// Each worker owns a model, a default CUDA stream and its scratch banks.
 +	// The splits and output slots were assigned in input order above.
-+	const uint gpuTeam = g_UseCudaBackend && serial.size() > 1 ?
-+	  CudaClusterWorkerCount(*this, serial, pairs, Threads) : 1;
++	CudaSharedInputScope inputTables(g_UseCudaBackend && serial.size() > 1);
++	vector<vector<uint>> queues;
++	if (g_UseCudaBackend) CudaPlanClusterWorkers(*this,serial,pairs,Threads,queues);
++	const uint gpuTeam = uint(queues.size());
 +	if (gpuTeam > 1)
 +		{
 +		opt(randomchaintree);
 +		opt(input_order);
 +		if (!opt_input_order) opt(tree_order);
 +		const uint mxcsr = CaptureMxcsr();
-+#pragma omp parallel num_threads(gpuTeam)
++		// Both queues write disjoint, input-ordered output slots. Small
++		// clusters can use the CPU while the resident workers hold the GPU.
++		const uint cpuTeam = CudaForceGpuKernels() ? 0u :
++		  min(Threads-gpuTeam,uint(small.size()-firstSmall));
++		std::atomic<size_t> nextHost{firstSmall};
++#pragma omp parallel num_threads(gpuTeam+cpuTeam)
 +			{
 +			SyncMxcsr(mxcsr);
-+			CudaClusterWorkerScope scope;
++			const bool device = omp_get_thread_num() < int(gpuTeam);
++			CudaClusterWorkerScope scope(device);
 +			MPCFlat model;
 +			model.m_AllowFastConvergence = fastConv;
 +			model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
 +			model.m_RefineIterCount = m_MPC.m_RefineIterCount;
 +			model.m_D.m_Disable = m_MPC.m_D.m_Disable;
-+#pragma omp for schedule(dynamic,1)
-+			for (size_t k = 0; k < serial.size(); ++k)
++			auto runCluster = [&](uint c)
 +				{
-+				const uint c = serial[k];
 +				align(c,model,&refineBits[c]);
 +#pragma omp critical(super4_cluster_progress)
 +				ProgressStep(completed++,ClusterCount,"Align clusters");
++				};
++			if (device)
++				{
++				// Respect a runtime thread limit smaller than the requested team.
++				for (uint w = omp_get_thread_num(); w < gpuTeam; w += omp_get_num_threads())
++					for (uint c : queues[w]) runCluster(c);
 +				}
++			else
++				for (size_t k = nextHost.fetch_add(1); k < small.size(); k = nextHost.fetch_add(1))
++					runCluster(small[k]);
 +			}
 +		nextSerial = serial.size();
++		firstSmall = min(nextHost.load(),small.size());
 +		}
++
 +	const bool overlap = g_UseCudaBackend && CudaProfileEnabled() && Threads >= 4 &&
 +	  !omp_get_dynamic() && !serial.empty() && small.size()-firstSmall >= 2;
 +	if (!overlap)
@@ -174,7 +192,7 @@
  	}
  
  void Super4::DeleteClusterMSAs()
-@@ -811,7 +894,7 @@
+@@ -811,7 +912,7 @@
  			const Sequence *x = m_ConsensusSeqs.GetSequence(edge.Lo), *y = m_ConsensusSeqs.GetSequence(edge.Hi);
  			if (x->GetLength() && y->GetLength()) tasks.push_back({x,y,i});
  			}
