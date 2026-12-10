@@ -11,8 +11,6 @@ extern uint opt_gpu_device;
 extern bool optset_gpu_device, optused_gpu_device;
 extern uint opt_replicates;
 extern bool optset_replicates;
-extern string opt_perm;
-extern bool optset_perm;
 bool g_UseCudaBackend = false;
 
 namespace {
@@ -51,37 +49,36 @@ bool ShouldActivateCudaForInput(const MultiSequence &sequences)
         return true;
 
     constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t sumPadded = 0, sumSqPadded = 0;
+    std::uint64_t totalLength = 0, pairCells = 0, shortLength = 0, shortCells = 0;
     for (unsigned i = 0; i < n; ++i) {
-        const std::uint64_t padded = std::uint64_t(sequences.GetSeqLength(i)) + 1;
-        sumPadded += padded; // at most (2^32 - 1) sequences of padded length 2^32
-        sumSqPadded += std::min(mulSat64(padded, padded), limit - sumSqPadded);
+        const std::uint64_t length = std::uint64_t(sequences.GetSeqLength(i)) + 1;
+        pairCells += std::min(mulSat64(totalLength, length), limit - pairCells);
+        totalLength += length;
+        if (length <= 1024) {
+            shortCells += std::min(mulSat64(shortLength, length), limit - shortCells);
+            shortLength += length;
+        }
     }
-    const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
-    std::uint64_t repMult = 1ULL;
-    if (optset_replicates && opt_replicates > 0)
-        repMult = opt_replicates;
-    else if (optset_stratified)
-        repMult = 16ULL;
-    else if (optset_diversified)
-        repMult = 100ULL;
-    else if (optset_perm && opt_perm == "all")
-        repMult = 4ULL;
-
+    const unsigned threads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
     if (optset_super5) {
-        // Model local all-pairs DP in coarse subclusters using their effective span.
-        const std::uint64_t clusterSpan = std::min<std::uint64_t>(n, 256);
-        const std::uint64_t estCells = mulSat64(mulSat64(clusterSpan, sumSqPadded), repMult);
-        return n >= 32u && estCells >= 100000000ULL * effThreads;
+        // Most pairs in a large Super5 job are scored in local subclusters.
+        // Count distinct partners; a single long outlier does not pair with itself.
+        const unsigned partners = std::min(std::max(1u, n / 16), 255u);
+        return n >= 32 && mulSat64(pairCells / (n - 1), partners) >= 65000000ULL * threads;
     }
 
-    // Sum (Li+1)*(Lj+1) over i < j. The squared sum fits below 2^32 padded residues.
-    const std::uint64_t exactPairCells = sumPadded >= (1ULL << 32) ? limit :
-        (sumPadded * sumPadded - sumSqPadded) / 2;
+    std::uint64_t replicates = optset_replicates ? opt_replicates :
+        (optset_stratified ? 4u : (optset_diversified ? 100u : 1u));
+    if (optset_stratified && replicates != 1)
+        replicates *= 4;
     const std::uint64_t pairs = std::uint64_t(n) * (n - 1) / 2;
-    // A short pair queue cannot keep every CPU worker busy through the final wave.
-    const auto effPar = std::min<std::uint64_t>(effThreads, std::max<std::uint64_t>(1, pairs / 2));
-    return n >= 8u && mulSat64(exactPairCells, repMult) >= 4500000ULL * effPar;
+    // A short queue of long rolling pairs underfills the A100. The CPU's
+    // long-sequence SIMD path amortizes its scratch within each worker.
+    if (pairs < 16u * threads && shortCells < pairCells / 2)
+        return false;
+    const auto workers = std::min<std::uint64_t>(threads, std::max<std::uint64_t>(1, pairs / 2));
+    const std::uint64_t cellsPerWorker = n < 96 ? 14000000ULL : 4500000ULL;
+    return n >= 8 && mulSat64(pairCells, replicates) >= cellsPerWorker * workers;
 }
 
 } // namespace
@@ -145,33 +142,12 @@ void LoadBackendInput(MultiSequence &sequences)
 bool DispatchCudaMpc(MPCFlat &model, vector<byte> &done, unsigned &completed)
 {
     const unsigned pairs = unsigned(model.m_Pairs.size());
-    if (pairs < 16 || !CudaProfileEnabled())
+    if (!pairs || !CudaProfileEnabled() || (pairs < 16 && !CudaForceGpuKernels()))
         return false;
     CudaMpcPosteriors(model, done, true);
     completed = unsigned(count(done.begin(), done.end(), byte(1)));
     if (completed != pairs)
         return false;
     ProgressStep(pairs - 1, pairs, "Calc posteriors");
-    return true;
-}
-
-bool DispatchCudaProfile(const string &progress, const MultiSequence &left,
-    const MultiSequence &right, const vector<unsigned> &rows,
-    const vector<unsigned> &columns, vector<MySparseMx *> &posts,
-    vector<byte> &done, int &completed, float &sumEA)
-{
-    const unsigned pairs = unsigned(rows.size());
-    if (pairs < 16 || !CudaProfileEnabled())
-        return false;
-    const unsigned lo = min(left.GetSeqCount(), right.GetSeqCount());
-    const unsigned hi = max(left.GetSeqCount(), right.GetSeqCount());
-    vector<float> scores;
-    CudaProfilePosteriors(left, right, rows, columns, posts, scores, done, progress.c_str());
-    for (float score : scores)
-        sumEA += score;
-    completed = int(count(done.begin(), done.end(), byte(1)));
-    if (unsigned(completed) != pairs)
-        return false;
-    ProgressStep(pairs - 1, pairs, "%s [%u x %u, %u pairs]", progress.c_str(), lo, hi, pairs);
     return true;
 }

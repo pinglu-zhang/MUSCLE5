@@ -1,22 +1,17 @@
 --- src/align.cpp
 +++ integration/align.cpp
-@@ -1,5 +1,7 @@
+@@ -1,4 +1,5 @@
  #include "muscle.h"
- #include "mega.h"
 +#include "dispatch.h"
-+#include "cuda_transaln.h"
+ #include "mega.h"
  
  void MakeReplicateFileName(const string &Pattern, TREEPERM TP,
-   uint PerturbSeed, string &FileName)
-@@ -49,7 +51,10 @@ static void Align(MPCFlat &M, MultiSequence &InputSeqs,
- 		const char *TPStr = TREEPERMToStr(TP);
- 		fprintf(fOut, "<%s.%u\n", TPStr, PerturbSeed);
- 		}
--	M.m_MSA->WriteMFA(fOut);
-+	if (g_UseCudaBackend)
-+		CudaWriteMFAFast(*M.m_MSA, fOut);
-+	else
-+		M.m_MSA->WriteMFA(fOut);
- 	}
- 
+@@ -55,7 +56,7 @@
  void cmd_align()
+ 	{
+ 	MultiSequence InputSeqs;
+-	LoadInput(InputSeqs);
++	LoadBackendInput(InputSeqs);
+ 	const uint InputSeqCount = InputSeqs.GetSeqCount();
+ 
+ 	if (optset_minsuper && InputSeqCount >= opt(minsuper))

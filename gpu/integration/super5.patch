@@ -1,44 +1,17 @@
 --- src/super5.cpp
 +++ integration/super5.cpp
-@@ -10,0 +11,2 @@
+@@ -1,4 +1,5 @@
+ #include "muscle.h"
 +#include "dispatch.h"
-+#include "cuda_transaln.h"
-@@ -89 +91 @@
--	const bool LargeScaleMode = UniqueCount >= LargeScaleMinSeqs;
-+	const bool LargeScaleMode = !g_UseCudaBackend && UniqueCount >= LargeScaleMinSeqs;
-@@ -430,0 +433 @@
-+	if (g_UseCudaBackend && CudaSuper5AlignMembers(*this)) return;
-@@ -476 +479,4 @@
--	AssertSeqsEqInput(*m_ExtendedMSA);
-+	if (g_UseCudaBackend)
-+		CudaAssertSeqsEqInput(__FILE__, __LINE__, *m_ExtendedMSA);
-+	else
-+		AssertSeqsEqInput(*m_ExtendedMSA);
-@@ -705 +711,26 @@
--	S5.RunAndWrite(InputSeqs, Perm, OutputPattern);
-+	if (!g_UseCudaBackend)
-+		S5.RunAndWrite(InputSeqs, Perm, OutputPattern);
-+	else
-+		{
-+		S5.Run(InputSeqs, Perm);
-+		const uint Seed = optset_perturb ? opt(perturb) : 0;
-+		auto write = [&](const MultiSequence &MSA, TREEPERM p)
-+			{
-+			string FileName = OutputPattern;
-+			if (OutputPattern.find('@') != string::npos)
-+				MakeReplicateFileName(OutputPattern, p, Seed, FileName);
-+			CudaWriteMFAFileFast(MSA, FileName);
-+			};
-+		if (Perm == TP_All)
-+			{
-+			write(S5.m_FinalMSA_None, TP_None);
-+			write(S5.m_FinalMSA_ABC, TP_ABC);
-+			write(S5.m_FinalMSA_ACB, TP_ACB);
-+			write(S5.m_FinalMSA_BCA, TP_BCA);
-+			}
-+		else
-+			{
-+			write(*S5.m_FinalMSA, Perm);
-+			S5.m_FinalMSA->Clear();
-+			}
-+		}
+ #include "super4.h"
+ #include "sequence.h"
+ #include "multisequence.h"
+@@ -669,7 +670,7 @@
+ 		Die("-super5 does not support -mega, use -super7");
+ 
+ 	MultiSequence InputSeqs;
+-	LoadInput(InputSeqs);
++	LoadBackendInput(InputSeqs);
+ 
+ 	string &OutputPattern = opt(output);
+ 	if (OutputPattern.empty())

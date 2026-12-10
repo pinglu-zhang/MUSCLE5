@@ -1,23 +1,257 @@
 --- src/uclust.cpp
 +++ integration/uclust.cpp
-@@ -3,4 +3,6 @@
- #include "pwpath.h"
+@@ -4,7 +4,9 @@
  #include "hmmrolling.h"
-+#include "dispatch.h"
-+#include "cuda_clustering.h"
  #include "hmmsimd.h"
  #include "mega.h"
-@@ -72,1 +74,7 @@
--	vector<uint> Counts, Words;
-+	if (g_UseCudaBackend && !Cached)
+-#include "hmmbatchavx2.h"
++#include "dispatch.h"
++#include "cuda_clustering.h"
++#include "cuda_usorter.h"
+ 
+ float UClust::AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path)
+ 	{
+@@ -182,6 +184,8 @@
+ 			TargetBatch = min(TargetBatch, max(8u, 2u*IndexSize));
+ 		const uint Count = min(TargetBatch, uint(Order.size())-First);
+ 		End = Start + Count;
++		vector<CudaClusterResult> gpu;
++		const bool device = g_UseCudaBackend && CudaProfileEnabled();
+ #pragma omp parallel for num_threads(Threads) schedule(dynamic, 1)
+ 		for (int j = 0; j < (int) Count; ++j)
+ 			{
+@@ -195,11 +199,37 @@
+ 			T.Hit = UINT_MAX;
+ 			T.Deferred.clear();
+ 			T.Path.clear();
++			}
++		if (device)
++			{
++			vector<BatchHmmTask> tasks;
++			for (uint j = 0; j < Count; ++j)
++				if (!Trials[j].Tried.empty())
++					tasks.push_back({Seqs[Order[First+j]], Seqs[Trials[j].Tried[0]], j});
++			vector<CudaClusterResult> result;
++			CudaClusterScores(tasks.data(), tasks.size(), false, false, true, result);
++			if (!result.empty())
++				{
++				gpu.resize(Count);
++				for (size_t k = 0; k < result.size(); ++k) gpu[tasks[k].slot] = std::move(result[k]);
++				}
++			}
++#pragma omp parallel for num_threads(Threads) schedule(dynamic, 1)
++		for (int j = 0; j < (int) Count; ++j)
++			{
++			const uint Q = Order[First+j];
++			Trial &T = Trials[j];
+ 			ClusteringHmmScratch &Work = WorkerScratch[omp_get_thread_num()];
+ 			for (uint k = 0; k < T.Tried.size(); ++k)
+ 				{
+ 				const uint Target = T.Tried[k];
+-				const float EA = ScoreCentroid(*Seqs[Q],*Seqs[Target],Work,U.m_MinEA,T.Path);
++				float EA;
++				if (!k && !gpu.empty() && gpu[j].done)
++					{
++					EA = gpu[j].ea;
++					if (EA >= U.m_MinEA) T.Path.swap(gpu[j].path);
++					}
++				else EA = ScoreCentroid(*Seqs[Q],*Seqs[Target],Work,U.m_MinEA,T.Path);
+ 				if (EA == RetryScore)
+ 					{
+ 					T.Deferred.assign(T.Tried.begin()+k,T.Tried.end());
+@@ -275,10 +305,24 @@
+ 		Starts[Count] = Tasks.size();
+ 		if (!Tasks.empty())
+ 			{
++			vector<CudaClusterResult> gpu;
++			if (g_UseCudaBackend && CudaProfileEnabled())
++				{
++				vector<BatchHmmTask> work;
++				for (const auto &d : Tasks)
++					work.push_back({Seqs[d.Query],Seqs[d.Target],work.size()});
++				CudaClusterScores(work.data(),work.size(),false,false,true,gpu);
++				}
+ #pragma omp parallel for num_threads(Threads) if(Tasks.size() > 1) schedule(dynamic, 1)
+ 			for (int64_t j = 0; j < int64_t(Tasks.size()); ++j)
+ 				{
+ 				Delta &D = Tasks[j];
++				if (!gpu.empty() && gpu[j].done)
++					{
++					D.EA = gpu[j].ea;
++					if (D.EA >= U.m_MinEA) D.Path.swap(gpu[j].path);
++					continue;
++					}
+ 				D.EA = ScoreCentroid(*Seqs[D.Query],*Seqs[D.Target],
+ 				  WorkerScratch[omp_get_thread_num()],U.m_MinEA,D.Path);
+ 				}
+@@ -434,7 +478,7 @@
+ 					if (!ranks[p].empty())
+ 						tasks[count++] = {m_InputSeqs->GetSequence(FragIndexes[k+p]),
+ 						  m_InputSeqs->GetSequence(ranks[p][0]), p};
+-				ScoreBatchHmmTasks<false>(tasks, count, 1,
++				ScoreCudaBatchHmmTasks<false>(tasks, count, 1,
+ 				  [&](size_t p, float ea, uint, uint, const AlnSpanStats &) { firstEA[p] = ea; });
+ 				}
+ #endif
+@@ -532,6 +576,8 @@
+ 	if (!QueryOrder) InputSeqs.GetLengthOrder(LengthOrder);
+ 	const vector<uint> &Order = QueryOrder ? *QueryOrder : LengthOrder;
+ 	const uint QueryCount = SIZE(Order);
++	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunUClust(*this,Order,MAX_REJECTS))
++		return;
+ #if MUSCLE_HMM_SIMD
+ 	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
+ #endif
+@@ -628,6 +674,65 @@
+ 	vector<uint> Cand, Ranked(MAX_REJECTS), WordCounts;
+ 	vector<float> Scores(MAX_REJECTS);
+ 	vector<string> Paths(MAX_REJECTS);
++	struct ShardRank
 +		{
-+		vector<uint> topCounts;
-+		FilterCentroidRanks(U,L,Limit,Ranked,[&](uint n) { U.m_US.SearchSeq(Seq,L,Ranked,topCounts,n); });
-+		return;
-+		}
-+	vector<uint> Counts, Words;
-@@ -535 +543,3 @@
--#if MUSCLE_HMM_SIMD
-+	if (g_UseCudaBackend && !QueryOrder && CudaProfileEnabled() && CudaRunUClust(*this, Order, MAX_REJECTS))
-+		return;
-+#if MUSCLE_HMM_SIMD
++		vector<uint> words, counts[2];
++		};
++	vector<ShardRank> snapshots;
++	auto rank = [&](const Sequence &X, uint b, bool Relaxed, uint *out,
++	  vector<uint> &cand, vector<uint> &counts, ShardRank *snapshot)
++		{
++		const uint L = X.GetLength();
++		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
++		uint Count = 0;
++		auto collect = [&](uint band, uint probe)
++			{
++			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
++			USorter &index = Bands[band];
++			if (!snapshot) index.SearchSeq(X.GetBytePtr(), L, cand, counts, probe);
++			else
++				{
++				auto &base = snapshot->counts[band-b];
++				const size_t old = base.size(), size = index.m_IndexSeqIndexes.size();
++				if (!old) index.CountWords(snapshot->words,base);
++				else if (old < size)
++					{
++					// Postings are appended in centroid insertion order. Only
++					// centroids committed since this snapshot need new counts.
++					base.resize(size,0);
++					for (uint w : snapshot->words)
++						{
++						const auto &row = index.m_Rows[w];
++						for (auto it = std::lower_bound(row.begin(),row.end(),uint(old)); it != row.end(); ++it)
++							++base[*it];
++						}
++					}
++				index.RankFromCounts(base,probe,cand,&counts);
++				}
++			for (uint t : cand)
++				{
++				const uint LT = m_InputSeqs->GetSeqLength(t);
++				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
++				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
++					continue;
++				out[Count++] = t;
++				if (Count == MAX_REJECTS) break;
++				}
++			};
++		collect(b, Probe);
++		if (MinBand == 0 && m_DomainPolicy.IsActive() && b + 1 < 4)
++			collect(b + 1, MAX_REJECTS*4);
++		return Count;
++		};
++	const bool device = CudaBatchDeviceEligible();
++	struct ShardSorterScope
++		{
++		bool previous;
++		ShardSorterScope() : previous(CudaUSorterSetBypass(true)) {}
++		~ShardSorterScope() { CudaUSorterSetBypass(previous); }
++		} shardSorterScope;
++	size_t batchStart = First, batchEnd = First;
++	vector<vector<CudaShardTrial>> prefetched;
+ 	for (size_t k = First; k < Queries.size(); k += Stride)
+ 		{
+ 		const uint q = Queries[k];
+@@ -642,28 +747,51 @@
+ 			}
+ 		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
+ 		const bool Relaxed = MinEA < m_MinEA;
+-		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
+-		uint Count = 0;
+-		auto collect = [&](uint band, uint probe)
+-			{
+-			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
+-			Bands[band].SearchSeq(X.GetBytePtr(), L, Cand, WordCounts, probe);
+-			for (uint t : Cand)
+-				{
+-				const uint LT = m_InputSeqs->GetSeqLength(t);
+-				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
+-				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
+-					continue;
+-				Ranked[Count++] = t;
+-				if (Count == MAX_REJECTS) break;
+-				}
++		if (device && k >= batchEnd)
++			{
++			const uint n = uint(min(size_t(128), 1+(Queries.size()-1-k)/Stride));
++			batchStart = k;
++			batchEnd = k+size_t(n)*Stride;
++			vector<uint> queries(n);
++			vector<vector<uint>> targets(n);
++			vector<float> thresholds(n);
++			snapshots.clear();
++			snapshots.resize(n);
++			const uint workers = min(ScoreThreads, 8u);
++#pragma omp parallel for num_threads(workers) if(workers > 1) schedule(static)
++			for (int j = 0; j < int(n); ++j)
++				{
++				const uint id = queries[j] = Queries[k+size_t(j)*Stride];
++				const Sequence &seq = *m_InputSeqs->GetSequence(id);
++				const uint band = LengthBand(seq.GetLength(),m_DomainPolicy);
++				if (band < MinBand) continue;
++				thresholds[j] = IsProtectedBandSeq(band,BandRank[id]) ? m_MinEA : RoundMinEA;
++				uint out[MAX_REJECTS];
++				vector<uint> cand, counts;
++				Bands[band].EncodeWords(seq.GetBytePtr(),seq.GetLength(),snapshots[j].words);
++				const uint nr = rank(seq,band,thresholds[j]<m_MinEA,out,cand,counts,&snapshots[j]);
++				targets[j].assign(out,out+nr);
++				}
++			CudaPrefetchShard(*m_InputSeqs, queries, targets, thresholds, BatchHmmEnabled(m_MillionScale), prefetched);
++			}
++		ShardRank *snapshot = device ? &snapshots[(k-batchStart)/Stride] : nullptr;
++		const uint Count = rank(X,b,Relaxed,Ranked.data(),Cand,WordCounts,snapshot);
++		auto cached = [&](uint target) -> const CudaShardTrial *
++			{
++			if (!device || prefetched.empty()) return nullptr;
++			const auto &trials = prefetched[(k-batchStart)/Stride];
++			for (const auto &t : trials) if (t.target == target) return &t;
++			return nullptr;
+ 			};
+-		collect(b, Probe);
+-		if (MinBand == 0 && m_DomainPolicy.IsActive() && b + 1 < 4)
+-			collect(b + 1, MAX_REJECTS*4);
+ 
+ 		auto score = [&](uint t, string &path, bool deferSmallTrace = false)
+ 			{
++			if (const auto *trial = cached(t))
++				if (trial->scalar >= 0)
++					{
++					if (trial->scalar >= MinEA) path = trial->path;
++					return trial->scalar;
++					}
+ #if MUSCLE_HMM_SIMD
+ 			if (!Mega::m_Loaded)
+ 				{
+@@ -686,9 +814,14 @@
+ 			else
+ 				{
+ 				BatchHmmTask tasks[MAX_REJECTS];
++				unsigned missing = 0;
+ 				for (uint r = 1; r < Count; ++r)
+-					tasks[r-1] = {&X, m_InputSeqs->GetSequence(Ranked[r]), r};
+-				ScoreBatchHmmTasks<false>(tasks, Count-1, ScoreThreads,
++					{
++					const auto *trial = cached(Ranked[r]);
++					if (trial && trial->batch >= 0) Scores[r] = trial->batch;
++					else tasks[missing++] = {&X, m_InputSeqs->GetSequence(Ranked[r]), r};
++					}
++				ScoreCudaBatchHmmTasks<false>(tasks, missing, ScoreThreads,
+ 				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
+ 				for (uint r = 1; r < Count; ++r)
+ 					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)

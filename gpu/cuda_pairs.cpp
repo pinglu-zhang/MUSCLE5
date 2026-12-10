@@ -17,72 +17,6 @@ Model loadHostPairHmmModel()
     return p;
 }
 
-const SeqTableCache *ensureSeqTableCache(PairHmmWorkspace &ws, const std::vector<const Sequence *> &input)
-{
-    if (input.size() < 64)
-        return nullptr;
-    auto &sc = ws.seqCache;
-    try {
-        WaitCudaContextWarmup();
-        ws.initExp();
-        const Model &p = syncPairHmmModel(ws);
-        if (sc.dataPtr == input.data() && sc.count == input.size() &&
-            sc.firstSeq == input.front() && sc.lastSeq == input.back() &&
-            sc.seq.ptr && sc.edges.ptr)
-            return &sc;
-        std::size_t total = 0;
-        std::vector<int> offs(input.size());
-        for (std::size_t i = 0; i < input.size(); ++i) {
-            const unsigned len = input[i]->GetLength();
-            if (!len || total + len > std::size_t(INT_MAX))
-                return nullptr;
-            offs[i] = int(total);
-            total += len;
-        }
-        std::vector<byte> lettersHost(total);
-        std::vector<Edge> edgesHost(total);
-        const int nSeq = int(input.size());
-        const int nThreads = int(std::max(1u, GetRequestedThreadCount()));
-#pragma omp parallel for num_threads(nThreads) schedule(static) if(nSeq >= 64 && nThreads > 1 && !omp_in_parallel())
-        for (int i = 0; i < nSeq; ++i) {
-            const byte *ptr = input[i]->GetBytePtr();
-            const unsigned len = input[i]->GetLength();
-            std::memcpy(lettersHost.data() + offs[i], ptr, len);
-            makePairHmmEdges({ptr, len}, p, edgesHost.data() + offs[i]);
-        }
-        sc.seq.upload(lettersHost.data(), total);
-        sc.edges.upload(edgesHost.data(), total);
-        sc.dataPtr = input.data();
-        sc.count = input.size();
-        sc.firstSeq = input.front();
-        sc.lastSeq = input.back();
-        sc.offsets.swap(offs);
-        sc.totalLetters = total;
-        return &sc;
-    } catch (const std::exception &) {
-        sc.clear();
-        return nullptr;
-    }
-}
-
-bool shouldKeepConsistencyInVram(const MPCFlat &m, std::uint64_t nnz)
-{
-    if (m.GetSeqCount() <= 192)
-        return false;
-    if (CudaForceGpuKernels())
-        return true;
-    if (m.m_RefineIterCount == 0)
-        return false;
-
-    // Four million probabilities alone occupy 16 MiB. A smaller sparse bank
-    // offers little work per launch; repeated refinement amortizes its transpose.
-    constexpr std::uint64_t kMinResidentNnzPerLaunch = 4ULL * 1024 * 1024;
-    constexpr std::uint64_t kMinResidentTotalWork = 250000000ULL; // sparse entry-iterations
-    // consistencyEdgeLimit bounds both the estimated and measured nnz to 32 bits.
-    const std::uint64_t buildPostWork = nnz * m.m_RefineIterCount;
-    return nnz >= kMinResidentNnzPerLaunch && buildPostWork >= kMinResidentTotalWork;
-}
-
 std::size_t consistencyTileCells(std::size_t residues, unsigned longest, bool indexed)
 {
     const std::size_t usual = 128u * 1024 * 1024;
@@ -92,12 +26,12 @@ std::size_t consistencyTileCells(std::size_t residues, unsigned longest, bool in
 std::size_t consistencyEdgeLimit(MPCFlat &m)
 {
     const unsigned n = m.GetSeqCount();
-    if (m.m_ConsistencyIterCount != 2 || n < 48)
+    if (m.m_ConsistencyIterCount != 2 || n < 3)
         return 0;
     if (n <= 192) {
         for (unsigned i = 0; i < n; ++i) {
             const unsigned length = m.GetSeqLength(i);
-            if (!length || length > 1024)
+            if (!length || length > 16384)
                 return 0;
         }
         return 32000000;
@@ -108,7 +42,7 @@ std::size_t consistencyEdgeLimit(MPCFlat &m)
     unsigned longest = 0;
     for (unsigned i = 0; i < n; ++i) {
         const unsigned length = m.GetSeqLength(i);
-        if (!length || length > 1024)
+        if (!length || length > 16384)
             return 0;
         residues += length;
         longest = std::max(longest, length);
@@ -232,11 +166,24 @@ bool cudaBlockedConsistency(MPCFlat &m)
     if (retained.model != &m || retained.pairs != m.m_Pairs.size())
         return false;
     CudaBridgeSchedule plan[2];
-    if (!BuildCudaBridgeSchedule(m, 0, plan[0]) || !BuildCudaBridgeSchedule(m, 1, plan[1]))
-        return false;
+    if (n >= 48) {
+        if (!BuildCudaBridgeSchedule(m, 0, plan[0]) || !BuildCudaBridgeSchedule(m, 1, plan[1]))
+            return false;
+    } else {
+        // The CPU's exact pass visits every bridge in sequence order.
+        for (auto &ps : plan) {
+            ps.weight.assign(n, 1);
+            ps.mate.assign(n, UINT_MAX);
+            ps.blocked.assign(n * n, 0);
+        }
+    }
     std::vector<unsigned> start(n + 1), firstEdge(n + 1);
-    for (unsigned x = 0; x < n; ++x)
-        start[x + 1] = start[x] + m.GetSeqLength(x);
+    unsigned longest = 0;
+    for (unsigned x = 0; x < n; ++x) {
+        const unsigned len = m.GetSeqLength(x);
+        longest = std::max(longest, len);
+        start[x + 1] = start[x] + len;
+    }
     const unsigned residues = start[n];
     std::size_t count = 0;
     std::vector<unsigned> edgeBase(m.m_Pairs.size() + 1);
@@ -254,7 +201,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
         return false;
     firstEdge[n] = edgeBase.back() = unsigned(count);
     const unsigned nnz = unsigned(count);
-    const bool indexed = n > 192;
+    // The indexed kernels use one shared counter per target column. Use
+    // the length-independent stable radix sort for larger targets.
+    const bool indexed = n >= 48 && longest <= 1024;
     const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr || getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr;
     if (verify && retained.hostSkipped)
         materializeRetainedToHost(m, retained);
@@ -263,9 +212,6 @@ bool cudaBlockedConsistency(MPCFlat &m)
     // A CPU retry can resume only after a result has been published to the model.
     unsigned publishedPasses = 0;
     try {
-        unsigned longest = 0;
-        for (unsigned x = 0; x < n; ++x)
-            longest = std::max(longest, m.GetSeqLength(x));
         const unsigned tileRows = unsigned(consistencyTileCells(residues, longest, indexed) / residues);
         if (longest > tileRows)
             return false;
@@ -338,7 +284,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 cw.sortScratch.ptr, cw.sortScratch.capacity, ds.ptr);
         }
 
-        bool keepInVram = indexed && !verify && CudaDeviceEligible() && shouldKeepConsistencyInVram(m, nnz);
+        bool keepInVram = !verify;
         if (keepInVram) {
             std::size_t freeB = 0, totalB = 0;
             const std::size_t needMore = std::size_t(nnz) * sizeof(float) +
@@ -358,7 +304,10 @@ bool cudaBlockedConsistency(MPCFlat &m)
         b.reserve(nnz);
         terms.reserve(termCapacity);
         g.terms = terms.ptr;
-        std::vector<float> download(keepInVram ? 0 : (indexed ? std::min(nnz, 2u * 1024 * 1024) : nnz));
+        unsigned downloadSize = indexed ? std::min(nnz, 2u * 1024 * 1024) : nnz;
+        for (unsigned k = 0; k+1 < edgeBase.size(); ++k)
+            downloadSize = std::max(downloadSize, edgeBase[k+1]-edgeBase[k]);
+        std::vector<float> download(keepInVram ? 0 : downloadSize);
         for (unsigned iter = 0; iter < 2; ++iter) {
             const unsigned pairs = unsigned(m.m_Pairs.size());
             if (!verify)
@@ -377,7 +326,8 @@ bool cudaBlockedConsistency(MPCFlat &m)
             g.activeCount = unsigned(ps.active.size());
             bounds.reserve(residues * ((g.activeCount + 23) / 24 + 1));
             g.bounds = bounds.ptr;
-            groupTerms(g, src.ptr, indexed ? termStarts[iter].ptr : nullptr);
+            const unsigned *bySequence = indexed ? cw.offsets.ptr : nullptr;
+            groupTerms(g, src.ptr, indexed ? termStarts[iter].ptr : nullptr, bySequence);
             checkCuda(cudaGetLastError());
             for (unsigned lo = 0; lo + 1 < n; ) {
                 unsigned hi = lo + 1;
@@ -386,7 +336,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 const unsigned rows = start[hi] - start[lo], edges = firstEdge[hi] - firstEdge[lo];
                 if (edges) {
                     checkCuda(cudaMemset(dense.ptr, 0, std::size_t(rows) * residues * sizeof(float)));
-                    updateTile(g, src.ptr, dst.ptr, start[lo], rows, firstEdge[lo], edges);
+                    updateTile(g, src.ptr, dst.ptr, start[lo], rows, firstEdge[lo], edges, bySequence);
                     checkCuda(cudaGetLastError());
                 }
                 lo = hi;
@@ -399,13 +349,6 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 if (iter == 0)
                     continue;
                 if (CudaPopulateBuildPostFromRetained(m, retained, dst.ptr, edgeBase)) {
-                    bool weightsOne = true;
-                    for (float w : m.m_Weights)
-                        if (w != 1.0f)
-                            weightsOne = false;
-                    const bool prep = (m.m_RefineIterCount >= 8 && n >= 32 && GetRequestedThreadCount() >= 2 &&
-                        weightsOne && nnz >= 500000);
-                    CudaNotePreparedRowPosts(&m, prep);
                     retained.hostSkipped = false;
                     retained.clear();
                     publishedPasses = iter + 1;
@@ -414,7 +357,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 if (retained.hostSkipped)
                     materializeRetainedToHost(m, retained);
                 retained.clear();
-                download.resize(indexed ? std::min(nnz, 2u * 1024 * 1024) : nnz);
+                download.resize(downloadSize);
             }
 
             if (!verify && !indexed && iter == 0)
@@ -460,9 +403,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 }
             }
         }
-        CudaStats().blockedConsPasses += 2u;
+        (n < 48 ? CudaStats().directConsPasses : CudaStats().blockedConsPasses) += 2u;
         Log("CUDA %s consistency: %u sequences, %u entries, 2 iterations\n",
-            indexed ? "indexed" : "blocked", n, nnz);
+            n < 48 ? "direct" : (indexed ? "indexed" : "blocked"), n, nnz);
         return true;
     } catch (const std::exception &e) {
         if (checked)
@@ -512,52 +455,77 @@ void ReleasePairHmmWorkspace()
     consWorkspace().clear();
 }
 
-void CudaReleaseSeqCache()
-{
-    pairHmmWorkspace().seqCache.clear();
-}
-
-const Model &syncPairHmmModel(PairHmmWorkspace &ws)
+void syncPairHmmModel(PairHmmWorkspace &ws)
 {
     const Model cur = loadHostPairHmmModel();
     if (!ws.model.ptr || !ws.hasHostModel || std::memcmp(&ws.hostModel, &cur, sizeof(Model)) != 0) {
         ws.model.upload(&cur, 1);
         ws.hostModel = cur;
         ws.hasHostModel = true;
-        ws.seqCache.clear();
+        ws.inputEdgesReady = false;
     }
-    return ws.hostModel;
 }
 
-bool cudaGuardedPolicy()
+bool useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs,
+    const std::vector<IdPair> &pairs, std::vector<Prepared> &work)
 {
-    return optset_super5 && g_Alpha == ALPHA_Amino && !optset_hmmin &&
-        (!optset_perturb || opt_perturb == 0);
-}
-
-void makePairHmmEdges(const ResidueSpan &s, const Model &p, Edge *out)
-{
-    float fi = p.si + p.ins[s.data[0]], fj = p.sj + p.ins[s.data[0]];
-    out[0].fI = fi;
-    out[0].fJ = fj;
-    for (unsigned i = 1; i < s.len; ++i) {
-        volatile float di = p.ii + p.ins[s.data[i]], dj = p.jj + p.ins[s.data[i]];
-        fi = di + fi;
-        fj = dj + fj;
-        out[i].fI = fi;
-        out[i].fJ = fj;
+    const unsigned n = GetGlobalMSSeqCount();
+    if (!optset_super5 || n < 64 || ws.inputTableDeclined)
+        return false;
+    if (ws.inputOffsets.empty()) {
+        std::vector<unsigned> starts(n+1);
+        std::size_t total = 0, freeBytes = 0, deviceBytes = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            total += GetSeqLengthByGSI(i);
+            if (total > INT_MAX) break;
+            starts[i+1] = unsigned(total);
+        }
+        if (!total || total > INT_MAX || cudaMemGetInfo(&freeBytes, &deviceBytes) != cudaSuccess ||
+            total * (sizeof(Edge)+1) > freeBytes / 4) {
+            ws.inputTableDeclined = true;
+            return false;
+        }
+        try {
+            std::vector<byte> letters(total);
+            ws.inputOffsets.reserve(n);
+            for (unsigned i = 0; i < n; ++i) {
+                const byte *s = GetByteSeqByGSI(i);
+                const unsigned length = starts[i+1]-starts[i];
+                if (length) {
+                    std::memcpy(letters.data()+starts[i], s, length);
+                    ws.inputOffsets.emplace(s, starts[i]);
+                }
+            }
+            ws.inputStarts.upload(starts.data(), starts.size());
+            ws.inputLetters.upload(letters.data(), total);
+            ws.inputEdges.reserve(total);
+        } catch (const std::exception &) {
+            ws.inputTableDeclined = true;
+            ws.inputStarts.clear();
+            ws.inputLetters.clear();
+            ws.inputEdges.clear();
+            ws.inputOffsets.clear();
+            return false;
+        }
     }
-    Edge &last = out[s.len - 1];
-    last.bM = p.sm;
-    last.bI = p.si;
-    last.bJ = p.sj;
-    for (int i = int(s.len) - 2; i >= 0; --i) {
-        const float e = p.ins[s.data[i + 1]];
-        const float bi = out[i + 1].bI + e, bj = out[i + 1].bJ + e;
-        out[i].bM = LOG_ADD(p.mi + bi, p.mj + bj);
-        out[i].bI = p.ii + bi;
-        out[i].bJ = p.jj + bj;
+    std::vector<int> offsets;
+    offsets.reserve(seqs.size());
+    for (const auto &s : seqs) {
+        auto it = ws.inputOffsets.find(s.data);
+        if (it == ws.inputOffsets.end()) return false; // A new Super4 consensus.
+        offsets.push_back(int(it->second));
     }
+    if (!ws.inputEdgesReady) {
+        launchInputEdges(ws.model.ptr, ws.inputLetters.ptr, ws.inputStarts.ptr, n, ws.inputEdges.ptr);
+        checkCuda(cudaGetLastError());
+        ws.inputEdgesReady = true;
+    }
+    for (Prepared &w : work) {
+        const auto &ids = pairs[w.index];
+        w.job.x = offsets[ids.a];
+        w.job.y = offsets[ids.b];
+    }
+    return true;
 }
 
 void assignSparsePost(MySparseMx &out, const Job &j, const Result &r, const unsigned *offsets, const Entry *entries)
@@ -611,10 +579,16 @@ void materializeRetainedToHost(MPCFlat &m, RetainedPosteriors &ret)
 }
 
 void verifyPairHmmResult(const ResidueSpan &x, const ResidueSpan &y, const Result &r,
-    const unsigned *offsets, const Entry *entries, const char *path, bool allowBand, bool needSparse)
+    const unsigned *offsets, const Entry *entries, const char *path, bool allowBand, bool needSparse, bool wantSpan)
 {
     std::vector<float> work((std::size_t(x.len) + 1 + FWD_INSERT_FLOATS_PER_COLUMN) * (y.len + 1));
-    CalcCudaReferencePost(x.data, x.len, y.data, y.len, work.data(), !path && allowBand);
+    CalcCudaReferencePost(x.data, x.len, y.data, y.len, work.data(), allowBand);
+    if (wantSpan) {
+        AlnSpanStats span;
+        span.FromPost(work.data(), x.len, y.len);
+        if (span.xLo != r.xLo || span.yLo != r.yLo || span.xHi != r.xHi || span.yHi != r.yHi)
+            Die("CUDA verify: posterior span for %ux%u", x.len, y.len);
+    }
     std::vector<float> dp(2 * (y.len + 1));
     if (path) {
         std::vector<char> tb((x.len + 1) * (y.len + 1));
@@ -651,30 +625,26 @@ void CudaMpcPosteriors(MPCFlat &m, std::vector<byte> &done, bool showStartProgre
     RetainedPosteriors &retained = retainedPosteriors();
     retained.clear();
     CudaReleaseBuildPost(&m);
-    if (!CudaDeviceEligible() || m.m_Pairs.size() < 16)
+    if (!CudaDeviceEligible() || (!CudaForceGpuKernels() && m.m_Pairs.size() < 16))
         return;
     std::vector<ResidueSpan> seqs;
     std::vector<IdPair> pairs;
     const unsigned n = m.GetSeqCount();
-    std::uint64_t residues = 0;
     seqs.reserve(n);
     pairs.reserve(m.m_Pairs.size());
     for (unsigned i = 0; i < n; ++i) {
         seqs.push_back(globalSeqSpan(m.GetLabel(i)));
-        residues += seqs.back().len;
     }
     for (auto p : m.m_Pairs)
         pairs.push_back({p.first, p.second});
     retained.edgeLimit = consistencyEdgeLimit(m);
     if (retained.edgeLimit && CudaDeviceEligible()) {
         retained.model = &m;
-        // Estimate 2*(Li + Lj) entries per pair until the posterior supplies the exact count.
-        const std::uint64_t expectedNnz = 2ULL * (n - 1) * residues;
-        retained.skipHostDownload = shouldKeepConsistencyInVram(m, expectedNnz);
+        retained.skipHostDownload = true;
     }
     const unsigned pairCount = unsigned(pairs.size());
     runPairHmmBatch(
-        seqs, pairs, done, cudaGuardedPolicy(), false, true, &retained,
+        seqs, pairs, done, PairHmmMode::Profile, false, true, &retained,
         [&](unsigned index, const Job &j, const Result &r, const unsigned *rows, const Entry *entries, const char *) {
             const auto p = pairs[index];
             auto &out = m.GetSparsePost(index);
@@ -689,7 +659,7 @@ void CudaMpcPosteriors(MPCFlat &m, std::vector<byte> &done, bool showStartProgre
             out.m_Y = m.GetBytePtr(p.b);
             m.m_DistMx[p.a][p.b] = m.m_DistMx[p.b][p.a] = r.score / std::min(j.nx, j.ny);
         },
-        16u, nullptr, nullptr,
+        16u,
         [showStartProgress, pairCount]() {
             if (showStartProgress)
                 ProgressStep(0, pairCount, "Calc posteriors");
@@ -706,128 +676,38 @@ void CudaProfilePosteriors(const MultiSequence &a, const MultiSequence &b,
     std::vector<MySparseMx *> &posts, std::vector<float> &scores, std::vector<byte> &done,
     const char *progressDesc)
 {
-    if (!CudaDeviceEligible() || rows.size() < 16)
+    if (!CudaDeviceEligible() || (!CudaForceGpuKernels() && rows.size() < 16))
         return;
     std::vector<ResidueSpan> seqs;
     std::vector<IdPair> pairs;
-    for (unsigned i = 0; i < a.GetSeqCount(); ++i)
-        seqs.push_back(globalSeqSpan(a.GetLabelStr(i)));
-    const unsigned split = unsigned(seqs.size());
-    for (unsigned j = 0; j < b.GetSeqCount(); ++j)
-        seqs.push_back(globalSeqSpan(b.GetLabelStr(j)));
-    for (unsigned i = 0; i < rows.size(); ++i)
-        pairs.push_back({rows[i], split + cols[i]});
+    std::unordered_map<const Sequence *, unsigned> ids;
+    auto add = [&](const MultiSequence &msa, unsigned row) {
+        const Sequence &s = GetGlobalInputSeqByLabel(msa.GetLabelStr(row));
+        auto id = ids.emplace(&s, unsigned(seqs.size()));
+        if (id.second) seqs.push_back({s.GetBytePtr(),s.GetLength()});
+        return id.first->second;
+    };
+    for (unsigned i = 0; i < rows.size(); ++i) {
+        const unsigned x = add(a, rows[i]), y = add(b, cols[i]);
+        pairs.push_back({x,y});
+    }
     scores.assign(rows.size(), 0);
     const unsigned pairCount = unsigned(rows.size());
     const unsigned lo = std::min(a.GetSeqCount(), b.GetSeqCount());
     const unsigned hi = std::max(a.GetSeqCount(), b.GetSeqCount());
     runPairHmmBatch(
-        seqs, pairs, done, cudaGuardedPolicy(), false, true, nullptr,
+        seqs, pairs, done, PairHmmMode::Profile, false, true, nullptr,
         [&](unsigned index, const Job &j, const Result &r, const unsigned *offsets, const Entry *entries, const char *) {
             std::unique_ptr<MySparseMx> out(new MySparseMx);
             assignSparsePost(*out, j, r, offsets, entries);
             scores[index] = r.score / std::min(j.nx, j.ny);
             posts[index] = out.release();
         },
-        16u, nullptr, nullptr,
+        16u,
         [progressDesc, pairCount, lo, hi]() {
             if (progressDesc != nullptr)
                 ProgressStep(0, pairCount, "%s [%u x %u, %u pairs]", progressDesc, lo, hi, pairCount);
         });
-}
-
-void CudaCentroidTrials(const std::vector<const Sequence *> &input,
-    const std::vector<std::pair<unsigned, unsigned>> &ranked, std::vector<byte> &done,
-    std::vector<float> &scores, std::vector<std::string> &paths)
-{
-    if (!CudaDeviceEligible() || ranked.size() < 8)
-        return;
-    if (!CudaForceGpuKernels()) {
-        const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
-        const std::uint64_t minCells = 4096ULL * effThreads;
-        std::uint64_t batchCells = 0;
-        for (const auto &p : ranked) {
-            batchCells += std::uint64_t(input[p.first]->GetLength() + 1u) * (input[p.second]->GetLength() + 1u);
-            if (batchCells >= minCells)
-                break;
-        }
-        if (batchCells < minCells)
-            return;
-    }
-    auto storeFn = [&](unsigned idx, const Job &j, const Result &r, const unsigned *, const Entry *, const char *rev) {
-        scores[idx] = r.score / std::min(j.nx, j.ny);
-        paths[idx].assign(rev, rev + r.pathLength);
-        std::reverse(paths[idx].begin(), paths[idx].end());
-    };
-    if (const SeqTableCache *cached = ensureSeqTableCache(pairHmmWorkspace(), input)) {
-        std::vector<ResidueSpan> dummy;
-        std::vector<IdPair> pairs(ranked.size());
-        for (std::size_t i = 0; i < ranked.size(); ++i)
-            pairs[i] = {ranked[i].first, ranked[i].second};
-        scores.resize(pairs.size());
-        paths.resize(pairs.size());
-        runPairHmmBatch(dummy, pairs, done, false, true, false, nullptr, storeFn, 8u, cached, &input);
-        return;
-    }
-    std::vector<ResidueSpan> seqs;
-    std::vector<IdPair> pairs;
-    std::unordered_map<unsigned, unsigned> index;
-    auto compact = [&](unsigned id) {
-        auto p = index.emplace(id, unsigned(seqs.size()));
-        if (p.second)
-            seqs.push_back({input[id]->GetBytePtr(), input[id]->GetLength()});
-        return p.first->second;
-    };
-    for (const auto &p : ranked)
-        pairs.push_back({compact(p.first), compact(p.second)});
-    scores.resize(pairs.size());
-    paths.resize(pairs.size());
-    runPairHmmBatch(seqs, pairs, done, false, true, false, nullptr, storeFn, 8u);
-}
-
-void CudaScorePairs(const std::vector<const Sequence *> &input,
-    const std::vector<std::pair<unsigned, unsigned>> &inPairs, std::vector<byte> &done,
-    std::vector<float> &scores)
-{
-    if (!CudaDeviceEligible() || inPairs.size() < 8)
-        return;
-    if (!CudaForceGpuKernels()) {
-        const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
-        const std::uint64_t minCells = 4096ULL * effThreads;
-        std::uint64_t batchCells = 0;
-        for (const auto &p : inPairs) {
-            batchCells += std::uint64_t(input[p.first]->GetLength() + 1u) * (input[p.second]->GetLength() + 1u);
-            if (batchCells >= minCells)
-                break;
-        }
-        if (batchCells < minCells)
-            return;
-    }
-    auto storeFn = [&](unsigned idx, const Job &j, const Result &r, const unsigned *, const Entry *, const char *) {
-        scores[idx] = r.score / std::min(j.nx, j.ny);
-    };
-    if (const SeqTableCache *cached = ensureSeqTableCache(pairHmmWorkspace(), input)) {
-        std::vector<ResidueSpan> dummy;
-        std::vector<IdPair> pairs(inPairs.size());
-        for (std::size_t i = 0; i < inPairs.size(); ++i)
-            pairs[i] = {inPairs[i].first, inPairs[i].second};
-        scores.assign(pairs.size(), 0.f);
-        runPairHmmBatch(dummy, pairs, done, false, false, false, nullptr, storeFn, 8u, cached, &input);
-        return;
-    }
-    std::vector<ResidueSpan> seqs;
-    std::vector<IdPair> pairs;
-    std::unordered_map<unsigned, unsigned> index;
-    auto compact = [&](unsigned id) {
-        auto p = index.emplace(id, unsigned(seqs.size()));
-        if (p.second)
-            seqs.push_back({input[id]->GetBytePtr(), input[id]->GetLength()});
-        return p.first->second;
-    };
-    for (const auto &p : inPairs)
-        pairs.push_back({compact(p.first), compact(p.second)});
-    scores.assign(pairs.size(), 0.f);
-    runPairHmmBatch(seqs, pairs, done, false, false, false, nullptr, storeFn, 8u);
 }
 
 bool CudaDirectConsistency(MPCFlat &m)
@@ -854,7 +734,7 @@ bool CudaDirectConsistency(MPCFlat &m)
         consWorkspace().clear();
         return CudaLargeConsistency(m);
     }
-    if (n >= 48)
+    if (n >= 48 || (retained.model == &m && retained.pairs == m.m_Pairs.size()))
         return cudaBlockedConsistency(m);
     if (n < 12 && !HasCudaContextWarmup())
         return false;
@@ -948,7 +828,7 @@ bool CudaDirectConsistency(MPCFlat &m)
                 for (unsigned p = 0; p < m.m_Pairs.size(); ++p) {
                     auto &act = m.GetSparsePost(p);
                     auto &sp = m.GetUpdatedSparsePost(p);
-                    sp.AllocLX(act.m_LX);
+                    ReserveSparseRows(sp, std::max(act.m_LX, act.m_LY));
                     sp.AllocVec(act.m_VecSize);
                     for (unsigned j = 0; j < act.m_VecSize; ++j)
                         act.SetProb_Offset(j, prob[cur++]);

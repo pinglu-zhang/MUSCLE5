@@ -30,30 +30,6 @@ __global__ void direct(const Link *links,const Neighbor *neighbors,const unsigne
     }
     out[k]=sum*invN;
 }
-__global__ void publishBatched(const BatchLink *links,const float *p,float *dense,unsigned edges)
-{
-    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
-    if (k>=edges) return;
-    const BatchLink e=links[k];
-    const float val=p[k];
-    dense[e.denseRowOffset+e.ly]=val;
-    dense[e.denseSymOffset+e.lx]=val;
-}
-__global__ void directBatched(const BatchLink *links,const Neighbor *neighbors,const unsigned *offsets,
-    const float *p,float *out,const float *dense,unsigned edges)
-{
-    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
-    if (k>=edges) return;
-    const BatchLink e=links[k];
-    const unsigned first=offsets[e.globalY],end=offsets[e.globalY+1];
-    const float *row=dense+e.denseRowOffset;
-    float sum=2.f*p[k];
-    for (unsigned i=first;i<end;++i) {
-        const Neighbor v=neighbors[i];
-        sum=fmaf(row[v.residue],p[v.edge],sum);
-    }
-    out[k]=sum*e.invN;
-}
 }
 void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsigned *offsets,
     const float *prob,float *updated,float *dense,unsigned residues,unsigned edges,float invN)
@@ -62,14 +38,7 @@ void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsign
     publish<<<blocks,128>>>(links,prob,dense,residues,edges);
     direct<<<blocks,128>>>(links,neighbors,offsets,prob,updated,dense,residues,edges,invN);
 }
-void runBatchedDirectIteration(const BatchLink *links,const Neighbor *neighbors,
-    const unsigned *offsets,const float *prob,float *updated,float *dense,unsigned edges)
-{
-    if (!edges) return;
-    const unsigned blocks=(edges+127)/128;
-    publishBatched<<<blocks,128>>>(links,prob,dense,edges);
-    directBatched<<<blocks,128>>>(links,neighbors,offsets,prob,updated,dense,edges);
-}
+
 }
 
 namespace gpu_pairs {
@@ -125,6 +94,40 @@ __global__ void group(Graph g,const float *p,const unsigned *termStarts)
     }
     bounds[groups]=out;
 }
+// One warp writes the active bridge ranges of one target row. The prefix
+// counts preserve the CPU's sequence and residue order within each block.
+__global__ void groupIndexed(Graph g, const float *p, const unsigned *starts,
+    const unsigned *bySequence)
+{
+    const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= g.residues) return;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned groups = (g.activeCount + Bridges - 1) / Bridges;
+    unsigned *bounds = g.bounds + row * (groups + 1);
+    const unsigned *offsets = bySequence + size_t(row) * g.n;
+    unsigned out = starts[row];
+    for (unsigned b = 0; b < groups; ++b) {
+        if (!lane) bounds[b] = out;
+        const unsigned i = b * Bridges + lane;
+        const bool active = lane < Bridges && i < g.activeCount;
+        const unsigned z = active ? g.active[i] : 0;
+        const unsigned first = active ? offsets[z] : 0;
+        const unsigned count = active ? offsets[z + 1] - first : 0;
+        unsigned prefix = count;
+        for (unsigned step = 1; step < 32; step *= 2) {
+            const unsigned prev = __shfl_up_sync(0xffffffff, prefix, step);
+            if (lane >= step) prefix += prev;
+        }
+        const float weight = float(g.weight[z]);
+        for (unsigned j = 0; j < count; ++j) {
+            const Neighbor v = g.neighbors[first + j];
+            g.terms[out + prefix - count + j] = {v.residue, p[v.edge] * weight};
+        }
+        out += __shfl_sync(0xffffffff, prefix, 31);
+    }
+    if (!lane) bounds[groups] = out;
+}
+
 __global__ void expand(Graph g,const float *p,unsigned row0)
 {
     const unsigned row=row0+blockIdx.x;
@@ -133,8 +136,18 @@ __global__ void expand(Graph g,const float *p,unsigned row0)
         const Neighbor e=g.neighbors[k];dst[e.residue]=p[e.edge];
     }
 }
-__device__ float mateEvidence(Graph g,const float *left,const float *p,unsigned y,unsigned z)
+__device__ float mateEvidence(Graph g,const float *left,const float *p,unsigned y,unsigned z,
+    const unsigned *bySequence)
 {
+    if (bySequence) {
+        const size_t slot = size_t(y) * g.n + z;
+        float sum = 0;
+        for (unsigned k = bySequence[slot]; k < bySequence[slot + 1]; ++k) {
+            const Neighbor v = g.neighbors[k];
+            sum = fmaf(left[v.residue], p[v.edge], sum);
+        }
+        return sum;
+    }
     unsigned lo=g.offsets[y],hi=g.offsets[y+1];
     while (lo<hi) {
         const unsigned mid=lo+(hi-lo)/2;
@@ -147,7 +160,8 @@ __device__ float mateEvidence(Graph g,const float *left,const float *p,unsigned 
     }
     return a;
 }
-__global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,unsigned edge0,unsigned count,float inv)
+__global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,unsigned edge0,unsigned count,float inv,
+    const unsigned *bySequence)
 {
     // Eight CUDA lanes reproduce one CPU accumulator tree. Each takes the
     // same FMA subsequence as its corresponding host accumulator.
@@ -186,8 +200,8 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
     }
     if (!lane) {
         const unsigned a=g.mate[x],b=g.mate[y];
-        if (a<g.n && a!=y) sum=fmaf(1.f-float(g.weight[a]),mateEvidence(g,left,p,e.y,a),sum);
-        if (b<g.n && b!=x) sum=fmaf(1.f-float(g.weight[b]),mateEvidence(g,left,p,e.y,b),sum);
+        if (a<g.n && a!=y) sum=fmaf(1.f-float(g.weight[a]),mateEvidence(g,left,p,e.y,a,bySequence),sum);
+        if (b<g.n && b!=x) sum=fmaf(1.f-float(g.weight[b]),mateEvidence(g,left,p,e.y,b,bySequence),sum);
         out[k]=sum*inv;
     }
 }
@@ -209,6 +223,43 @@ __global__ void pooledEdges(Graph g,const float *p,float *out,unsigned row0,unsi
     }
     out[k]=sum*inv;
 }
+}
+// Independent clusters have disjoint residue ranges. Within a row the stable
+// index orders neighbors by sequence and position, just like the CPU bridge loop.
+__global__ void intersectClusterRows(Graph g, const float *invSize,
+    const float *prob, float *updated, unsigned edges)
+{
+    const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= edges) return;
+    const Link e = g.links[k];
+    unsigned i = g.offsets[e.x], j = g.offsets[e.y];
+    const unsigned endX = g.offsets[e.x+1], endY = g.offsets[e.y+1];
+    float sum = 2.f * prob[k];
+    while (i < endX && j < endY) {
+        const Neighbor x = g.neighbors[i], y = g.neighbors[j];
+        if (x.residue == y.residue)
+            sum = fmaf(prob[x.edge], prob[y.edge], sum);
+        i += x.residue <= y.residue;
+        j += y.residue <= x.residue;
+    }
+    updated[k] = sum * invSize[e.x];
+}
+void runClusterIteration(Graph g, const float *invSize, const float *p, float *out, unsigned edges)
+{
+    intersectClusterRows<<<(edges+127)/128,128>>>(g,invSize,p,out,edges);
+}
+__global__ void replaceCsrKernel(const CsrPair *pairs, const unsigned *rows,
+    Entry *entries, const float *prob)
+{
+    const CsrPair pair = pairs[blockIdx.x];
+    const unsigned count = rows[pair.row + pair.nx];
+    for (unsigned k = threadIdx.x; k < count; k += blockDim.x)
+        entries[pair.entries+k].p = prob[pair.first+k];
+}
+void replaceCsrProbabilities(const CsrPair *pairs, unsigned count, const unsigned *rows,
+    Entry *entries, const float *prob)
+{
+    replaceCsrKernel<<<count,128>>>(pairs,rows,entries,prob);
 }
 void indexCsr(Graph g,const CsrPair *s,unsigned count,const unsigned *rows,const Entry *v,
     float *prob,unsigned *keys,unsigned *ids)
@@ -241,14 +292,19 @@ void sortNeighbors(Graph g,unsigned edges,unsigned *keys,unsigned *ids,
     rowStarts<<<(g.residues+256)/256,256>>>(ko,n,offsets,g.residues);
     checked(cudaGetLastError());
 }
-void groupTerms(Graph g,const float *p,const unsigned *termStarts)
+void groupTerms(Graph g,const float *p,const unsigned *termStarts,const unsigned *bySequence)
 {
+    if (bySequence) {
+        groupIndexed<<<(g.residues+3)/4,128>>>(g,p,termStarts,bySequence);
+        return;
+    }
     group<<<(g.residues+127)/128,128>>>(g,p,termStarts);
 }
-void updateTile(Graph g,const float *p,float *out,unsigned row0,unsigned rows,unsigned edge0,unsigned edges)
+void updateTile(Graph g,const float *p,float *out,unsigned row0,unsigned rows,unsigned edge0,unsigned edges,
+    const unsigned *bySequence)
 {
     expand<<<rows,128>>>(g,p,row0);
-    blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+    blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
     pooledEdges<<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
 }
 }

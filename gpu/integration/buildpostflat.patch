@@ -1,42 +1,46 @@
 --- src/buildpostflat.cpp
 +++ integration/buildpostflat.cpp
-@@ -2,4 +2,6 @@
+@@ -1,5 +1,6 @@
+ #include "muscle.h"
  #include "mpcflat.h"
- #include "sparseposttranspose.h"
 +#include "dispatch.h"
-+#include "cuda_pprog.h"
+ #include "sparseposttranspose.h"
  
  #define TRACE	0
-@@ -20,4 +22,14 @@
+@@ -19,6 +20,11 @@
+ void MPCFlat::BuildPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
    float *Post)
  	{
-+	if (g_UseCudaBackend && CudaBuildPost(*this, MSA1, MSA2, Post))
-+		return;
-+	if (g_UseCudaBackend)
-+		CudaEnsureHostSparsePosts(*this);
-+	if (g_UseCudaBackend && CudaHasPreparedRowPosts(this) &&
-+	    uint64(MSA1.GetSeqCount()) * MSA2.GetSeqCount() >= 256)
++	if (g_UseCudaBackend && CudaProfileEnabled())
 +		{
-+		BuildRefinementPost(MSA1, MSA2, Post);
-+		return;
++		if (CudaBuildPost(*this, MSA1, MSA2, Post)) return;
++		CudaEnsureHostSparsePosts(*this);
 +		}
  	const uint SeqCount1 = MSA1.GetSeqCount();
  	const uint SeqCount2 = MSA2.GetSeqCount();
-@@ -112,4 +124,8 @@
+ 
+@@ -111,6 +117,12 @@
+ 
  bool MPCFlat::PrepareRefinementPosts()
  	{
-+	if (g_UseCudaBackend && CudaHasPreparedRowPosts(this))
-+		return true;
-+	if (g_UseCudaBackend)
++	if (g_UseCudaBackend && !omp_in_parallel())
++		{
++		bool prepared;
++		if (CudaResidentRefinementPosts(*this, prepared)) return prepared;
 +		CudaEnsureHostSparsePosts(*this);
++		}
  	// Amortize the transpose over repeated, large profile comparisons.
  	// Consistency has finished, so its inactive value arrays can be reused.
-@@ -154,4 +170,8 @@
+ 	if (m_RefineIterCount < 8 || m_ConsistencyIterCount == 0 ||
+@@ -153,6 +165,11 @@
+ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
    float *Post)
  	{
-+	if (g_UseCudaBackend && CudaBuildPost(*this, MSA1, MSA2, Post))
-+		return;
-+	if (g_UseCudaBackend)
++	if (g_UseCudaBackend && CudaProfileEnabled())
++		{
++		if (CudaBuildPost(*this, MSA1, MSA2, Post)) return;
 +		CudaEnsureHostSparsePosts(*this);
++		}
  	const uint N1 = MSA1.GetSeqCount(), N2 = MSA2.GetSeqCount();
  	const uint Cols1 = MSA1.GetColCount(), Cols2 = MSA2.GetColCount();
+ 	vector<vector<uint> > Map1(N1), Map2(N2);

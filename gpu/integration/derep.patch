@@ -1,15 +1,10 @@
 --- src/derep.cpp
 +++ integration/derep.cpp
-@@ -2,0 +3 @@
-+#include "dispatch.h"
-@@ -15,0 +17,10 @@
-+	// Retain the historical device-backend bucket assignment.
-+	if (g_UseCudaBackend)
-+		{
-+		for (unsigned char c : Seq.m_CharVec)
-+			{
-+			hash *= 1099511628211ULL;
-+			hash ^= uint64(tolower(c));
-+			}
-+		return hash;
-+		}
+@@ -10,6 +10,7 @@
+ 	}
+ 
+ // Case-insensitive 64-bit FNV-1a, before reduction to a bucket.
++// The CUDA cluster batches consume representatives in this same bucket and input order.
+ static uint64 RawHash(const Sequence &Seq)
+ 	{
+ 	uint64 hash = 0xcbf29ce484222325ULL;

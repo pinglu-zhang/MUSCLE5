@@ -1,9 +1,42 @@
 --- src/eadistmx.cpp
 +++ integration/eadistmx.cpp
-@@ -4,0 +5,2 @@
+@@ -3,6 +3,8 @@
+ #include "locallock.h"
+ #include "domain_policy.h"
+ #include "hmmrolling.h"
 +#include "dispatch.h"
-+#include "cuda_pprog.h"
-@@ -32,0 +35,3 @@
-+	if (g_UseCudaBackend && f == 0 && SparsePostVec == 0 &&
-+	    CudaCalcEADistMx(*sequences, SeqIndexes1, SeqIndexes2, DistMx, Policy))
-+		return;
++#include "cuda_clustering.h"
+ 
+ void ProgressLogInputSummary(const string &FileName, const MultiSequence &Seqs);
+ 
+@@ -33,6 +35,15 @@
+ // all-vs-all pairwise alignments for posterior probability matrices
+ 	unsigned ThreadCount = GetRequestedThreadCount();
+ 	const uint parentMxcsr = CaptureMxcsr();
++	vector<CudaClusterResult> gpu;
++	if (g_UseCudaBackend && !SparsePostVec && CudaProfileEnabled())
++		{
++		vector<BatchHmmTask> tasks(PairCount);
++		for (uint k = 0; k < PairCount; ++k)
++			tasks[k] = {&GetGlobalInputSeqByLabel(sequences->GetLabelStr(SeqIndexes1[k])),
++			  &GetGlobalInputSeqByLabel(sequences->GetLabelStr(SeqIndexes2[k])), k};
++		CudaClusterScores(tasks.data(), tasks.size(), false, Policy.m_LargeScale, false, gpu);
++		}
+ 	uint PairCounter = 0;
+ 	float SumEA = 0;
+ #pragma omp parallel for num_threads(ThreadCount)
+@@ -62,7 +73,13 @@
+ 			{
+ 			const Sequence &X = GetGlobalInputSeqByLabel(Label1);
+ 			const Sequence &Y = GetGlobalInputSeqByLabel(Label2);
+-			EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(X.GetLength(),Y.GetLength()), nullptr, SpanOut);
++			if (!gpu.empty() && gpu[PairIndex].done)
++				{
++				EA = gpu[PairIndex].ea;
++				if (SpanOut) Span = gpu[PairIndex].span;
++				}
++			else
++				EA = CalcClusteringEA(X,Y,ClusteringGuardedHmmPolicy(X.GetLength(),Y.GetLength()), nullptr, SpanOut);
+ 			if (SpanOut) { LX = X.GetLength(); LY = Y.GetLength(); }
+ 			}
+ 		else

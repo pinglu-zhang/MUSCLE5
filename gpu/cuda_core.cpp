@@ -22,6 +22,7 @@ extern bool opt_gpu, optused_gpu;
 namespace {
 
 int g_CudaDeviceId = 0;
+thread_local int selectedCudaDevice = -1;
 bool g_CudaDeviceEligible = false;
 std::atomic<bool> g_CudaContextStarted{false};
 std::atomic<bool> g_CudaDeviceValidated{false};
@@ -61,6 +62,7 @@ void startCudaContextWarmup()
             const auto status = cudaSetDevice(devId);
             if (status != cudaSuccess)
                 return status;
+            selectedCudaDevice = devId;
             g_CudaContextStarted.store(true, std::memory_order_relaxed);
             try {
                 InitPairHmmExpTable();
@@ -105,6 +107,9 @@ void SetCudaDeviceId(int deviceId)
 
 void EnsureCudaDeviceSelected()
 {
+    if (selectedCudaDevice == g_CudaDeviceId &&
+        g_CudaDeviceValidated.load(std::memory_order_relaxed))
+        return;
     if (!g_CudaDeviceValidated.load(std::memory_order_relaxed)) {
         int devCount = 0;
         checkCuda(cudaGetDeviceCount(&devCount));
@@ -113,6 +118,7 @@ void EnsureCudaDeviceSelected()
         g_CudaDeviceValidated.store(true, std::memory_order_relaxed);
     }
     checkCuda(cudaSetDevice(g_CudaDeviceId));
+    selectedCudaDevice = g_CudaDeviceId;
     g_CudaContextStarted.store(true, std::memory_order_relaxed);
 }
 
@@ -146,8 +152,15 @@ void WaitCudaContextWarmup()
 
 bool CudaProfileEnabled()
 {
-    return opt(gpu) && !omp_in_parallel() && (optset_align || optset_super5) &&
+    return !omp_in_parallel() && !CudaHostClusterWorker() && opt_gpu && (optset_align || optset_super5) &&
         (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo) && !Mega::m_Loaded;
+}
+
+// Batch scorers can run on one OpenMP worker while its peers use AVX2.
+bool CudaBatchDeviceEligible()
+{
+    return g_UseCudaBackend && g_CudaDeviceEligible && !Mega::m_Loaded &&
+        (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo);
 }
 
 bool CudaDeviceEligible()
@@ -194,7 +207,9 @@ bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligib
     }
 
     g_CudaDeviceEligible = workloadEligible;
-    if (workloadEligible)
+    // Super5 can overlap context creation with dereplication and indexing.
+    // Direct alignment reaches the first posterior batch immediately.
+    if (workloadEligible && optset_super5)
         startCudaContextWarmup();
     return g_CudaDeviceEligible;
 }
@@ -228,6 +243,7 @@ void ReportCudaFallback(const char *stage, const char *reason)
         std::lock_guard<std::mutex> lock(fallbackMutex());
         shouldWarn = warnedFallbackStages().emplace(stage ? stage : "runtime").second;
     }
+    if (getenv("MUSCLE_CUDA_VERIFY")) Die("CUDA verification interrupted in %s: %s", stage, msg);
     if (shouldWarn)
         ProgressLog("GPU warning: %s fell back to CPU (%s)\n", stage, msg);
 }

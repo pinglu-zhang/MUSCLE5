@@ -1,16 +1,178 @@
 --- src/eacluster.cpp
 +++ integration/eacluster.cpp
-@@ -3,4 +3,6 @@
- #include "domain_policy.h"
- #include "hmmrolling.h"
-+#include "dispatch.h"
-+#include "cuda_clustering.h"
+@@ -5,7 +5,8 @@
  #include "hmmsimd.h"
  #include <queue>
-@@ -252,4 +254,6 @@
+ #include <memory>
+-#include "hmmbatchavx2.h"
++#include "dispatch.h"
++#include "cuda_clustering.h"
+ 
+ void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
+ 	{
+@@ -88,7 +89,7 @@
+ 	struct Query
+ 		{
+ 		vector<uint> Ranked, Words, Counts;
+-		unordered_map<uint,float> Scores;
++		unordered_map<uint,float> Scores, ScalarTail;
+ 		};
+ 	struct Task { uint SeqIndex, Target; float EA; };
+ 
+@@ -120,7 +121,7 @@
+ 			for (uint w : addedWords) ++Multiplicity[w];
+ 			}
+ 		IndexedCount = indexed;
+-		const uint team = min(ThreadCount, End-first);
++		const uint team = min(g_UseCudaBackend ? min(ThreadCount,4u) : ThreadCount, End-first);
+ #pragma omp parallel for num_threads(team) if(team > 1) schedule(static)
+ 		for (int j = 0; j < int(End-first); ++j)
+ 			{
+@@ -183,7 +184,7 @@
+ 				pairs.push_back({&GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(t.SeqIndex)),
+ 				  &GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(t.Target)), i});
+ 				}
+-			ScoreBatchHmmTasks<true>(pairs.data(), pairs.size(), ThreadCount,
++			ScoreCudaBatchHmmTasks<true>(pairs.data(), pairs.size(), ThreadCount,
+ 			  [&](size_t i, float ea, uint lx, uint ly, const AlnSpanStats &span)
+ 				{ Tasks[i].EA = EC.m_DomainPolicy.RescalePairEAWithSpan(ea, lx, ly, &span); });
+ 			}
+@@ -191,11 +192,31 @@
+ #endif
+ 			{
+ 			const uint parentMxcsr = CaptureMxcsr();
+-#pragma omp parallel for num_threads(ThreadCount) if(Tasks.size() > 1) schedule(dynamic, 1)
++			vector<CudaClusterResult> gpu;
++			if (g_UseCudaBackend && CudaProfileEnabled())
++				{
++				vector<BatchHmmTask> work(Tasks.size());
++				for (size_t j = 0; j < Tasks.size(); ++j)
++					work[j] = {&GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(Tasks[j].SeqIndex)),
++					  &GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(Tasks[j].Target)), j};
++				CudaClusterScores(work.data(),work.size(),false,EC.m_LargeScale,false,gpu);
++				}
++			const bool needCPU = gpu.empty() || std::any_of(gpu.begin(),gpu.end(),
++			  [](const CudaClusterResult &r) { return !r.done; });
++#pragma omp parallel for num_threads(ThreadCount) if(needCPU && Tasks.size() > 1) schedule(dynamic, 1)
+ 			for (int i = 0; i < (int) Tasks.size(); ++i)
+ 				{
+ 				if (batchHmm) SyncMxcsr(parentMxcsr);
+ 				Task &T = Tasks[i];
++				if (!gpu.empty() && gpu[i].done)
++					{
++					const auto &X = GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(T.SeqIndex));
++					const auto &Y = GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(T.Target));
++					T.EA = EC.m_LargeScale ? EC.m_DomainPolicy.RescalePairEAWithSpan(gpu[i].ea,
++					  X.GetLength(), Y.GetLength(), &gpu[i].span) : EC.m_DomainPolicy.RescalePairEA(gpu[i].ea,
++					  GetSeqLengthByGSI(GetSeqGSI(X)), GetSeqLengthByGSI(GetSeqGSI(Y)));
++					continue;
++					}
+ 				ClusteringHmmScratch *Scratch = nullptr;
+ #if MUSCLE_HMM_SIMD
+ 				Scratch = &WorkerScratch[omp_get_thread_num()];
+@@ -206,6 +227,44 @@
+ 			}
+ 		for (const Task &T : Tasks)
+ 			Queries[T.SeqIndex-First].Scores.emplace(T.Target,T.EA);
++		}
++
++	// Refreshed prefixes can switch between scalar and eight-lane arithmetic.
++	// Keep speculative scalar tail scores separate until the canonical query commits.
++	void PrefetchScalarTail()
++		{
++		vector<BatchHmmTask> tasks;
++		vector<pair<uint,uint>> destinations;
++		for (uint j = 0; j < Queries.size(); ++j)
++			{
++			const Query &q = Queries[j];
++			const uint end = min(SIZE(q.Ranked),32u);
++			bool finished = false;
++			for (uint r = 0; r < min(end,8u); ++r)
++				{
++				const auto it = q.Scores.find(q.Ranked[r]);
++				if (it != q.Scores.end() && it->second > MinEA && it->second > 0.9f)
++					finished = true;
++				}
++			if (finished) continue;
++			const Sequence &x = GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(First+j));
++			for (uint r = 8; r < end; ++r)
++				{
++				const uint target = q.Ranked[r];
++				const Sequence &y = GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(target));
++				tasks.push_back({&x,&y,tasks.size()});
++				destinations.emplace_back(j,target);
++				}
++			}
++		vector<CudaClusterResult> gpu;
++		CudaClusterScores(tasks.data(),tasks.size(),false,true,false,gpu);
++		for (size_t k = 0; k < gpu.size(); ++k)
++			if (gpu[k].done)
++				{
++				const auto dest = destinations[k];
++				Queries[dest.first].ScalarTail.emplace(dest.second,EC.m_DomainPolicy.RescalePairEAWithSpan(
++				  gpu[k].ea,tasks[k].X->GetLength(),tasks[k].Y->GetLength(),&gpu[k].span));
++				}
+ 		}
+ 
+ public:
+@@ -227,11 +286,17 @@
+ 			Queries.clear();
+ 			Queries.resize(End-First);
+ 			RefreshFrom(First);
++			if (g_UseCudaBackend && EC.m_LargeScale) PrefetchScalarTail();
+ 			}
+ 		else if (Centroids != RankedCentroids)
+ 			RefreshFrom(SeqIndex);
+ 
+-		const Query &Q = Queries[SeqIndex-First];
++		Query &Q = Queries[SeqIndex-First];
++		if (!Q.ScalarTail.empty())
++			{
++			for (const auto &v : Q.Scores) Q.ScalarTail[v.first] = v.second;
++			return EC.BestRankedCentroid(SeqIndex,MinEA,BestEA,Q.Ranked,&Q.ScalarTail);
++			}
+ 		return EC.BestRankedCentroid(SeqIndex,MinEA,BestEA,Q.Ranked,&Q.Scores);
+ 		}
+ 	};
+@@ -251,6 +316,8 @@
+ 	asserta(InputSeqCount > 0);
  	m_SeqIndexToCentroidIndex.clear();
  	m_SeqIndexToCentroidIndex.resize(InputSeqCount, UINT_MAX);
-+	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunEACluster(*this, MinEA))
++	if (g_UseCudaBackend && CudaProfileEnabled() && CudaRunEACluster(*this,MinEA))
 +		return;
  	const float MinEE = (1 - MinEA);
  	uint ClusterCount = 0;
+ 	uint MemberCount = 0;
+@@ -351,7 +418,10 @@
+ 		return (BestEA >= MinEA && (BestEA > 0.9 || BestEA - EA > 0.3)) ||
+ 		  (BestEA < MinEA - 0.3 && Rank > 20);
+ 		};
+-	if (!m_LargeScale && Cached && TopCount == Workers)
++	const uint missing = g_UseCudaBackend && Cached && TopCount == Workers ?
++	  uint(std::count_if(TopSeqIndexes.begin(),TopSeqIndexes.end(),
++	    [&](uint target) { return Cached->count(target) == 0; })) : 0;
++	if (!m_LargeScale && Cached && TopCount == Workers && !missing)
+ 		{
+ 		for (uint Rank = 0; Rank < TopCount; ++Rank)
+ 			Consider(Rank,Cached->at(TopSeqIndexes[Rank]));
+@@ -379,7 +449,8 @@
+ 	vector<float> Scores(Workers);
+ 	if (TopCount == Workers)
+ 		{
+-#pragma omp parallel for num_threads(ThreadCount) schedule(static)
++		const uint team = missing ? min(missing,ThreadCount) : ThreadCount;
++#pragma omp parallel for num_threads(team) if(team > 1) schedule(static)
+ 		for (int Rank = 0; Rank < (int) TopCount; ++Rank)
+ 			Scores[Rank] = Score(Rank);
+ 		for (uint Rank = 0; Rank < TopCount; ++Rank)
+@@ -427,7 +498,9 @@
+ 		if (!Ready[C.Worker])
+ 			{
+ 			const int Count = (int) ToScore.size();
+-#pragma omp parallel for num_threads(ThreadCount) if(Count > 1) schedule(static)
++			const bool allReady = g_UseCudaBackend && Cached && std::all_of(ToScore.begin(),ToScore.end(),
++			  [&](const CentroidCompletion &entry) { return Cached->count(TopSeqIndexes[entry.Rank]) != 0; });
++#pragma omp parallel for num_threads(ThreadCount) if(!allReady && Count > 1) schedule(static)
+ 			for (int i = 0; i < Count; ++i)
+ 				{
+ 				const CentroidCompletion &Trial = ToScore[i];

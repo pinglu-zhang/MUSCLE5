@@ -1,26 +1,10 @@
 --- src/pprog2.cpp
 +++ integration/pprog2.cpp
-@@ -2,0 +3,2 @@
-+#include "dispatch.h"
-+#include "cuda_pprog.h"
-@@ -22 +24 @@
--	const bool Verify = j + 1 == m_JoinCount;
-+	const bool Verify = g_UseCudaBackend || j + 1 == m_JoinCount;
-@@ -40 +42 @@
--		if (index < m_InputMSACount || optset_savedir) return nullptr;
-+		if (g_UseCudaBackend || index < m_InputMSACount || optset_savedir) return nullptr;
-@@ -43 +45,5 @@
--	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
-+	const bool deviceJoin = g_UseCudaBackend && MSA1.GetSeqCount() + MSA2.GetSeqCount() >= 32;
-+	if (deviceJoin)
-+		CudaAlignMSAsByPathFast(MSA1, MSA2, Path, *MSA12);
-+	else
-+		MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
-@@ -45 +51,3 @@
--	if (Verify)
-+	if (deviceJoin)
-+		CudaVerifyJoinInvariants(__FILE__, __LINE__, MSA1, MSA2, *MSA12);
-+	else if (Verify)
-@@ -158 +166 @@
--	if (Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel())
-+	if (!g_UseCudaBackend && Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel())
+@@ -40,6 +40,7 @@
+ 		if (index < m_InputMSACount || optset_savedir) return nullptr;
+ 		return &const_cast<MultiSequence *>(m_MSAs[index])->m_Owners;
+ 		};
++	// A device-computed path has the same ownership-transfer rules as a host path.
+ 	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
+ 	asserta(MSA12->GetSeqCount() == MSA1.GetSeqCount() + MSA2.GetSeqCount());
+ 	if (Verify)

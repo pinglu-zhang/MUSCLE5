@@ -5,16 +5,22 @@
 
 class MPCFlat;
 class MultiSequence;
-struct DomainLengthPolicy;
+class PProg;
 
 namespace gpu_pairs {
 struct Entry;
 struct PProgPairDesc {
     unsigned u1;
     unsigned u2;
-    unsigned rowBase;
-    unsigned entryBase;
+    const unsigned *rows;
+    const Entry *entries;
+    float minProb;
 };
+
+// One bit per MSA column, low bit first. The two maps are expanded on device.
+unsigned packProfileRow(const char *chars, unsigned cols, unsigned *masks);
+void launchProfileMaps(const unsigned *masks, unsigned n1, unsigned n2, unsigned cols1,
+    unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right);
 
 void launchAccumPosteriorFlat3(
     unsigned cols1, unsigned cols2,
@@ -23,8 +29,6 @@ void launchAccumPosteriorFlat3(
     const std::int16_t *col1ToPos1,
     const std::uint32_t *pos2ToCol2,
     const PProgPairDesc *pairs,
-    const unsigned *csrRows,
-    const Entry *csrEntries,
     float *d_post);
 
 void launchWavefrontAlnFlat(
@@ -50,22 +54,7 @@ bool CudaBuildAndAlignAlns(MPCFlat &m, const MultiSequence &msa1, const MultiSeq
     bool useRowPosts, const std::string *oldPath, double *outGain,
     float &outScore, std::string &outPath);
 
-bool CudaAlignMSAsFlat(const std::string &progressStr,
+bool CudaAlignMSAsFlat(PProg &pp, const std::string &progress,
     const MultiSequence &msa1, const MultiSequence &msa2,
-    const std::vector<unsigned> &seqIndexes1,
-    const std::vector<unsigned> &seqIndexes2,
-    std::string &outPath, float &outAvgEA);
-
-bool CudaCalcEADistMx(const MultiSequence &sequences,
-    const std::vector<unsigned> &seqIndexes1,
-    const std::vector<unsigned> &seqIndexes2,
-    std::vector<std::vector<float>> &distMx,
-    const DomainLengthPolicy &policy);
-
-void CudaNotePreparedRowPosts(const MPCFlat *m, bool ready);
-bool CudaHasPreparedRowPosts(const MPCFlat *m);
-
-void CudaAlignMSAsByPathFast(const MultiSequence &msa1, const MultiSequence &msa2,
-    const std::string &path, MultiSequence &msa12);
-void CudaVerifyJoinInvariants(const char *file, unsigned line,
-    const MultiSequence &msa1, const MultiSequence &msa2, const MultiSequence &msa12);
+    const std::vector<unsigned> &seqIndexes1, const std::vector<unsigned> &seqIndexes2,
+    std::string &outPath, float &avgEA);

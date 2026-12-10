@@ -1,6 +1,7 @@
 #include "cuda_pprog.h"
 #include "cuda_pair_types.h"
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #include <stdexcept>
 
 namespace gpu_pairs {
@@ -9,6 +10,32 @@ namespace {
 constexpr unsigned kPostCol2Tile = 256;
 constexpr unsigned kPostWarpsPerBlock = 8;
 
+__global__ void expandProfileMaps(const unsigned *masks, unsigned n1, unsigned n2,
+    unsigned cols1, unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right)
+{
+    const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= n1 + n2) return;
+    const unsigned lane = threadIdx.x % 32;
+    const bool lhs = row < n1;
+    const unsigned cols = lhs ? cols1 : cols2;
+    const unsigned words = (cols + 31) / 32;
+    const unsigned local = lhs ? row : row - n1;
+    const size_t start = lhs ? 0 : size_t(n1) * ((cols1 + 31) / 32);
+    const unsigned *bits = masks + start + size_t(local) * words;
+    unsigned pos = 0;
+    for (unsigned w = 0; w < words; ++w) {
+        const unsigned mask = bits[w];
+        const unsigned col = 32 * w + lane;
+        const unsigned bit = 1u << lane;
+        const unsigned residue = pos + __popc(mask & (bit - 1));
+        if (lhs && col < cols)
+            left[size_t(col) * n1 + local] = (mask & bit) ? std::int16_t(residue) : -1;
+        else if (!lhs && (mask & bit))
+            right[size_t(local) * stridePos2 + residue] = col;
+        pos += __popc(mask);
+    }
+}
+
 __global__ void accumPosteriorFlat3Kernel(
     unsigned cols1, unsigned cols2,
     unsigned u1Count, unsigned stridePos2,
@@ -16,8 +43,6 @@ __global__ void accumPosteriorFlat3Kernel(
     const std::int16_t * __restrict__ col1ToPos1,
     const std::uint32_t * __restrict__ pos2ToCol2,
     const PProgPairDesc * __restrict__ pairs,
-    const unsigned * __restrict__ csrRows,
-    const Entry * __restrict__ csrEntries,
     float * __restrict__ d_post)
 {
     __shared__ float sRow[kPostWarpsPerBlock][kPostCol2Tile];
@@ -39,17 +64,16 @@ __global__ void accumPosteriorFlat3Kernel(
             const PProgPairDesc desc = pairs[p];
             const int pos1 = int(pos1Row[desc.u1]);
             if (pos1 >= 0) {
-                const unsigned rowIdx = desc.rowBase + unsigned(pos1);
-                const unsigned beg = csrRows[rowIdx];
-                const unsigned end = csrRows[rowIdx + 1u];
+                const unsigned beg = desc.rows[pos1];
+                const unsigned end = desc.rows[pos1+1];
                 const std::uint32_t *map2 = pos2ToCol2 + std::size_t(desc.u2) * stridePos2;
                 // Within one (pair, pos1) row, all entries have strictly distinct pos2
                 // and therefore strictly distinct col2, so all 32 lanes update disjoint cells.
                 for (unsigned k = beg + lane; k < end; k += 32u) {
-                    const Entry e = csrEntries[desc.entryBase + k];
+                    const Entry e = desc.entries[k];
                     const unsigned col2 = map2[e.col];
                     const unsigned rel = col2 - col2Base;
-                    if (rel < tileWidth) {
+                    if (rel < tileWidth && e.p >= desc.minProb) {
                         sRow[warpId][rel] = __fadd_rn(sRow[warpId][rel], e.p);
                     }
                 }
@@ -60,6 +84,131 @@ __global__ void accumPosteriorFlat3Kernel(
         for (unsigned c = lane; c < tileWidth; c += 32u)
             outRow[c] = sRow[warpId][c];
     }
+}
+
+// In a zero tile the score at (i,j) is max(top[j], left[i]). Keep these
+// boundaries in the usual traceback allocation, two floats per lane.
+__device__ void tracePackedPath(unsigned lx, unsigned ly, unsigned tileCols,
+    const std::uint64_t *tb, char *path, unsigned *pathLen,
+    const unsigned *rowMasks = nullptr, const float *right = nullptr)
+{
+    unsigned r = lx, c = ly, n = 0;
+    while (r || c) {
+        char step;
+        if (!r) step = 'Y';
+        else if (!c) step = 'X';
+        else {
+            const unsigned i = (r-1)&31, j = (c-1)&31;
+            const unsigned tr = (r-1)>>5, tc = (c-1)>>5;
+            const std::size_t tile = std::size_t(tr)*tileCols + tc;
+            const std::uint64_t *words = tb+tile*32;
+            if (rowMasks && !rowMasks[tile]) {
+                const float corner = tr && tc ? right[std::size_t(tc-1)*lx + tr*32-1] : 0.f;
+                const float above = __uint_as_float(unsigned(words[j]));
+                const float before = __uint_as_float(unsigned(words[i]>>32));
+                const float topPrev = j ? __uint_as_float(unsigned(words[j-1])) : corner;
+                const float leftPrev = i ? __uint_as_float(unsigned(words[i-1]>>32)) : corner;
+                const float best = fmaxf(above,before);
+                step = fmaxf(topPrev,leftPrev) == best ? 'B' :
+                    fmaxf(above,leftPrev) == best ? 'X' : 'Y';
+            } else {
+                const unsigned code = unsigned(words[j] >> (2*i)) & 3;
+                step = code == 0 ? 'B' : code == 1 ? 'X' : 'Y';
+            }
+        }
+        if (step != 'Y') --r;
+        if (step != 'X') --c;
+        path[n++] = step;
+    }
+    *pathLen = n;
+}
+
+__global__ void classifyProfileTiles(const float *post, unsigned lx, unsigned ly, unsigned *rowMasks)
+{
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const unsigned j = blockIdx.x*32 + lane;
+    unsigned mask = 0;
+    for (unsigned r = warp; r < 32; r += 4) {
+        const unsigned i = blockIdx.y*32+r;
+        if (__any_sync(0xffffffff,i < lx && j < ly && post[std::size_t(i)*ly+j] != 0.f))
+            mask |= 1u<<r;
+    }
+    __shared__ unsigned parts[4];
+    if (!lane) parts[warp] = mask;
+    __syncthreads();
+    if (!threadIdx.x) rowMasks[std::size_t(blockIdx.y)*gridDim.x+blockIdx.x] =
+        parts[0] | parts[1] | parts[2] | parts[3];
+}
+
+__global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *tb,
+    char *path, unsigned *pathLen, const unsigned *rowMasks, const float *right)
+{
+    tracePackedPath(lx,ly,(ly+31)/32,tb,path,pathLen,rowMasks,right);
+}
+
+// Within a row the recurrence is a prefix maximum of max(diagonal + posterior,
+// up). A warp owns 32 columns and publishes the boundary for the following warp.
+__global__ void stripedProfileRows(const float *post, unsigned lx, unsigned ly,
+    unsigned *progress, float *right, const unsigned *rowMasks, std::uint64_t *tb, float *score)
+{
+    const unsigned lane = threadIdx.x;
+    unsigned stripe = 0;
+    // Claim in execution order so every waiting warp has a resident predecessor.
+    if (!lane) stripe = atomicAdd(progress,1u);
+    stripe = __shfl_sync(0xffffffff,stripe,0);
+    const unsigned j = stripe*32+lane, stripes = gridDim.x;
+    float up = 0.f;
+    for (unsigned first = 0; first < lx; first += 32) {
+        const unsigned count = min(32u,lx-first);
+        const std::size_t tile = std::size_t(first>>5)*stripes+stripe;
+        const unsigned mask = rowMasks[tile];
+        if (stripe && !lane) {
+            cuda::atomic_ref<unsigned,cuda::thread_scope_device> ready(progress[stripe]);
+            while (ready.load(cuda::memory_order_acquire) < first+count) __nanosleep(32);
+        }
+        __syncwarp();
+        const float edge = stripe && lane < count ? right[std::size_t(stripe-1)*lx+first+lane] : 0.f;
+        std::uint64_t packed;
+        float lastColumn;
+        if (!mask) {
+            packed = std::uint64_t(__float_as_uint(edge))<<32 | __float_as_uint(up);
+            lastColumn = fmaxf(__shfl_sync(0xffffffff,up,31),edge);
+            up = fmaxf(up,__shfl_sync(0xffffffff,edge,count-1));
+        } else {
+            packed = 0;
+            float prevLeft = stripe && first ? right[std::size_t(stripe-1)*lx+first-1] : 0.f;
+            lastColumn = 0;
+            for (unsigned r = 0; r < count; ++r) {
+                const float left = __shfl_sync(0xffffffff,edge,r);
+                float diag = __shfl_up_sync(0xffffffff,up,1);
+                if (!lane) diag = prevLeft;
+                float via = diag, best = up;
+                if (mask & (1u<<r)) {
+                    via = __fadd_rn(diag,j < ly ? post[std::size_t(first+r)*ly+j] : 0.f);
+                    best = fmaxf(via,up);
+#pragma unroll
+                    for (int offset=1; offset<32; offset*=2) {
+                        const float lower = __shfl_up_sync(0xffffffff,best,offset);
+                        if (lane >= unsigned(offset)) best = fmaxf(best,lower);
+                    }
+                }
+                best = fmaxf(best,left);
+                packed |= std::uint64_t(via == best ? 0 : up == best ? 1 : 2) << (r*2);
+                up = best;
+                prevLeft = left;
+                const float end = __shfl_sync(0xffffffff,best,31);
+                if (lane == r) lastColumn = end;
+            }
+        }
+        tb[tile*32+lane] = packed;
+        if (lane < count) right[std::size_t(stripe)*lx+first+lane] = lastColumn;
+        __syncwarp();
+        if (!lane) {
+            cuda::atomic_ref<unsigned,cuda::thread_scope_device> ready(progress[stripe+1]);
+            ready.store(first+count,cuda::memory_order_release);
+        }
+    }
+    if (j+1 == ly) *score = up;
 }
 
 // Single-block 32-warp persistent tile wavefront MEA DP + 2-bit packed traceback.
@@ -172,32 +321,8 @@ __global__ void wavefrontAlnFlatKernel(
         __syncthreads();
     }
 
-    if (threadIdx.x == 0u) {
-        constexpr char kDirLut[4] = {'B', 'X', 'Y', 'B'};
-        unsigned r = lx;
-        unsigned c = ly;
-        unsigned n = 0u;
-        while (r > 0u || c > 0u) {
-            char step;
-            if (r == 0u) {
-                step = 'Y';
-                --c;
-            } else if (c == 0u) {
-                step = 'X';
-                --r;
-            } else {
-                const unsigned rm1 = r - 1u;
-                const unsigned cm1 = c - 1u;
-                const std::uint64_t packed = d_tbPacked[
-                    (std::size_t(rm1 >> 5) * tileCols + (cm1 >> 5)) * 32u + (cm1 & 31u)];
-                step = kDirLut[(packed >> (2u * (rm1 & 31u))) & 3u];
-                if (step != 'Y') --r;
-                if (step != 'X') --c;
-            }
-            d_revPath[n++] = step;
-        }
-        *d_pathLen = n;
-    }
+    if (threadIdx.x == 0u)
+        tracePackedPath(lx,ly,tileCols,d_tbPacked,d_revPath,d_pathLen);
 }
 
 __global__ void computeCrossScoresKernel(
@@ -235,6 +360,14 @@ __global__ void computeCrossScoresKernel(
 
 } // namespace
 
+void launchProfileMaps(const unsigned *masks, unsigned n1, unsigned n2, unsigned cols1,
+    unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right)
+{
+    expandProfileMaps<<<(n1 + n2 + 3) / 4,128>>>(masks,n1,n2,cols1,cols2,stridePos2,left,right);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
 void launchAccumPosteriorFlat3(
     unsigned cols1, unsigned cols2,
     unsigned u1Count, unsigned stridePos2,
@@ -242,15 +375,13 @@ void launchAccumPosteriorFlat3(
     const std::int16_t *col1ToPos1,
     const std::uint32_t *pos2ToCol2,
     const PProgPairDesc *pairs,
-    const unsigned *csrRows,
-    const Entry *csrEntries,
     float *d_post)
 {
     const dim3 grid((cols2 + kPostCol2Tile - 1u) / kPostCol2Tile,
                     (cols1 + kPostWarpsPerBlock - 1u) / kPostWarpsPerBlock);
     accumPosteriorFlat3Kernel<<<grid, kPostWarpsPerBlock * 32u>>>(
         cols1, cols2, u1Count, stridePos2, pairCount,
-        col1ToPos1, pos2ToCol2, pairs, csrRows, csrEntries, d_post);
+        col1ToPos1, pos2ToCol2, pairs, d_post);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(err));
@@ -267,6 +398,24 @@ void launchWavefrontAlnFlat(
     unsigned *d_pathLen,
     float *d_score)
 {
+    if (lx >= 96 && ly >= 96 && (lx-1)/32 < 65535) {
+        const unsigned stripes = (ly+31)/32;
+        auto *progress = reinterpret_cast<unsigned *>(d_bottomEdge);
+        cudaError_t status = cudaMemsetAsync(progress,0,(stripes+1)*sizeof(unsigned));
+        if (status == cudaSuccess) {
+            auto *rowMasks = reinterpret_cast<unsigned *>(d_corners);
+            classifyProfileTiles<<<dim3(stripes,(lx+31)/32),128>>>(d_post,lx,ly,rowMasks);
+            stripedProfileRows<<<stripes,32>>>(d_post,lx,ly,progress,d_rightEdge,rowMasks,d_tbPacked,d_score);
+            status = cudaGetLastError();
+        }
+        if (status == cudaSuccess) {
+            finishPackedPath<<<1,1>>>(lx,ly,d_tbPacked,d_revPath,d_pathLen,
+                reinterpret_cast<const unsigned *>(d_corners),d_rightEdge);
+            status = cudaGetLastError();
+        }
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        return;
+    }
     static int configuredWarps = 0;
     if (configuredWarps == 0) {
         constexpr unsigned kSmem32 = 32u * 32u * 33u * sizeof(float);

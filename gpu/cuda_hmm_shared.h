@@ -10,30 +10,8 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <vector>
-
-struct SeqTableCache {
-    const Sequence * const *dataPtr = nullptr;
-    std::size_t count = 0;
-    const Sequence *firstSeq = nullptr;
-    const Sequence *lastSeq = nullptr;
-    std::vector<int> offsets;
-    std::size_t totalLetters = 0;
-    DeviceBuffer<byte> seq;
-    DeviceBuffer<gpu_pairs::Edge> edges;
-
-    void clear()
-    {
-        dataPtr = nullptr;
-        count = 0;
-        firstSeq = nullptr;
-        lastSeq = nullptr;
-        offsets.clear();
-        totalLetters = 0;
-        seq.clear();
-        edges.clear();
-    }
-};
 
 struct PairHmmWorkspace {
     DeviceBuffer<gpu_pairs::Model> model;
@@ -44,10 +22,16 @@ struct PairHmmWorkspace {
     DeviceBuffer<gpu_pairs::Job> jobs;
     DeviceBuffer<gpu_pairs::Result> results;
     DeviceBuffer<gpu_pairs::Entry> entries;
-    DeviceBuffer<char> paths;
+    DeviceBuffer<char> paths, packedPaths;
+    DeviceBuffer<unsigned> traceOffsets, localStarts;
     gpu_pairs::Model hostModel{};
     bool hasHostModel = false;
-    SeqTableCache seqCache;
+    // SetGlobalInputMS installs immutable ungapped rows for the command.
+    DeviceBuffer<byte> inputLetters;
+    DeviceBuffer<gpu_pairs::Edge> inputEdges;
+    DeviceBuffer<unsigned> inputStarts;
+    std::unordered_map<const byte *, unsigned> inputOffsets;
+    bool inputEdgesReady = false, inputTableDeclined = false;
 
     CappedPinnedBuffer<gpu_pairs::Result> hResults;
     CappedPinnedBuffer<unsigned> hRows;
@@ -69,6 +53,11 @@ struct PairHmmWorkspace {
     {
         model.clear();
         hasHostModel = false;
+        inputLetters.clear();
+        inputEdges.clear();
+        inputStarts.clear();
+        inputOffsets.clear();
+        inputEdgesReady = inputTableDeclined = false;
         seq.clear();
         edges.clear();
         matrix.clear();
@@ -79,7 +68,9 @@ struct PairHmmWorkspace {
         results.clear();
         entries.clear();
         paths.clear();
-        seqCache.clear();
+        packedPaths.clear();
+        traceOffsets.clear();
+        localStarts.clear();
         hResults.clear();
         hRows.clear();
         hEntries.clear();
@@ -183,9 +174,9 @@ ConsistencyWorkspace &consWorkspace();
 RetainedPosteriors &retainedPosteriors();
 void InitPairHmmExpTable();
 
-const gpu_pairs::Model &syncPairHmmModel(PairHmmWorkspace &ws);
-bool cudaGuardedPolicy();
-void makePairHmmEdges(const ResidueSpan &s, const gpu_pairs::Model &p, gpu_pairs::Edge *out);
+void syncPairHmmModel(PairHmmWorkspace &ws);
+bool useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs,
+    const std::vector<IdPair> &pairs, std::vector<Prepared> &work);
 
 inline bool fitsFastDiagonal(int nx, int ny)
 {
@@ -199,24 +190,27 @@ inline bool fitsFastDiagonal(int nx, int ny)
 
 inline bool fitsRolling(int nx, int ny)
 {
-    if (nx <= 0 || ny <= 0 || nx > 8192 || ny > 8191)
-        return false;
-    if (std::uint64_t(nx) * std::uint64_t(ny) > 16ULL * 1024 * 1024)
-        return false;
-    return true;
+    return nx > 0 && ny > 0 && nx <= 16384 && ny <= 16384 &&
+        (std::uint64_t(nx) + 1) * (ny + 1) <= 64ULL * 1024 * 1024;
 }
 
-inline bool usesCpuDiagonal(int nx, int ny)
+enum class PairHmmMode { Profile, Clustering, Batch8 };
+
+inline unsigned firstBandRadius(unsigned nx, unsigned ny, PairHmmMode mode)
 {
-    if (nx <= 256 && ny <= 256)
-        return true;
-    return nx >= 32 && ny >= 32 && nx <= 1024 && ny <= 1024;
+    const bool guarded = mode == PairHmmMode::Profile ? Super5GuardedHmmPolicy() :
+        mode == PairHmmMode::Clustering && ClusteringGuardedHmmPolicy(nx, ny);
+    const unsigned hi = std::max(nx, ny), lo = std::min(nx, ny);
+    if (!guarded || lo < 160 || 5ULL * lo < 3ULL * hi)
+        return 0;
+    return hi <= 1024 ? 48 : (hi <= 2560 ? 96 : 256);
 }
 
-inline unsigned rollingScratchFloats(int nx, int ny, bool band)
+inline unsigned rollingScratchFloats(int nx, int ny, unsigned radius)
 {
     const unsigned base = 8u * unsigned(ny + 1) + unsigned(nx);
-    return band ? base + 10u * unsigned(nx + ny + 1) : base;
+    return base + (radius ? 10u * unsigned(nx + ny + 1) : 0u) +
+        (radius == 256 ? 3u*(2u*512+3)*5u : 0u);
 }
 
 inline ResidueSpan globalSeqSpan(const std::string &label)
@@ -229,7 +223,7 @@ void assignSparsePost(MySparseMx &out, const gpu_pairs::Job &j, const gpu_pairs:
 void materializeRetainedToHost(MPCFlat &m, RetainedPosteriors &ret);
 void verifyPairHmmResult(const ResidueSpan &x, const ResidueSpan &y, const gpu_pairs::Result &r,
     const unsigned *offsets, const gpu_pairs::Entry *entries, const char *path,
-    bool allowBand, bool needSparse);
+    bool allowBand, bool needSparse, bool wantSpan);
 
 bool CudaPopulateBuildPostFromRetained(MPCFlat &m, const RetainedPosteriors &ret,
     const float *d_consProbs, const std::vector<unsigned> &edgeBase);
@@ -244,63 +238,50 @@ void runPairHmmBatch(
     const std::vector<ResidueSpan> &seqs,
     const std::vector<IdPair> &pairs,
     std::vector<byte> &done,
-    bool allowBand,
+    PairHmmMode mode,
     bool needPath,
     bool needSparse,
     RetainedPosteriors *keep,
     Store store,
     unsigned minWorkPairs = 8,
-    const SeqTableCache *preloaded = nullptr,
-    const std::vector<const Sequence *> *preloadedInput = nullptr,
-    OnStart onStart = NoopBatchStart{})
+    OnStart onStart = NoopBatchStart{},
+    bool wantSpan = false,
+    std::vector<std::unique_ptr<SavedCsr>> *profileChunks = nullptr,
+    float minPathEA = -1.f)
 {
-    if (!CudaDeviceEligible())
+    const bool fused = mode == PairHmmMode::Batch8;
+    if (!(mode == PairHmmMode::Profile ? CudaDeviceEligible() : CudaBatchDeviceEligible()))
         return;
-    const bool guarded = !needPath && allowBand;
-    auto spanAt = [&](unsigned id) -> ResidueSpan {
-        if (preloaded) {
-            const Sequence *s = (*preloadedInput)[id];
-            return {s->GetBytePtr(), s->GetLength()};
-        }
-        return seqs[id];
-    };
-    std::vector<int> offsets(preloaded ? 0 : seqs.size(), -1);
+    std::vector<int> offsets(seqs.size(), -1);
     std::vector<Prepared> work;
     work.reserve(pairs.size());
     std::size_t letters = 0;
+    std::vector<unsigned> usedSequences;
     std::uint64_t workCells = 0;
     for (unsigned k = 0; k < pairs.size(); ++k) {
         const IdPair ids = pairs[k];
-        const unsigned nx = spanAt(ids.a).len, ny = spanAt(ids.b).len;
+        const unsigned nx = seqs[ids.a].len, ny = seqs[ids.b].len;
         const bool fastDiag = fitsFastDiagonal(int(nx), int(ny));
-        if (!fastDiag && !fitsRolling(int(nx), int(ny)))
+        if ((fused && (!nx || !ny || nx > 1024 || ny > 1024)) ||
+            (!fastDiag && !fitsRolling(int(nx), int(ny))))
             continue;
-        int offA = 0, offB = 0;
-        if (preloaded) {
-            offA = preloaded->offsets[ids.a];
-            offB = preloaded->offsets[ids.b];
-        } else {
-            for (unsigned i : {ids.a, ids.b}) {
-                if (offsets[i] >= 0)
-                    continue;
-                if (letters + seqs[i].len > INT_MAX)
-                    return;
-                offsets[i] = int(letters);
-                letters += seqs[i].len;
-            }
-            offA = offsets[ids.a];
-            offB = offsets[ids.b];
+        for (unsigned i : {ids.a, ids.b}) {
+            if (offsets[i] >= 0) continue;
+            if (letters + seqs[i].len > INT_MAX) return;
+            usedSequences.push_back(i);
+            offsets[i] = int(letters);
+            letters += seqs[i].len;
         }
-        const bool cpuDiag = usesCpuDiagonal(int(nx), int(ny));
-        const bool band = guarded && cpuDiag && std::min(nx, ny) >= 160 && 5 * std::min(nx, ny) >= 3 * std::max(nx, ny);
-        work.push_back({k, {offA, offB, int(nx), int(ny), 0, 0, 0, band, 0}, !fastDiag});
+        const int offA = offsets[ids.a], offB = offsets[ids.b];
+        const unsigned radius = firstBandRadius(nx, ny, mode);
+        work.push_back({k, {offA, offB, int(nx), int(ny), 0, 0, 0, radius, 0}, !fused && !fastDiag});
         workCells += std::uint64_t(nx + 1u) * (ny + 1u);
     }
 
     CudaRuntimeStats &allStats = CudaStats();
     CudaBatchStats &stats = needPath ? allStats.center : (needSparse ? allStats.post : allStats.score);
     stats.candidates += pairs.size();
-    if (work.size() < minWorkPairs)
+    if (work.empty() || (!CudaForceGpuKernels() && work.size() < minWorkPairs))
         return;
     if (!CudaForceGpuKernels()) {
         const unsigned effThreads = std::min(32u, std::max(1u, GetRequestedThreadCount()));
@@ -316,7 +297,7 @@ void runPairHmmBatch(
     double kernel = 0.0, transfer = 0.0, install = 0.0;
     std::stable_sort(work.begin(), work.end(), [](const Prepared &a, const Prepared &b) {
         if (a.rolling != b.rolling) return !a.rolling;
-        if (a.job.band != b.job.band) return !a.job.band;
+        if (a.job.radius != b.job.radius) return a.job.radius < b.job.radius;
         return a.job.ny / 32 < b.job.ny / 32;
     });
 
@@ -324,39 +305,41 @@ void runPairHmmBatch(
         PairHmmWorkspace &ws = pairHmmWorkspace();
         WaitCudaContextWarmup();
         ws.initExp();
-        const gpu_pairs::Model &p = syncPairHmmModel(ws);
-        if (!preloaded) {
-            std::vector<byte> lettersHost(letters);
-            std::vector<gpu_pairs::Edge> edges(letters);
-            const int nSeqs = int(seqs.size());
-            const int nThreads = int(std::max(1u, GetRequestedThreadCount()));
-#pragma omp parallel for num_threads(nThreads) schedule(static) if(nSeqs >= 64 && nThreads > 1 && !omp_in_parallel())
-            for (int i = 0; i < nSeqs; ++i) {
-                if (offsets[i] >= 0) {
-                    std::memcpy(lettersHost.data() + offsets[i], seqs[i].data, seqs[i].len);
-                    makePairHmmEdges(seqs[i], p, edges.data() + offsets[i]);
-                }
+        syncPairHmmModel(ws);
+        const bool resident = useResidentInput(ws, seqs, pairs, work);
+        if (!resident) {
+            std::vector<byte> local(letters);
+            std::vector<unsigned> starts;
+            starts.reserve(usedSequences.size()+1);
+            for (unsigned i : usedSequences) {
+                starts.push_back(unsigned(offsets[i]));
+                std::memcpy(local.data()+offsets[i], seqs[i].data, seqs[i].len);
             }
-            ws.seq.upload(lettersHost.data(), letters);
-            ws.edges.upload(edges.data(), letters);
+            starts.push_back(unsigned(letters));
+            ws.seq.upload(local.data(), letters);
+            ws.localStarts.upload(starts.data(), starts.size());
+            ws.edges.reserve(letters);
+            gpu_pairs::launchInputEdges(ws.model.ptr,ws.seq.ptr,ws.localStarts.ptr,
+                unsigned(usedSequences.size()),ws.edges.ptr);
+            checkCuda(cudaGetLastError());
         }
-        const byte *dSeq = preloaded ? preloaded->seq.ptr : ws.seq.ptr;
-        const gpu_pairs::Edge *dEdges = preloaded ? preloaded->edges.ptr : ws.edges.ptr;
+        const byte *dSeq = resident ? ws.inputLetters.ptr : ws.seq.ptr;
+        const gpu_pairs::Edge *dEdges = resident ? ws.inputEdges.ptr : ws.edges.ptr;
         done.assign(pairs.size(), 0);
         const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
         bool skipHostSparse = needSparse && !verify && keep && keep->model != nullptr && keep->skipHostDownload;
         if (skipHostSparse)
             keep->hostSkipped = true;
 
-        unsigned maxCells = 256u * 1024 * 1024;
-        if (work.size() >= 4096) {
-            std::size_t freeBytes = 0, totalBytes = 0;
-            if (cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess) {
-                const std::size_t availCells = (freeBytes / 3) / sizeof(float);
-                maxCells = unsigned(std::min<std::size_t>(1024ULL * 1024 * 1024,
-                    std::max<std::size_t>(128ULL * 1024 * 1024, availCells)));
-            }
-        }
+        // About a thousand CTAs fill an A100. Limit scratch for short pairs
+        // without cutting concurrency for long rolling jobs.
+        const std::uint64_t cellsForGrid = (workCells/work.size())*1024;
+        unsigned maxCells = unsigned(std::max<std::uint64_t>(128u<<20,
+            std::min<std::uint64_t>(cellsForGrid,768u<<20)));
+        std::size_t freeBytes = 0, totalBytes = 0;
+        if (work.size() >= 4096 && cudaMemGetInfo(&freeBytes,&totalBytes) == cudaSuccess)
+            maxCells = unsigned(std::min<std::size_t>(maxCells,
+                std::max<std::size_t>(128u<<20, freeBytes/(3*sizeof(float)))));
         const unsigned maxBoundaryFloats = 256u * 1024 * 1024;
         std::size_t begin = 0;
         unsigned attempts = 0, retries = 0;
@@ -364,16 +347,19 @@ void runPairHmmBatch(
             std::vector<gpu_pairs::Job> jobs;
             unsigned cells = 0, rows = 0, boundary = 0, pathBytes = 0;
             int maxX = 0, maxY = 0;
-            const bool band = work[begin].job.band;
+            const unsigned radius = work[begin].job.radius;
+            const bool band = radius != 0;
             const bool rolling = work[begin].rolling;
             while (begin + jobs.size() < work.size()) {
                 const Prepared &cand = work[begin + jobs.size()];
-                if (cand.rolling != rolling || cand.job.band != band)
+                if (cand.rolling != rolling || cand.job.radius != radius)
+                    break;
+                if (jobs.size() >= 256 && (cand.job.ny-1)/64 != (work[begin].job.ny-1)/64)
                     break;
                 gpu_pairs::Job j = cand.job;
                 const std::uint64_t n = std::uint64_t(gpu_pairs::tiles(j.nx)) * gpu_pairs::tiles(j.ny) *
                     gpu_pairs::Tile * gpu_pairs::Tile;
-                const std::uint64_t bNeed = rolling ? rollingScratchFloats(j.nx, j.ny, band)
+                const std::uint64_t bNeed = rolling ? rollingScratchFloats(j.nx, j.ny, radius)
                     : (band ? std::uint64_t(10 * (j.nx + j.ny + 1)) : 0ULL);
                 if (!jobs.empty() && (std::uint64_t(cells) + n > maxCells ||
                     std::uint64_t(boundary) + bNeed > maxBoundaryFloats || jobs.size() == 8192))
@@ -396,6 +382,7 @@ void runPairHmmBatch(
             ws.jobs.upload(jobs.data(), count);
             ws.results.reserve(count);
             ws.matrix.reserve(cells);
+            if (rolling && band) checkCuda(cudaMemset(ws.matrix.ptr, 0, size_t(cells)*sizeof(float)));
             ws.boundary.reserve(std::max(1u, boundary));
             if (needSparse) {
                 ws.rows.reserve(rows);
@@ -407,11 +394,17 @@ void runPairHmmBatch(
                 ws.matrix.ptr, needSparse ? ws.rows.ptr : nullptr, needSparse ? ws.used.ptr : nullptr,
                 ws.results.ptr, nullptr, ws.boundary.ptr, needPath ? ws.paths.ptr : nullptr};
             const double before = trace ? CudaClockSeconds() : 0.0;
-            if (rolling)
-                gpu_pairs::launchRollingPosterior(b, count, maxY, band, needPath, needSparse);
+            if (fused)
+                gpu_pairs::launchBatchScores(b, count, maxY, wantSpan);
+            else if (rolling)
+                gpu_pairs::launchRollingPosterior(b, count, maxY, radius, needPath, needSparse);
             else
                 gpu_pairs::launchPosterior(b, count, 32 * ((maxY + 32) / 32), maxX, band, needPath, needSparse);
             checkCuda(cudaGetLastError());
+            if (wantSpan && !fused) {
+                gpu_pairs::launchSpans(b, count);
+                checkCuda(cudaGetLastError());
+            }
 
             unsigned nnz = 0;
             ws.hResults.reserve(count);
@@ -421,10 +414,29 @@ void runPairHmmBatch(
                 ws.used.download(&nnz, 1);
             const double after = trace ? CudaClockSeconds() : 0.0;
 
+            std::vector<unsigned> traceOffsets;
             if (needPath) {
-                ws.hPaths.reserve(std::max(1u, pathBytes));
-                if (pathBytes)
+                if (minPathEA >= 0.f && !verify) {
+                    traceOffsets.assign(count, UINT_MAX);
+                    unsigned used = 0;
+                    for (unsigned k = 0; k < count; ++k) {
+                        const auto &r = ws.hResults.ptr[k];
+                        if (r.retry || r.score / std::min(jobs[k].nx,jobs[k].ny) < minPathEA) continue;
+                        traceOffsets[k] = used;
+                        used += r.pathLength;
+                    }
+                    if (used) {
+                        ws.traceOffsets.upload(traceOffsets.data(), count);
+                        ws.packedPaths.reserve(used);
+                        gpu_pairs::launchPackPaths(b, count, ws.traceOffsets.ptr, ws.packedPaths.ptr);
+                        checkCuda(cudaGetLastError());
+                        ws.hPaths.reserve(used);
+                        ws.packedPaths.download(ws.hPaths.ptr, used);
+                    }
+                } else {
+                    ws.hPaths.reserve(std::max(1u, pathBytes));
                     ws.paths.download(ws.hPaths.ptr, pathBytes);
+                }
             } else if (needSparse) {
                 ws.entries.reserve(std::max(1u, nnz));
                 b.entries = ws.entries.ptr;
@@ -445,7 +457,7 @@ void runPairHmmBatch(
                         skipHostSparse = false;
                     }
                 }
-                if (!skipHostSparse) {
+                if (!skipHostSparse && (!profileChunks || verify)) {
                     ws.hRows.reserve(std::max(1u, rows));
                     ws.hEntries.reserve(std::max(1u, nnz));
                     ws.rows.download(ws.hRows.ptr, rows);
@@ -458,22 +470,24 @@ void runPairHmmBatch(
             for (unsigned k = 0; k < count; ++k) {
                 if (band) {
                     ++attempts;
-                    retries += res[k].bandRetry;
+                    retries += res[k].bandRetry != 0;
                 }
                 if (res[k].retry)
                     continue;
                 const unsigned index = work[begin + k].index;
-                const char *path = needPath ? ws.hPaths.ptr + jobs[k].pathOffset : nullptr;
-                const unsigned *off = (needSparse && !skipHostSparse) ? ws.hRows.ptr + jobs[k].rows : nullptr;
-                const gpu_pairs::Entry *ent = (needSparse && !skipHostSparse && res[k].nnz)
+                const unsigned pathOffset = traceOffsets.empty() ? jobs[k].pathOffset : traceOffsets[k];
+                const char *path = needPath && pathOffset != UINT_MAX ? ws.hPaths.ptr + pathOffset : nullptr;
+                const bool hostSparse = needSparse && !skipHostSparse && (!profileChunks || verify);
+                const unsigned *off = hostSparse ? ws.hRows.ptr + jobs[k].rows : nullptr;
+                const gpu_pairs::Entry *ent = (hostSparse && res[k].nnz)
                     ? ws.hEntries.ptr + res[k].start : nullptr;
-                if (verify) {
-                    verifyPairHmmResult(spanAt(pairs[index].a), spanAt(pairs[index].b), res[k],
-                        off, ent, path, allowBand, needSparse);
+                if (verify && !fused) {
+                    verifyPairHmmResult(seqs[pairs[index].a], seqs[pairs[index].b], res[k],
+                        off, ent, path, jobs[k].radius != 0, needSparse, wantSpan);
                 }
                 store(index, jobs[k], res[k], off, ent, path);
-                done[index] = 1;
             }
+            auto *chunks = profileChunks;
             if (needSparse && keep && keep->model) {
                 if (keep->nnz + nnz > keep->edgeLimit) {
                     if (keep->hostSkipped)
@@ -481,18 +495,25 @@ void runPairHmmBatch(
                     keep->clear();
                     skipHostSparse = false;
                 } else {
-                    std::unique_ptr<SavedCsr> saved(new SavedCsr);
-                    for (unsigned k = 0; k < count; ++k)
-                        saved->sources.push_back({work[begin + k].index, jobs[k].rows, res[k].start});
-                    std::swap(saved->entries.ptr, ws.entries.ptr);
-                    std::swap(saved->entries.capacity, ws.entries.capacity);
-                    std::swap(saved->rows.ptr, ws.rows.ptr);
-                    std::swap(saved->rows.capacity, ws.rows.capacity);
-                    keep->chunks.push_back(std::move(saved));
+                    chunks = &keep->chunks;
+                }
+            }
+            if (chunks) {
+                std::unique_ptr<SavedCsr> saved(new SavedCsr);
+                saved->sources.reserve(count);
+                for (unsigned k = 0; k < count; ++k)
+                    saved->sources.push_back({work[begin+k].index, jobs[k].rows, res[k].start});
+                saved->entries.swap(ws.entries);
+                saved->rows.swap(ws.rows);
+                chunks->push_back(std::move(saved));
+                if (keep && chunks == &keep->chunks) {
                     keep->nnz += nnz;
                     keep->pairs += count;
                 }
             }
+            // A chunk becomes reusable only after its CSR storage has an owner.
+            for (unsigned k = 0; k < count; ++k)
+                if (!res[k].retry) done[work[begin+k].index] = 1;
             begin += count;
             if (trace) {
                 kernel += after - before;

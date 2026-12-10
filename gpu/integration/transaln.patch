@@ -1,17 +1,48 @@
 --- src/transaln.cpp
 +++ integration/transaln.cpp
-@@ -2,0 +3,2 @@
+@@ -1,5 +1,7 @@
+ #include "muscle.h"
+ #include "transaln.h"
 +#include "dispatch.h"
 +#include "cuda_transaln.h"
-@@ -285,0 +288,9 @@
-+	m_ExtendedMSA = nullptr;
-+	if (g_UseCudaBackend &&
-+	  CudaTransAlnMakeExtendedMSA(*this, MSA, FreshSeqs, FreshIndexToMSAIndex, PWPaths))
-+		{
-+		m_FreshRows.clear();
-+		m_PosToCol.clear();
-+		m_InsertStart.clear();
+ 
+ /***
+ PWPath:
+@@ -285,14 +287,14 @@
+ 	{
+ 	const uint FreshCount = FreshSeqs.GetSeqCount();
+ 	asserta(FreshIndexToMSAIndex.size() == FreshCount && PWPaths.size() == FreshCount);
+-	m_FreshSeqs = &FreshSeqs;
+-	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
+-	m_PWPaths = &PWPaths;
+ 	vector<FreshRow> Rows;
+ 	Rows.reserve(FreshCount);
+ 	for (uint i = 0; i < FreshCount; ++i)
+ 		Rows.push_back({FreshSeqs.GetSequence(i), FreshIndexToMSAIndex[i], &PWPaths[i]});
+ 	InitProjection(MSA, std::move(Rows));
++	m_FreshSeqs = &FreshSeqs;
++	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
++	m_PWPaths = &PWPaths;
+ 	}
+ 
+ // X consumes fresh letters at the boundary after the last consumed backbone
+@@ -330,6 +332,9 @@
+ 
+ void TransAln::InitProjection(const MultiSequence &MSA, vector<FreshRow> Rows)
+ 	{
++	m_FreshSeqs = nullptr;
++	m_FreshIndexToMSAIndex = nullptr;
++	m_PWPaths = nullptr;
+ 	m_MSA = &MSA;
+ 	m_ExtendedMSA = nullptr;
+ 	m_MSAColCount = MSA.GetColCount();
+@@ -663,6 +668,9 @@
+ 
+ void TransAln::MakeExtendedMSA()
+ 	{
++	if (g_UseCudaBackend && m_FreshSeqs &&
++	  CudaTransAlnMakeExtendedMSA(*this, *m_MSA, *m_FreshSeqs, *m_FreshIndexToMSAIndex, *m_PWPaths))
 +		return;
-+		}
-@@ -665,0 +677 @@
-+	if (g_UseCudaBackend && m_ExtendedMSA != nullptr) return;
+ 	const uint MSACount = GetMSACount();
+ 	const uint Count = MSACount + GetFreshCount();
+ 	m_ExtendedMSA = new MultiSequence;

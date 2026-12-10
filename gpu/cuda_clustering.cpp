@@ -1,10 +1,13 @@
+#include "cuda_hmm_shared.h"
+#include "cuda_clustering.h"
+#include <mutex>
+
 #include "muscle.h"
 #include "uclust.h"
 #include "eacluster.h"
 #include "domain_policy.h"
 #include "sort.h"
 #include "hmmrolling.h"
-#include "cuda_clustering.h"
 #include "cuda_usorter.h"
 #include "cuda_pairs.h"
 #include <algorithm>
@@ -12,11 +15,120 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <queue>
 #include <unordered_map>
-#ifdef __linux__
-#include <sys/mman.h>
-#endif
+
+
+namespace {
+using namespace gpu_pairs;
+
+// Use the same GCC vector division as BatchHmmScratch::backward. With
+// -ffast-math its lowering depends on the host ISA and compiler.
+void normalizeBatch(const vector<IdPair> &pairs, const vector<ResidueSpan> &seqs,
+    const vector<unsigned> &slots, vector<CudaClusterResult> &out)
+{
+    for (size_t first = 0; first < pairs.size(); first += 8) {
+        alignas(32) float scores[8] = {};
+        alignas(32) int lengths[8] = {};
+        const unsigned n = unsigned(std::min(size_t(8), pairs.size()-first));
+        for (unsigned k = 0; k < n; ++k) {
+            const auto &pair = pairs[first+k];
+            lengths[k] = int(std::min(seqs[pair.a].len, seqs[pair.b].len));
+            scores[k] = out[slots[first+k]].ea;
+        }
+        const auto len = _mm256_max_epi32(_mm256_set1_epi32(1),
+            _mm256_load_si256(reinterpret_cast<const __m256i *>(lengths)));
+        const auto ea = _mm256_div_ps(_mm256_load_ps(scores),_mm256_cvtepi32_ps(len));
+        _mm256_store_ps(scores,hmm_simd::rounded(ea));
+        for (unsigned k = 0; k < n; ++k)
+            out[slots[first+k]].ea = scores[k];
+    }
+}
+
+bool sameSpan(const AlnSpanStats &a, const AlnSpanStats &b)
+{
+    return a.hasMatch == b.hasMatch && a.xLo == b.xLo && a.xHi == b.xHi &&
+        a.yLo == b.yLo && a.yHi == b.yHi;
+}
+}
+
+void CudaClusterScores(const BatchHmmTask *tasks, size_t count, bool batch8, bool spans,
+    bool trace, vector<CudaClusterResult> &results, float minPathEA, bool waitForDevice)
+{
+    results.clear();
+    if (!count || !CudaBatchDeviceEligible()) return;
+    if (!CudaForceGpuKernels() && count < 8) return;
+    // Fragment blocks and independent length shards arrive from OpenMP workers.
+    // While the device is occupied another worker can run its AVX2 packet.
+    static std::mutex device;
+    std::unique_lock<std::mutex> lock(device, std::defer_lock);
+    if (waitForDevice || CudaForceGpuKernels()) lock.lock();
+    else if (!lock.try_lock()) return;
+
+    try {
+        WaitCudaContextWarmup();
+        EnsureCudaDeviceSelected(); // cudaSetDevice is per host thread.
+        std::unordered_map<const Sequence *, unsigned> ids;
+        vector<ResidueSpan> seqs;
+        auto index = [&](const Sequence *s) {
+            auto it = ids.emplace(s, unsigned(seqs.size()));
+            if (it.second) seqs.push_back({s->GetBytePtr(),s->GetLength()});
+            return it.first->second;
+        };
+        results.resize(count);
+        vector<IdPair> pairs[2];
+        vector<unsigned> slots[2];
+        for (size_t k = 0; k < count; ++k) {
+            const auto &t = tasks[k];
+            const bool fused = batch8 && t.X->GetLength() <= BatchHmmScratch::MaxLength &&
+                t.Y->GetLength() <= BatchHmmScratch::MaxLength;
+            const unsigned a = index(t.X), b = index(t.Y);
+            pairs[fused].push_back({a,b});
+            slots[fused].push_back(unsigned(k));
+        }
+        for (unsigned f = 0; f < 2; ++f) {
+            if (pairs[f].empty()) continue;
+            vector<byte> done;
+            runPairHmmBatch(seqs,pairs[f],done,f ? PairHmmMode::Batch8 : PairHmmMode::Clustering,
+                trace,false,nullptr,
+                [&](unsigned k,const Job &j,const Result &r,const unsigned *,const Entry *,const char *rev) {
+                    auto &out = results[slots[f][k]];
+                    out.ea = f ? r.score : r.score / std::min(j.nx,j.ny);
+                    if (spans) out.span = {r.xLo,r.xHi,r.yLo,r.yHi,r.xLo != UINT_MAX};
+                    if (rev) out.path.assign(std::reverse_iterator<const char *>(rev+r.pathLength),
+                        std::reverse_iterator<const char *>(rev));
+                    out.done = true;
+                },8,NoopBatchStart{},spans,nullptr,minPathEA);
+            if (f) {
+                normalizeBatch(pairs[f],seqs,slots[f],results);
+                if (getenv("MUSCLE_CUDA_VERIFY")) {
+                    auto &cpu = ThreadWorkspace<BatchHmmScratch>();
+                    for (size_t first = 0; first < slots[f].size(); first += 8) {
+                        BatchHmmPair packet[8];
+                        float ea[8];
+                        AlnSpanStats bounds[8];
+                        const uint n = uint(std::min(size_t(8),slots[f].size()-first));
+                        for (uint k = 0; k < n; ++k) {
+                            const auto &t = tasks[slots[f][first+k]];
+                            packet[k] = {t.X->GetBytePtr(),t.X->GetLength(),t.Y->GetBytePtr(),t.Y->GetLength()};
+                        }
+                        if (!cpu.Score(packet,n,ea,spans ? bounds : nullptr))
+                            Die("CUDA batch verification could not allocate AVX2 scratch");
+                        for (uint k = 0; k < n; ++k) {
+                            const auto &r = results[slots[f][first+k]];
+                            if (r.done && (std::memcmp(&ea[k], &r.ea, sizeof(float)) ||
+                                (spans && !sameSpan(bounds[k],r.span))))
+                                Die("CUDA Batch8 mismatch %ux%u: GPU %.9g, AVX2 %.9g",
+                                    packet[k].LX,packet[k].LY,r.ea,ea[k]);
+                        }
+                    }
+                    cpu.Trim();
+                }
+            }
+        }
+    } catch (const std::exception &e) {
+        ReportCudaFallback("cluster scoring",e.what());
+    }
+}
 
 namespace {
 
@@ -104,8 +216,10 @@ void cpuCountAgainstUSorter(
         const unsigned w = qw.words[k];
         const std::uint32_t m = qw.mults[k];
         const auto &row = us.m_Rows[w];
-        for (unsigned target : row)
+        for (unsigned target : row) {
+            if (target >= indexSize) break; // Posting lists grow in insertion order.
             outU[target] += m;
+        }
     }
 }
 
@@ -278,25 +392,10 @@ void computeIntraBatchCounts(
         wordPostings[w].clear();
 }
 
-float scoreCentroidCpu(const Sequence &X, const Sequence &Y, float *work, std::string &path)
+float scoreCentroidCpu(const Sequence &x, const Sequence &y, ClusteringHmmScratch &scratch,
+    float minEA, std::string &path)
 {
-    const unsigned lx = X.GetLength();
-    const unsigned ly = Y.GetLength();
-    const std::size_t width = std::size_t(ly) + 1u;
-    float *rows = work + (std::size_t(lx) + 1u) * width;
-    char *tb = reinterpret_cast<char *>(rows + width * FWD_INSERT_FLOATS_PER_COLUMN);
-    CalcCudaReferencePost(X.GetBytePtr(), lx, Y.GetBytePtr(), ly, work, false);
-    return CalcAlnFlat(work, lx, ly, rows, tb, path) / std::min(lx, ly);
-}
-
-float scorePairCpuOnly(const Sequence &X, const Sequence &Y, float *work)
-{
-    const unsigned lx = X.GetLength();
-    const unsigned ly = Y.GetLength();
-    const std::size_t width = std::size_t(ly) + 1u;
-    float *rows = work + (std::size_t(lx) + 1u + FWD_INSERT_FLOATS_PER_COLUMN) * width;
-    CalcCudaReferencePost(X.GetBytePtr(), lx, Y.GetBytePtr(), ly, work, false);
-    return CalcAlnScoreFlat(work, lx, ly, rows) / std::min(lx, ly);
+    return scratch.Score(x, y, ClusteringGuardedHmmPolicy(x.GetLength(), y.GetLength()), minEA, &path);
 }
 
 inline std::uint64_t packPairKey(unsigned a, unsigned b)
@@ -361,19 +460,25 @@ inline void filterEAClusterMultiDom(
     }
 }
 
-struct EACompletion {
-    std::uint64_t Work;
-    unsigned Rank;
-    unsigned End;
-    unsigned Worker;
-
-    bool operator<(const EACompletion &other) const
-    {
-        if (Work != other.Work)
-            return Work > other.Work;
-        return Rank > other.Rank;
+void scoreClusterTrials(const std::vector<const Sequence *> &seqs,
+    const std::vector<std::pair<unsigned, unsigned>> &pairs, std::vector<byte> &done,
+    std::vector<float> &scores, std::vector<std::string> *paths, float minPathEA = -1.f)
+{
+    std::vector<BatchHmmTask> tasks;
+    tasks.reserve(pairs.size());
+    for (const auto &pair : pairs)
+        tasks.push_back({seqs[pair.first], seqs[pair.second], tasks.size()});
+    std::vector<CudaClusterResult> results;
+    CudaClusterScores(tasks.data(), tasks.size(), false, false, paths != nullptr, results, minPathEA);
+    done.resize(results.size());
+    scores.resize(results.size());
+    if (paths) paths->resize(results.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        done[i] = results[i].done;
+        scores[i] = results[i].ea;
+        if (paths) (*paths)[i].swap(results[i].path);
     }
-};
+}
 
 } // namespace
 
@@ -393,9 +498,9 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         return false;
 
     const unsigned requestedThreads = std::max(1u, GetRequestedThreadCount());
-    std::vector<const Sequence *> seqs(inputSeqCount);
+    std::vector<const Sequence *> seqs(U.m_InputSeqs->GetSeqCount());
     unsigned longest = 0;
-    for (unsigned i = 0; i < inputSeqCount; ++i) {
+    for (unsigned i : Order) {
         seqs[i] = &GetGlobalInputSeqByLabel(U.m_InputSeqs->GetLabelStr(i));
         const unsigned len = seqs[i]->GetLength();
         if (len == 0 || len > 65535u)
@@ -403,33 +508,11 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         longest = std::max(longest, len);
     }
 
-    const std::size_t budgetFloats = (64ULL * 1024 * 1024) / sizeof(float);
-    const std::uint64_t width = std::uint64_t(longest) + 1u;
-    std::size_t cpuStride = 0;
-    unsigned cpuWorkers = 0;
-    float *cpuPages = nullptr;
-    std::size_t cpuBytes = 0;
-    if (width <= budgetFloats / width) {
-        const std::size_t cells = std::size_t(width * width);
-        cpuStride = cells + std::size_t(width) * FWD_INSERT_FLOATS_PER_COLUMN
-            + (cells + sizeof(float) - 1u) / sizeof(float);
-        cpuWorkers = std::min(requestedThreads, unsigned(budgetFloats / cpuStride));
-        if (cpuWorkers >= 1) {
-            cpuBytes = cpuWorkers * cpuStride * sizeof(float);
-            void *p = mmap(nullptr, cpuBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED)
-                cpuPages = static_cast<float *>(p);
-        }
-    }
-    struct MmapGuard {
-        float *p;
-        std::size_t bytes;
-        ~MmapGuard() { if (p) munmap(p, bytes); }
-    } guard{cpuPages, cpuBytes};
+    const unsigned team = std::min(requestedThreads, 8u);
+    const std::uint64_t estimatedBytes = 8ULL * (longest+1u) * (longest+1u);
+    const unsigned cpuWorkers = std::min(team, unsigned(std::max<std::uint64_t>(1,(64ULL<<20)/estimatedBytes)));
+    std::vector<ClusteringHmmScratch> cpuScratch(cpuWorkers);
 
-    struct SeqCacheScopeGuard {
-        ~SeqCacheScopeGuard() { CudaReleaseSeqCache(); }
-    } seqCacheGuard;
     const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
     const float minEE = 1.0f - U.m_MinEA;
     const DomainLengthPolicy &policy = U.m_DomainPolicy;
@@ -444,7 +527,6 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     std::vector<std::vector<std::uint16_t>> threadScratch(requestedThreads, std::vector<std::uint16_t>(dictSize, 0));
     std::vector<std::vector<unsigned>> threadOrder(requestedThreads);
     std::vector<std::vector<USorterGpuCand>> threadCandScratch(requestedThreads);
-    std::vector<std::vector<std::uint32_t>> threadMergedScratch(requestedThreads);
 
     std::vector<const byte *> queryPtrs(kBatchSize);
     std::vector<unsigned> queryLens(kBatchSize);
@@ -492,7 +574,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
             queryLens[j] = seqs[q]->GetLength();
         }
 
-#pragma omp parallel for num_threads(requestedThreads) schedule(static) if(count >= 16 && requestedThreads > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 16 && team > 1)
         for (int j = 0; j < int(count); ++j) {
             const int tid = omp_get_thread_num();
             encodeDistinctWords(queryPtrs[j], queryLens[j], wordLen, dictSize, threadScratch[tid], batchWords[j]);
@@ -513,7 +595,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         }
         if (!countedOnGpu && baseUSIndexSize > 0) {
             batchUCpu.resize(std::size_t(count) * baseUSIndexSize);
-#pragma omp parallel for num_threads(requestedThreads) schedule(static) if(count >= 8 && requestedThreads > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
             for (int j = 0; j < int(count); ++j) {
                 cpuCountAgainstUSorter(U.m_US, batchWords[j], baseUSIndexSize,
                     batchUCpu.data() + std::size_t(j) * baseUSIndexSize);
@@ -523,8 +605,19 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
 
         const std::vector<unsigned> emptyAdded;
         std::vector<byte> needFallback(count, 0);
+        std::vector<std::vector<std::uint32_t>> fallbackRows(count);
+        auto baseRow = [&](unsigned j) -> const std::uint32_t * {
+            if (!baseUSIndexSize) return nullptr;
+            if (baseUPtr) return baseUPtr + std::size_t(j) * baseUSIndexSize;
+            auto &row = fallbackRows[j];
+            if (row.empty()) {
+                row.resize(baseUSIndexSize);
+                cpuCountAgainstUSorter(U.m_US, batchWords[j], baseUSIndexSize, row.data());
+            }
+            return row.data();
+        };
         std::atomic<bool> anyFallback{false};
-#pragma omp parallel for num_threads(requestedThreads) schedule(static) if(count >= 8 && requestedThreads > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
         for (int j = 0; j < int(count); ++j) {
             const int tid = omp_get_thread_num();
             initTried[j].clear();
@@ -568,14 +661,12 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
             }
         }
         if (anyFallback.load(std::memory_order_relaxed)) {
-            if (!baseUPtr)
-                baseUPtr = CudaUSorterEnsureHostCounts(&U.m_US, count, baseUSIndexSize);
-#pragma omp parallel for num_threads(requestedThreads) schedule(static) if(count >= 8 && requestedThreads > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
             for (int j = 0; j < int(count); ++j) {
                 if (!needFallback[j])
                     continue;
                 const int tid = omp_get_thread_num();
-                const std::uint32_t *uRow = baseUPtr + std::size_t(j) * baseUSIndexSize;
+                const std::uint32_t *uRow = baseRow(j);
                 if (needFallback[j] == 1) {
                     initMinU[j] = rankFromCounts(U.m_US, uRow, baseUSIndexSize,
                         maxRejects, threadOrder[tid], initTried[j]);
@@ -594,7 +685,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         }
 
         computeIntraBatchCounts(count, queryLens.data(), wordLen, batchWords,
-            wordPostings, touchedBatchWords, requestedThreads, intraCounts);
+            wordPostings, touchedBatchWords, team, intraCounts);
 
         gpuPairs.clear();
         pairLookup.clear();
@@ -602,10 +693,13 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
         gpuScores.clear();
         gpuPaths.clear();
         if (useGpu) {
-            std::pair<std::uint32_t, unsigned> topIntra[16];
+            // Score the most likely base hit first. A second batch handles the
+            // remaining base ranks only for queries which missed that hit.
+            std::pair<std::uint32_t, unsigned> topIntra[8];
             for (unsigned j = 0; j < count; ++j) {
                 const unsigned q = Order[batchStart + j];
-                for (unsigned target : initTried[j]) {
+                if (!initTried[j].empty()) {
+                    const unsigned target = initTried[j][0];
                     const std::uint64_t key = packPairKey(q, target);
                     if (pairLookup.emplace(key, unsigned(gpuPairs.size())).second)
                         gpuPairs.emplace_back(q, target);
@@ -614,7 +708,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                     const std::uint32_t *row = intraCounts.data() + std::size_t(j) * count;
                     const unsigned minReq = std::max(1u, initMinU[j]);
                     unsigned nCand = 0;
-                    const unsigned cap = std::min(maxRejects, 16u);
+                    const unsigned cap = std::min(maxRejects, 8u);
                     for (unsigned i = 0; i < j; ++i) {
                         const std::uint32_t c = row[i];
                         if (c < minReq || queryLens[i] < wordLen)
@@ -647,8 +741,33 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                     }
                 }
             }
-            if (!gpuPairs.empty())
-                CudaCentroidTrials(seqs, gpuPairs, gpuDone, gpuScores, gpuPaths);
+            scoreClusterTrials(seqs, gpuPairs, gpuDone, gpuScores, &gpuPaths, U.m_MinEA);
+            const unsigned base = unsigned(gpuPairs.size());
+            std::vector<std::pair<unsigned, unsigned>> remaining;
+            for (unsigned j = 0; j < count; ++j) {
+                const auto &tried = initTried[j];
+                if (tried.size() < 2) continue;
+                const unsigned q = Order[batchStart+j];
+                const unsigned first = pairLookup.at(packPairKey(q,tried[0]));
+                if (first < gpuDone.size() && gpuDone[first] && gpuScores[first] >= U.m_MinEA)
+                    continue;
+                for (size_t r = 1; r < tried.size(); ++r) {
+                    if (pairLookup.emplace(packPairKey(q,tried[r]), base+unsigned(remaining.size())).second)
+                        remaining.emplace_back(q,tried[r]);
+                }
+            }
+            if (!remaining.empty()) {
+                std::vector<byte> done;
+                std::vector<float> scores;
+                std::vector<std::string> paths;
+                scoreClusterTrials(seqs, remaining, done, scores, &paths, U.m_MinEA);
+                gpuDone.resize(base);
+                gpuScores.resize(base);
+                gpuPaths.resize(base);
+                gpuDone.insert(gpuDone.end(), done.begin(), done.end());
+                gpuScores.insert(gpuScores.end(), scores.begin(), scores.end());
+                gpuPaths.insert(gpuPaths.end(), std::make_move_iterator(paths.begin()), std::make_move_iterator(paths.end()));
+            }
         }
 
         std::vector<unsigned> addedLocalIndices;
@@ -688,11 +807,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                         addedLocalIndices, intraRow, lim,
                         candBuf, ranked, dummyMinU);
                     if (!fastOk) {
-                        if (countedOnGpu && !baseUPtr && baseUSIndexSize > 0)
-                            baseUPtr = CudaUSorterEnsureHostCounts(&U.m_US, count, baseUSIndexSize);
-                        const std::uint32_t *uRow = baseUSIndexSize > 0
-                            ? (baseUPtr + std::size_t(j) * baseUSIndexSize)
-                            : nullptr;
+                        const std::uint32_t *uRow = baseRow(j);
                         rankFallbackWithAdded(U.m_US, uRow, baseUSIndexSize,
                             addedLocalIndices, intraRow, lim,
                             mergedU, orderBuf, ranked);
@@ -743,7 +858,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                     if (it2 == pairLookup.end() || it2->second >= gpuDone.size() || !gpuDone[it2->second])
                         missRanks.push_back(unsigned(r2));
                 }
-                if (cpuPages && cpuWorkers >= 2 && missRanks.size() >= 2) {
+                if (cpuWorkers >= 2 && missRanks.size() >= 2) {
                     const unsigned wave = std::min<unsigned>(unsigned(missRanks.size()), cpuWorkers);
                     missScores.resize(wave);
                     missPaths.resize(wave);
@@ -751,7 +866,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                     for (int m = 0; m < int(wave); ++m) {
                         const unsigned tgt = ranked[missRanks[m]];
                         missScores[m] = scoreCentroidCpu(*seqs[q], *seqs[tgt],
-                            cpuPages + std::size_t(m) * cpuStride, missPaths[m]);
+                            cpuScratch[m], U.m_MinEA, missPaths[m]);
                     }
                     unsigned mCursor = 0;
                     bool hitFound = false;
@@ -782,9 +897,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
                         break;
                     --r;
                 } else {
-                    float sc = cpuPages
-                        ? scoreCentroidCpu(*seqs[q], *seqs[target], cpuPages, outPath)
-                        : U.AlignSeqPair(q, target, outPath);
+                    const float sc = scoreCentroidCpu(*seqs[q], *seqs[target], cpuScratch[0], U.m_MinEA, outPath);
                     if (sc >= U.m_MinEA) {
                         repSeqIndex = target;
                         break;
@@ -813,6 +926,9 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
 
 bool CudaRunEACluster(EACluster &EC, float minEA)
 {
+    // Large-scale queries choose scalar or eight-lane arithmetic as each
+    // ranked prefix changes. The CPU scheduler dispatches those exact packets.
+    if (EC.m_LargeScale) return false;
     const unsigned inputSeqCount = EC.m_InputSeqs->GetSeqCount();
     const bool forced = getenv("MUSCLE_CUDA_FORCE_CLUST") != nullptr;
     if ((inputSeqCount < 64 && !forced) || inputSeqCount == 0)
@@ -823,60 +939,29 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
         return false;
 
     const unsigned threadCount = std::max(1u, GetRequestedThreadCount());
+    const unsigned team = std::min(threadCount, 8u);
     std::vector<const Sequence *> seqs(inputSeqCount);
     unsigned longest = 0;
     for (unsigned i = 0; i < inputSeqCount; ++i) {
-        seqs[i] = GetSequenceByGlobalLabel(EC.m_InputSeqs->GetLabelStr(i));
+        seqs[i] = &GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(i));
         if (!seqs[i] || seqs[i]->GetLength() == 0 || seqs[i]->GetLength() > 65535u)
             return false;
         longest = std::max(longest, seqs[i]->GetLength());
     }
 
-#ifdef __linux__
-    const std::size_t budgetFloats = (64ULL * 1024 * 1024) / sizeof(float);
-    const std::uint64_t width = std::uint64_t(longest) + 1u;
-    std::size_t cpuStride = 0;
-    unsigned cpuWorkers = 0;
-    float *cpuPages = nullptr;
-    std::size_t cpuBytes = 0;
-    if (width <= budgetFloats / width) {
-        cpuStride = std::size_t((width + FWD_INSERT_FLOATS_PER_COLUMN + 2u) * width);
-        cpuWorkers = std::min(threadCount, unsigned(budgetFloats / cpuStride));
-        if (cpuWorkers >= 1) {
-            cpuBytes = cpuWorkers * cpuStride * sizeof(float);
-            void *p = mmap(nullptr, cpuBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p != MAP_FAILED)
-                cpuPages = static_cast<float *>(p);
-        }
-    }
-    struct EaMmapGuard {
-        float *p;
-        std::size_t bytes;
-        ~EaMmapGuard() { if (p) munmap(p, bytes); }
-    } eaGuard{cpuPages, cpuBytes};
-#else
-    float *cpuPages = nullptr;
-    std::size_t cpuStride = 0;
-    unsigned cpuWorkers = 0;
-#endif
-
-    struct SeqCacheScopeGuard {
-        ~SeqCacheScopeGuard() { CudaReleaseSeqCache(); }
-    } seqCacheGuard;
     const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
     const float minEE = 1.0f - minEA;
     unsigned clusterCount = 0;
     unsigned memberCount = 0;
 
     std::unordered_map<std::uint64_t, float> scoreCache;
-    scoreCache.reserve(std::min<std::size_t>(std::size_t(inputSeqCount) * 48u, 1024ULL * 1024));
+    scoreCache.reserve(4096);
 
     constexpr unsigned kMaxBatch = 128;
     std::vector<CompactSeqWords> batchWords(kMaxBatch);
     std::vector<std::vector<std::uint16_t>> threadScratch(threadCount, std::vector<std::uint16_t>(dictSize, 0));
     std::vector<std::vector<unsigned>> threadOrder(threadCount);
     std::vector<std::vector<USorterGpuCand>> threadCandScratch(threadCount);
-    std::vector<std::vector<std::uint32_t>> threadMergedScratch(threadCount);
 
     std::vector<const byte *> queryPtrs(kMaxBatch);
     std::vector<unsigned> queryLens(kMaxBatch);
@@ -895,6 +980,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
 
     unsigned seqIndex = 0;
     while (seqIndex < inputSeqCount) {
+        scoreCache.clear(); // All keys have their query in this batch.
         if (EC.m_CentroidSeqIndexes.empty()) {
             ProgressStep(seqIndex, inputSeqCount,
                 "UCLUST %u seqs EE<%.2f, %u centroids, %u members",
@@ -922,7 +1008,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
             queryLens[j] = L;
         }
 
-#pragma omp parallel for num_threads(threadCount) schedule(static) if(count >= 8 && threadCount > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
         for (int j = 0; j < int(count); ++j) {
             const int tid = omp_get_thread_num();
             encodeDistinctWords(queryPtrs[j], queryLens[j], wordLen, dictSize, threadScratch[tid], batchWords[j]);
@@ -943,7 +1029,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
         }
         if (!countedOnGpu && baseUSIndexSize > 0) {
             batchUCpu.resize(std::size_t(count) * baseUSIndexSize);
-#pragma omp parallel for num_threads(threadCount) schedule(static) if(count >= 8 && threadCount > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
             for (int j = 0; j < int(count); ++j) {
                 cpuCountAgainstUSorter(EC.m_US, batchWords[j], baseUSIndexSize,
                     batchUCpu.data() + std::size_t(j) * baseUSIndexSize);
@@ -953,8 +1039,19 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
 
         const std::vector<unsigned> emptyAdded;
         std::vector<byte> needFallback(count, 0);
+        std::vector<std::vector<std::uint32_t>> fallbackRows(count);
+        auto baseRow = [&](unsigned j) -> const std::uint32_t * {
+            if (!baseUSIndexSize) return nullptr;
+            if (baseUPtr) return baseUPtr + std::size_t(j) * baseUSIndexSize;
+            auto &row = fallbackRows[j];
+            if (row.empty()) {
+                row.resize(baseUSIndexSize);
+                cpuCountAgainstUSorter(EC.m_US, batchWords[j], baseUSIndexSize, row.data());
+            }
+            return row.data();
+        };
         std::atomic<bool> anyFallback{false};
-#pragma omp parallel for num_threads(threadCount) schedule(static) if(count >= 8 && threadCount > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
         for (int j = 0; j < int(count); ++j) {
             const int tid = omp_get_thread_num();
             topLists[j].clear();
@@ -978,14 +1075,12 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
             }
         }
         if (anyFallback.load(std::memory_order_relaxed)) {
-            if (!baseUPtr)
-                baseUPtr = CudaUSorterEnsureHostCounts(&EC.m_US, count, baseUSIndexSize);
-#pragma omp parallel for num_threads(threadCount) schedule(static) if(count >= 8 && threadCount > 1)
+#pragma omp parallel for num_threads(team) schedule(static) if(count >= 8 && team > 1)
             for (int j = 0; j < int(count); ++j) {
                 if (!needFallback[j])
                     continue;
                 const int tid = omp_get_thread_num();
-                const std::uint32_t *uRow = baseUPtr + std::size_t(j) * baseUSIndexSize;
+                const std::uint32_t *uRow = baseRow(j);
                 initMinU[j] = rankFromCounts(EC.m_US, uRow, baseUSIndexSize,
                     UINT_MAX, threadOrder[tid], topLists[j]);
             }
@@ -996,12 +1091,26 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
         }
 
         computeIntraBatchCounts(count, queryLens.data(), wordLen, batchWords,
-            wordPostings, touchedBatchWords, threadCount, intraCounts);
+            wordPostings, touchedBatchWords, team, intraCounts);
 
         auto maybeRescaleEA = [&](unsigned idxA, unsigned idxB, float ea) -> float {
-            return EC.m_DomainPolicy.RescalePairEA(ea, seqs[idxA]->GetLength(), seqs[idxB]->GetLength());
+            return EC.m_DomainPolicy.RescalePairEA(ea, GetSeqLengthByGSI(GetSeqGSI(*seqs[idxA])),
+                GetSeqLengthByGSI(GetSeqGSI(*seqs[idxB])));
         };
 
+        auto cacheScores = [&]() {
+            if (gpuPairs.empty()) return;
+            gpuDone.clear();
+            gpuScores.clear();
+            scoreClusterTrials(seqs, gpuPairs, gpuDone, gpuScores, nullptr);
+            for (std::size_t k = 0; k < gpuDone.size(); ++k) {
+                if (!gpuDone[k]) continue;
+                const auto pair = gpuPairs[k];
+                scoreCache.emplace(packPairKey(pair.first,pair.second),
+                    maybeRescaleEA(pair.first,pair.second,gpuScores[k]));
+            }
+            gpuPairs.clear();
+        };
         gpuPairs.clear();
         if (useGpu) {
             std::unordered_map<std::uint64_t, unsigned> queuedInBatch;
@@ -1065,17 +1174,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                 }
             }
 
-            if (!gpuPairs.empty()) {
-                gpuDone.clear();
-                gpuScores.clear();
-                CudaScorePairs(seqs, gpuPairs, gpuDone, gpuScores);
-                for (std::size_t p = 0; p < gpuPairs.size(); ++p) {
-                    if (p < gpuDone.size() && gpuDone[p]) {
-                        const float ea = maybeRescaleEA(gpuPairs[p].first, gpuPairs[p].second, gpuScores[p]);
-                        scoreCache.emplace(packPairKey(gpuPairs[p].first, gpuPairs[p].second), ea);
-                    }
-                }
-            }
+            cacheScores();
         }
 
         std::vector<unsigned> addedLocalIndices;
@@ -1108,11 +1207,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                     addedLocalIndices, intraRow, UINT_MAX,
                     candBuf, curTopList, dummyMinU);
                 if (!fastOk) {
-                    if (countedOnGpu && !baseUPtr && baseUSIndexSize > 0)
-                        baseUPtr = CudaUSorterEnsureHostCounts(&EC.m_US, count, baseUSIndexSize);
-                    const std::uint32_t *uRow = baseUSIndexSize > 0
-                        ? (baseUPtr + std::size_t(j) * baseUSIndexSize)
-                        : nullptr;
+                    const std::uint32_t *uRow = baseRow(j);
                     rankFallbackWithAdded(EC.m_US, uRow, baseUSIndexSize,
                         addedLocalIndices, intraRow, UINT_MAX,
                         mergedU, orderBuf, curTopList);
@@ -1132,189 +1227,13 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                     Die("CUDA EACluster ranking mismatch at q=%u", q);
             }
 
-            const unsigned topCount = unsigned(topSeqIndexes.size());
-            float bestEA = 0.0f;
-            unsigned bestCentroidIndex = UINT_MAX;
-            unsigned bestRank = UINT_MAX;
-
-            auto consider = [&](unsigned rank, float ea) -> bool {
-                if (ea > minEA && (ea > bestEA || (ea == bestEA && rank < bestRank))) {
-                    bestEA = ea;
-                    bestRank = rank;
-                    bestCentroidIndex = EC.m_SeqIndexToCentroidIndex[topSeqIndexes[rank]];
-                    asserta(bestCentroidIndex < clusterCount);
-                }
-                return (bestEA >= minEA && (bestEA > 0.9f || bestEA - ea > 0.3f)) ||
-                    (bestEA < minEA - 0.3f && rank > 20u);
-            };
-
-            auto scoreSingleCpu = [&](unsigned rank, unsigned slot = 0) -> float {
-                const unsigned tgt = topSeqIndexes[rank];
-                if (cpuPages && slot < cpuWorkers) {
-                    const float raw = scorePairCpuOnly(*seqs[q], *seqs[tgt], cpuPages + std::size_t(slot) * cpuStride);
-                    return maybeRescaleEA(q, tgt, raw);
-                }
-                return EC.AlignSeqPair(
-                    EC.m_InputSeqs->GetLabelStr(q),
-                    EC.m_InputSeqs->GetLabelStr(tgt));
-            };
-
-            if (topCount > 0) {
-                const unsigned workers = std::min(threadCount, topCount);
-                if (workers == 1) {
-                    for (unsigned rank = 0; rank < topCount; ++rank) {
-                        const std::uint64_t key = packPairKey(q, topSeqIndexes[rank]);
-                        auto it = scoreCache.find(key);
-                        float ea;
-                        if (it != scoreCache.end()) {
-                            ea = it->second;
-                        } else {
-                            ea = scoreSingleCpu(rank, 0);
-                            scoreCache.emplace(key, ea);
-                        }
-                        if (consider(rank, ea))
-                            break;
-                    }
-                } else if (topCount == workers) {
-                    std::vector<float> scores(topCount, 0.0f);
-                    std::vector<unsigned> misses;
-                    for (unsigned rank = 0; rank < topCount; ++rank) {
-                        const auto it = scoreCache.find(packPairKey(q, topSeqIndexes[rank]));
-                        if (it != scoreCache.end())
-                            scores[rank] = it->second;
-                        else
-                            misses.push_back(rank);
-                    }
-                    if (!misses.empty()) {
-                        const unsigned gpuMinMiss = (cpuPages && cpuWorkers >= 8) ? 24u : 8u;
-                        if (misses.size() >= gpuMinMiss) {
-                            std::vector<std::pair<unsigned, unsigned>> missPairs;
-                            missPairs.reserve(misses.size());
-                            for (unsigned rank : misses)
-                                missPairs.emplace_back(q, topSeqIndexes[rank]);
-                            std::vector<byte> mDone;
-                            std::vector<float> mScores;
-                            CudaScorePairs(seqs, missPairs, mDone, mScores);
-                            std::vector<unsigned> remMisses;
-                            for (std::size_t m = 0; m < misses.size(); ++m) {
-                                if (m < mDone.size() && mDone[m]) {
-                                    const unsigned tgt = topSeqIndexes[misses[m]];
-                                    const float ea = maybeRescaleEA(q, tgt, mScores[m]);
-                                    scores[misses[m]] = ea;
-                                    scoreCache.emplace(packPairKey(q, tgt), ea);
-                                } else {
-                                    remMisses.push_back(misses[m]);
-                                }
-                            }
-                            misses.swap(remMisses);
-                        }
-                        if (!misses.empty()) {
-                            const unsigned parTeam = cpuPages && cpuWorkers >= 2 ? std::min<unsigned>(cpuWorkers, unsigned(misses.size())) : 1u;
-#pragma omp parallel for num_threads(parTeam) if(parTeam > 1) schedule(static)
-                            for (int m = 0; m < int(misses.size()); ++m)
-                                scores[misses[m]] = scoreSingleCpu(misses[m], parTeam > 1 ? unsigned(omp_get_thread_num()) : 0u);
-                            for (unsigned rank : misses)
-                                scoreCache.emplace(packPairKey(q, topSeqIndexes[rank]), scores[rank]);
-                        }
-                    }
-                    for (unsigned rank = 0; rank < topCount; ++rank)
-                        consider(rank, scores[rank]);
-                } else {
-                    const unsigned L = queryLens[j];
-                    auto targetLength = [&](unsigned rank) {
-                        return EC.m_InputSeqs->GetSequence(topSeqIndexes[rank])->GetLength();
-                    };
-                    std::priority_queue<EACompletion> pending;
-                    std::vector<EACompletion> toScore;
-                    toScore.reserve(workers);
-                    std::vector<float> workerScores(workers, 0.0f);
-                    std::vector<byte> ready(workers, 0);
-
-                    auto startTrial = [&](const EACompletion &c) {
-                        pending.push(c);
-                        toScore.push_back(c);
-                        ready[c.Worker] = 0;
-                    };
-
-                    const unsigned base = topCount / workers;
-                    const unsigned extra = topCount % workers;
-                    unsigned first = 0;
-                    for (unsigned w = 0; w < workers; ++w) {
-                        const unsigned end = first + base + (w < extra);
-                        const unsigned ly = targetLength(first);
-                        const std::uint64_t offset = std::uint64_t(w) * std::min(L, ly) / std::max(1u, std::max(L, ly));
-                        startTrial({2ULL * std::uint64_t(ly) + offset, first, end, w});
-                        first = end;
-                    }
-
-                    bool stop = false;
-                    std::vector<unsigned> missIdx;
-                    while (!pending.empty()) {
-                        const EACompletion c = pending.top();
-                        pending.pop();
-                        if (!ready[c.Worker]) {
-                            missIdx.clear();
-                            for (unsigned i = 0; i < toScore.size(); ++i) {
-                                const auto &tr = toScore[i];
-                                const auto it = scoreCache.find(packPairKey(q, topSeqIndexes[tr.Rank]));
-                                if (it != scoreCache.end()) {
-                                    workerScores[tr.Worker] = it->second;
-                                    ready[tr.Worker] = 1;
-                                } else {
-                                    missIdx.push_back(i);
-                                }
-                            }
-                            if (!missIdx.empty()) {
-                                const unsigned gpuMinMiss = (cpuPages && cpuWorkers >= 8) ? 24u : 8u;
-                                if (missIdx.size() >= gpuMinMiss) {
-                                    std::vector<std::pair<unsigned, unsigned>> missPairs;
-                                    missPairs.reserve(missIdx.size());
-                                    for (unsigned idx : missIdx)
-                                        missPairs.emplace_back(q, topSeqIndexes[toScore[idx].Rank]);
-                                    std::vector<byte> mDone;
-                                    std::vector<float> mScores;
-                                    CudaScorePairs(seqs, missPairs, mDone, mScores);
-                                    std::vector<unsigned> remIdx;
-                                    for (std::size_t m = 0; m < missIdx.size(); ++m) {
-                                        const auto &tr = toScore[missIdx[m]];
-                                        if (m < mDone.size() && mDone[m]) {
-                                            const unsigned tgt = topSeqIndexes[tr.Rank];
-                                            const float ea = maybeRescaleEA(q, tgt, mScores[m]);
-                                            workerScores[tr.Worker] = ea;
-                                            ready[tr.Worker] = 1;
-                                            scoreCache.emplace(packPairKey(q, tgt), ea);
-                                        } else {
-                                            remIdx.push_back(missIdx[m]);
-                                        }
-                                    }
-                                    missIdx.swap(remIdx);
-                                }
-                                if (!missIdx.empty()) {
-                                    const int nMiss = int(missIdx.size());
-                                    const unsigned parTeam = cpuPages && cpuWorkers >= 2 ? std::min<unsigned>(cpuWorkers, unsigned(nMiss)) : 1u;
-#pragma omp parallel for num_threads(parTeam) if(parTeam > 1) schedule(static)
-                                    for (int m = 0; m < nMiss; ++m) {
-                                        const EACompletion &tr = toScore[missIdx[m]];
-                                        workerScores[tr.Worker] = scoreSingleCpu(tr.Rank, parTeam > 1 ? unsigned(omp_get_thread_num()) : 0u);
-                                        ready[tr.Worker] = 1;
-                                    }
-                                    for (unsigned idx : missIdx) {
-                                        const auto &tr = toScore[idx];
-                                        scoreCache.emplace(packPairKey(q, topSeqIndexes[tr.Rank]), workerScores[tr.Worker]);
-                                    }
-                                }
-                            }
-                            toScore.clear();
-                        }
-                        if (consider(c.Rank, workerScores[c.Worker]))
-                            stop = true;
-                        const unsigned next = c.Rank + 1u;
-                        if (!stop && next < c.End)
-                            startTrial({c.Work + 2ULL * std::uint64_t(targetLength(next)), next, c.End, c.Worker});
-                    }
-                }
+            std::unordered_map<unsigned, float> scores;
+            for (unsigned target : topSeqIndexes) {
+                const auto it = scoreCache.find(packPairKey(q, target));
+                if (it != scoreCache.end()) scores.emplace(target,it->second);
             }
-
+            float bestEA = 0;
+            const unsigned bestCentroidIndex = EC.BestRankedCentroid(q, minEA, bestEA, topSeqIndexes, &scores);
             EC.m_SeqIndexToCentroidIndex[q] = bestCentroidIndex;
             if (bestCentroidIndex == UINT_MAX) {
                 const unsigned clusterIndex = clusterCount++;
@@ -1323,8 +1242,18 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
                 EC.m_CentroidIndexToSeqIndexes.push_back({q});
                 const unsigned beforeUS = unsigned(EC.m_US.m_IndexSeqIndexes.size());
                 EC.m_US.AddSeq(queryPtrs[j], queryLens[j], q);
-                if (EC.m_US.m_IndexSeqIndexes.size() > beforeUS)
+                if (EC.m_US.m_IndexSeqIndexes.size() > beforeUS) {
                     addedLocalIndices.push_back(j);
+                    if (useGpu && count-j > 8) {
+                        for (unsigned future = j+1; future < count; ++future) {
+                            const unsigned hits = intraCounts[std::size_t(future)*count+j];
+                            if (hits >= initMinU[future] &&
+                                !scoreCache.count(packPairKey(batchStart+future,q)))
+                                gpuPairs.emplace_back(batchStart+future,q);
+                        }
+                        cacheScores();
+                    }
+                }
             } else {
                 ++memberCount;
                 asserta(bestCentroidIndex < EC.m_CentroidIndexToSeqIndexes.size());
@@ -1338,4 +1267,53 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
 
     EC.MakeClusterMFAs();
     return true;
+}
+
+void CudaPrefetchShard(const MultiSequence &input, const std::vector<unsigned> &queries,
+    const std::vector<std::vector<unsigned>> &targets, const std::vector<float> &minEA,
+    bool batchHmm, std::vector<std::vector<CudaShardTrial>> &out)
+{
+    out.clear();
+    out.resize(queries.size());
+    std::vector<BatchHmmTask> tasks;
+    std::vector<CudaShardTrial *> slots;
+    const float lowest = *std::min_element(minEA.begin(), minEA.end());
+    auto add = [&](size_t q, unsigned rank) {
+        slots.push_back(&out[q][rank]);
+        tasks.push_back({input.GetSequence(queries[q]), input.GetSequence(targets[q][rank]), tasks.size()});
+    };
+    auto score = [&](bool fused) {
+        std::vector<CudaClusterResult> results;
+        CudaClusterScores(tasks.data(), tasks.size(), fused, false, !fused, results, lowest, true);
+        for (size_t k = 0; k < results.size(); ++k) {
+            if (!results[k].done) continue;
+            auto &t = *slots[k];
+            if (fused) t.batch = results[k].ea;
+            else {
+                t.scalar = results[k].ea;
+                t.path.swap(results[k].path);
+            }
+        }
+        slots.clear();
+        tasks.clear();
+    };
+    for (size_t j = 0; j < queries.size(); ++j) {
+        out[j].resize(targets[j].size());
+        for (size_t r = 0; r < targets[j].size(); ++r)
+            out[j][r].target = targets[j][r];
+        if (!targets[j].empty()) add(j, 0);
+    }
+    score(false);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const bool fused = pass == 0;
+        for (size_t j = 0; j < queries.size(); ++j) {
+            if (out[j].empty() || out[j][0].scalar >= minEA[j]) continue;
+            const bool screen = batchHmm && targets[j].size() >= 4;
+            for (unsigned r = 1; r < out[j].size(); ++r) {
+                if (fused ? screen : (!screen || out[j][r].batch >= minEA[j]))
+                    add(j,r);
+            }
+        }
+        score(fused);
+    }
 }

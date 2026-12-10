@@ -66,6 +66,7 @@ bool HasCudaContextWarmup();
 bool PollCudaContextWarmupOk();
 void WaitCudaContextWarmup();
 
+bool CudaHostClusterWorker();
 bool CudaProfileEnabled();
 bool CudaDeviceEligible();
 bool CudaForceGpuKernels();
@@ -112,6 +113,12 @@ struct DeviceBuffer {
     DeviceBuffer(const DeviceBuffer &) = delete;
     DeviceBuffer &operator=(const DeviceBuffer &) = delete;
     ~DeviceBuffer() { if (ptr) safeCudaFree(ptr); }
+
+    void swap(DeviceBuffer &other)
+    {
+        std::swap(ptr, other.ptr);
+        std::swap(capacity, other.capacity);
+    }
 
     void clear()
     {

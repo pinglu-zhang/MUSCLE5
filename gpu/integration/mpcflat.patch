@@ -1,48 +1,47 @@
 --- src/mpcflat.cpp
 +++ integration/mpcflat.cpp
-@@ -3,6 +3,8 @@
- #include "mpcflat.h"
+@@ -4,6 +4,8 @@
  #include "tree.h"
  #include "locallock.h"
-+#include "dispatch.h"
-+#include "cuda_pprog.h"
  #include "hmmrolling.h"
++#include "dispatch.h"
++#include "cuda_small_clusters.h"
  
  void MPCFlat::Clear()
-@@ -31,2 +33,7 @@
+ 	{
+@@ -29,6 +31,7 @@
+ 	m_JoinIndexes1.clear();
+ 	m_JoinIndexes2.clear();
  	m_Weights.clear();
-+	if (g_UseCudaBackend)
-+		{
-+		CudaReleaseBuildPost(this);
-+		CudaNotePreparedRowPosts(this, false);
-+		}
++	if (g_UseCudaBackend && !omp_in_parallel()) CudaReleaseBuildPost(this);
  	FreeSparsePosts();
-@@ -186,6 +193,8 @@
+ 	m_ptrSparsePosts = &m_SparsePosts1;
+ 	m_ptrUpdatedSparsePosts = &m_SparsePosts2;
+@@ -186,6 +189,8 @@
  	if (SeqCount < 3)
  		return;
  
-+	if (g_UseCudaBackend && CudaProfileEnabled() && CudaDirectConsistency(*this))
-+		return;
++	if (g_UseCudaBackend && (g_CudaClusterPosts ? CudaTakeClusterConsistency(*this) :
++	  CudaProfileEnabled() && CudaDirectConsistency(*this))) return;
  	for (uint Iter = 0; Iter < m_ConsistencyIterCount; ++Iter)
  		ConsIter(Iter);
  	}
-@@ -257,1 +266,4 @@
--#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
+@@ -254,9 +259,18 @@
+ 	vector<ClusteringHmmScratch> WorkerScratch(Mega::m_Loaded ? 0 : ThreadCount);
+ #endif
+ 	uint PairCounter = 0;
 +	vector<byte> gpuDone;
-+	if (g_UseCudaBackend && DispatchCudaMpc(*this, gpuDone, PairCounter))
++	if (g_UseCudaBackend && g_CudaClusterPosts)
++		{
++		CudaTakeClusterPosts(*this,gpuDone,PairCounter);
++		if (PairCounter == PairCount) return;
++		}
++	else if (g_UseCudaBackend && ShowProgress && DispatchCudaMpc(*this,gpuDone,PairCounter))
 +		return;
-+#pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
-@@ -260,1 +272,3 @@
--		if (ShowProgress)
-+		if (!gpuDone.empty() && gpuDone[PairIndex])
-+			continue;
-+		if (ShowProgress)
-@@ -386,6 +400,8 @@
- 
- 	Consistency();
- 	CalcJoinOrder();
-+	if (g_UseCudaBackend && CudaProfileEnabled() && SeqCount <= 1024 && !CudaHasPreparedRowPosts(this))
-+		CudaNotePreparedRowPosts(this, PrepareRefinementPosts());
- 	ProgressiveAlign();
- 	Refine();
- 	asserta(m_MSA != 0);
+ #pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
+ 	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
+ 		{
++		if (!gpuDone.empty() && gpuDone[PairIndex]) continue;
+ 		if (ShowProgress)
+ 			{
+ 			Lock();

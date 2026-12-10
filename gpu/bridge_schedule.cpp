@@ -47,7 +47,11 @@ bool BuildCudaBridgeSchedule(MPCFlat &m,unsigned iter,CudaBridgeSchedule &out)
 		if (plan.Weight[ends.second]) need[ends.first]+=used;
 		if (plan.Weight[ends.first]) need[ends.second]+=used;
 		bytes+=2*used;
-		if (a.m_LY>a.m_LX) extra+=uint64(a.m_LY-a.m_LX)*sizeof(uint);
+		// The second pass targets the original active bank. A retained CSR
+		// has the same initial logical row capacity as FromPost on the host.
+		const auto *dst = iter ? &a : (*m.m_ptrUpdatedSparsePosts)[k];
+		const uint capacity = max(a.m_LX, dst ? dst->m_MaxLX : 0u);
+		if (a.m_LY > capacity) extra += uint64(a.m_LY-capacity)*sizeof(uint);
 		}
 	if (extra>min(uint64(64u<<20),max(uint64(16u<<20),bytes/50))) return false;
 	unsigned keys=0,maxKeys=0;

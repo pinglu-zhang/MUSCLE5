@@ -63,6 +63,9 @@ bool launchBuildPostAccumulate(
     const float *transProbs,
     float *post);
 
+void launchBuildPostLeaf(unsigned lx, unsigned ly, const std::uint32_t *rows,
+    const std::uint16_t *cols, const float *probs, float *post);
+
 bool launchBuildPostAccumulateFull(
     unsigned seqCount,
     unsigned cols1, unsigned cols2,

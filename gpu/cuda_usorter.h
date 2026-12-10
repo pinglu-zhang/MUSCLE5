@@ -5,7 +5,7 @@
 
 class USorter;
 
-constexpr unsigned kMaxUSorterGpuCands = 512;
+constexpr unsigned kMaxUSorterGpuCands = 64;
 
 struct USorterGpuCand {
     std::uint32_t count;
@@ -47,7 +47,7 @@ void launchUSorterExtractCandidates(
 } // namespace gpu_pairs
 
 bool CudaUSorterActive();
-void CudaUSorterSetBypass(bool bypass);
+bool CudaUSorterSetBypass(bool bypass);
 void CudaUSorterReset(const USorter *us);
 void CudaUSorterReleaseAll();
 void CudaUSorterAddSeq(const USorter *us, const unsigned char *seq, unsigned len, unsigned seqIndex);

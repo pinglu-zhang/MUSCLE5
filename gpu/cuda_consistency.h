@@ -1,14 +1,7 @@
 #pragma once
+#include <cstddef>
 namespace gpu_pairs {
 struct Link {unsigned x,y;};
-struct BatchLink {
-    unsigned denseRowOffset;
-    unsigned denseSymOffset;
-    unsigned lx;
-    unsigned ly;
-    unsigned globalY;
-    float invN;
-};
 struct Neighbor {unsigned residue,edge;};
 struct Entry;
 struct CsrPair {unsigned x,y,nx,row,entries,first,ny;};
@@ -35,10 +28,13 @@ unsigned activeTermStarts(const unsigned *offsets, unsigned *starts, unsigned n,
     unsigned residues, const unsigned *active, unsigned activeCount);
 void scatterCsrRows(Graph, const CsrPair *, unsigned count, const unsigned *rows,
     const Entry *, const unsigned *offsets, float *prob);
-void groupTerms(Graph,const float *,const unsigned *termStarts);
-void updateTile(Graph,const float *,float *,unsigned row0,unsigned rows,unsigned edge0,unsigned edges);
+void groupTerms(Graph,const float *,const unsigned *termStarts,const unsigned *bySequence);
+void updateTile(Graph,const float *,float *,unsigned row0,unsigned rows,unsigned edge0,unsigned edges,
+    const unsigned *bySequence);
 void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsigned *offsets,
     const float *prob,float *updated,float *dense,unsigned residues,unsigned edges,float invN);
-void runBatchedDirectIteration(const BatchLink *links,const Neighbor *neighbors,
-    const unsigned *offsets,const float *prob,float *updated,float *dense,unsigned edges);
+void runClusterIteration(Graph graph, const float *invSize, const float *prob, float *updated,
+    unsigned edges);
+void replaceCsrProbabilities(const CsrPair *pairs, unsigned count, const unsigned *rows,
+    Entry *entries, const float *prob);
 }

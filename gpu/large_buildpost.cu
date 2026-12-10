@@ -412,6 +412,27 @@ bool launchBuildPostAccumulate(
     return true;
 }
 
+// A leaf-to-leaf join uses one final CSR directly. The row's sparse
+// coordinates are unique, including in the retained transposed bank.
+__global__ void expandLeaf(unsigned ly, const std::uint32_t *rows,
+    const std::uint16_t *cols, const float *probs, float *post)
+{
+    const unsigned x = blockIdx.x;
+    float *row = post + size_t(x)*ly;
+    for (unsigned j = threadIdx.x; j < ly; j += blockDim.x)
+        row[j] = 0.f;
+    __syncthreads();
+    for (unsigned k = rows[x] + threadIdx.x; k < rows[x+1]; k += blockDim.x)
+        row[cols[k]] = probs[k];
+}
+
+void launchBuildPostLeaf(unsigned lx, unsigned ly, const std::uint32_t *rows,
+    const std::uint16_t *cols, const float *probs, float *post)
+{
+    expandLeaf<<<lx,128>>>(ly,rows,cols,probs,post);
+    checkBpCuda(cudaGetLastError());
+}
+
 bool launchBuildPostAccumulateFull(
     unsigned seqCount,
     unsigned cols1, unsigned cols2,

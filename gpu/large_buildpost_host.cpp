@@ -15,6 +15,7 @@ struct CachedBuildPost {
     unsigned seqCount = 0;
     unsigned maxSeqLen = 0;
     bool hostMaterialized = true;
+    bool prepareHostTranspose = false;
     bool hasFullTranspose = false;
     std::uint64_t totalEntries = 0;
     std::uint64_t totalRows = 0;
@@ -52,7 +53,7 @@ struct CachedBuildPost {
     DeviceBuffer<std::uint16_t> transCols;
     DeviceBuffer<float> transProbs;
 
-    void clear()
+    void reset()
     {
         owner = nullptr;
         declinedOwner = nullptr;
@@ -62,20 +63,21 @@ struct CachedBuildPost {
         seqCount = 0;
         maxSeqLen = 0;
         hostMaterialized = true;
+        prepareHostTranspose = false;
         hasFullTranspose = false;
         totalEntries = 0;
         totalRows = 0;
         totalTransRows = 0;
         pairValBaseHost.clear();
-        pairValBaseHost.shrink_to_fit();
         pairRowBaseHost.clear();
-        pairRowBaseHost.shrink_to_fit();
         pairTransRowBaseHost.clear();
-        pairTransRowBaseHost.shrink_to_fit();
         pairNnzHost.clear();
-        pairNnzHost.shrink_to_fit();
         seqLenHost.clear();
-        seqLenHost.shrink_to_fit();
+    }
+
+    void clear()
+    {
+        reset();
         residentProbs.clear();
         residentCols.clear();
         residentRowOffsets.clear();
@@ -117,6 +119,27 @@ CachedBuildPost &buildPostCache()
 {
     static CachedBuildPost cache;
     return cache;
+}
+
+bool buildLeafPost(const MPCFlat &model, CachedBuildPost &cache,
+    const MultiSequence &left, const MultiSequence &right)
+{
+    if (left.GetSeqCount() != 1 || right.GetSeqCount() != 1)
+        return false;
+    const unsigned u = model.GetMyInputSeqIndex(left.GetLabelStr(0));
+    const unsigned v = model.GetMyInputSeqIndex(right.GetLabelStr(0));
+    const unsigned lx = left.GetColCount(), ly = right.GetColCount();
+    if (lx != cache.seqLenHost[u] || ly != cache.seqLenHost[v] || (u > v && !cache.hasFullTranspose))
+        return false;
+    const unsigned pair = model.GetPairIndex(std::min(u,v), std::max(u,v));
+    const auto first = cache.pairValBaseHost[pair];
+    if (u < v)
+        launchBuildPostLeaf(lx, ly, cache.residentRowOffsets.ptr + cache.pairRowBaseHost[pair],
+            cache.residentCols.ptr + first, cache.residentProbs.ptr + first, cache.post.ptr);
+    else
+        launchBuildPostLeaf(lx, ly, cache.fullTransRowOffsets.ptr + cache.pairTransRowBaseHost[pair],
+            cache.fullTransCols.ptr + first, cache.fullTransProbs.ptr + first, cache.post.ptr);
+    return true;
 }
 
 void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
@@ -199,7 +222,7 @@ bool ensureBuildPostCache(MPCFlat &m)
     cache.clear();
     const unsigned n = m.GetSeqCount();
     const unsigned numPairs = unsigned(m.m_Pairs.size());
-    const bool forced = getenv("MUSCLE_CUDA_FORCE_BUILDPOST") != nullptr;
+    const bool forced = CudaForceGpuKernels();
     if ((n <= 1024 && !forced) || n < 24 || !numPairs || !m.m_ptrSparsePosts || m.m_ptrSparsePosts->size() < numPairs) {
         cache.declinedOwner = &m;
         cache.activeBank = m.m_ptrSparsePosts;
@@ -359,7 +382,7 @@ bool CudaPopulateBuildPostFromRetained(
     const std::vector<unsigned> &edgeBase)
 {
     auto &cache = buildPostCache();
-    cache.clear();
+    cache.reset();
 
     const unsigned n = m.GetSeqCount();
     const unsigned numPairs = unsigned(m.m_Pairs.size());
@@ -449,8 +472,26 @@ const float *CudaGetCachedBuildPostDevicePtr()
     return buildPostCache().post.ptr;
 }
 
+bool CudaResidentRefinementPosts(MPCFlat &m, bool &prepared)
+{
+    if (CudaHostClusterWorker()) return false;
+    auto &cache = buildPostCache();
+    if (!cache.matches(m) || cache.hostMaterialized)
+        return false;
+    // A retained bank has completed both consistency passes. Each spare
+    // already has capacity for all entries and both row orientations.
+    const unsigned n = m.GetSeqCount();
+    prepared = m.m_RefineIterCount >= 8 &&
+        (m.m_AllowFastConvergence ? n >= 8 :
+            n >= 32 && GetRequestedThreadCount() >= 2 && cache.totalEntries >= 500000) &&
+        std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; });
+    cache.prepareHostTranspose = prepared;
+    return true;
+}
+
 void CudaEnsureHostSparsePosts(MPCFlat &m)
 {
+    if (CudaHostClusterWorker()) return;
     auto &cache = buildPostCache();
     if (cache.owner != &m || cache.hostMaterialized)
         return;
@@ -463,7 +504,6 @@ void CudaEnsureHostSparsePosts(MPCFlat &m)
     cache.residentCols.download(hCols.data(), cache.totalEntries);
     cache.residentProbs.download(hProbs.data(), cache.totalEntries);
 
-    const bool needSpare = CudaHasPreparedRowPosts(&m);
     for (unsigned p = 0; p < numPairs; ++p) {
         const auto ends = m.GetPair(p);
         const unsigned lx = cache.seqLenHost[ends.first];
@@ -484,12 +524,13 @@ void CudaEnsureHostSparsePosts(MPCFlat &m)
             mx.SetCol_Offset(k, srcC[k]);
             mx.SetProb_Offset(k, srcP[k]);
         }
-        if (needSpare) {
-            MySparseMx &sp = m.GetUpdatedSparsePost(p);
-            ReserveSparseRows(sp, std::max(lx, ly));
-            sp.AllocVec(cnt);
+        // Both blocked consistency passes reserve the transpose dimensions.
+        // PrepareRefinementPosts uses these capacities in its convergence predicate.
+        MySparseMx &sp = m.GetUpdatedSparsePost(p);
+        ReserveSparseRows(sp, std::max(lx, ly));
+        sp.AllocVec(cnt);
+        if (cache.prepareHostTranspose)
             TransposeSparsePost(mx, sp);
-        }
     }
 
     cache.firstMx = (*m.m_ptrSparsePosts)[0];
@@ -499,9 +540,13 @@ void CudaEnsureHostSparsePosts(MPCFlat &m)
 
 void CudaReleaseBuildPost(const MPCFlat *model)
 {
+    if (CudaHostClusterWorker()) return;
     auto &cache = buildPostCache();
-    if (!model || cache.owner == model || cache.declinedOwner == model)
-        cache.clear();
+    if (!model || cache.totalEntries > 32000000) {
+        if (!model || cache.owner == model || cache.declinedOwner == model) cache.clear();
+    } else if (cache.owner == model || cache.declinedOwner == model) {
+        cache.reset();
+    }
 }
 
 bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &msa2, float *post)
@@ -513,7 +558,7 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
     const unsigned n = m.GetSeqCount();
     const unsigned n1 = msa1.GetSeqCount(), n2 = msa2.GetSeqCount();
     const unsigned cols1 = msa1.GetColCount(), cols2 = msa2.GetColCount();
-    if (n <= 192 || !cols1 || !cols2 || std::uint64_t(cols1) * cols2 > UINT_MAX)
+    if (!cols1 || !cols2 || std::uint64_t(cols1) * cols2 > UINT_MAX)
         return false;
     if (m.m_Weights.size() == n) {
         for (float w : m.m_Weights)
@@ -538,70 +583,49 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
     ++CudaStats().buildPostCandidates;
     const unsigned stridePos2 = cache.maxSeqLen;
     const unsigned threads = std::max(1u, GetRequestedThreadCount());
+    const unsigned threads1 = std::min<std::uint64_t>(threads, 1 + std::uint64_t(n1)*cols1 / 65536);
+    const unsigned threads2 = std::min<std::uint64_t>(threads, 1 + std::uint64_t(n2)*cols2 / 65536);
 
     try {
         const std::size_t postCells = std::size_t(cols1) * cols2;
         cache.post.reserve(postCells);
 
-        if (cache.hasFullTranspose) {
-            const std::size_t offSmi1 = 0;
-            const std::size_t offSmi2 = offSmi1 + std::size_t(n1) * sizeof(unsigned);
-            const std::size_t offPos2 = offSmi2 + std::size_t(n2) * sizeof(unsigned);
-            const std::size_t offCol1 = offPos2 + std::size_t(n2) * stridePos2 * sizeof(std::uint32_t);
-            const std::size_t totalPackBytes = offCol1 + std::size_t(cols1) * n1 * sizeof(std::int16_t);
-
-            cache.h_joinPack.reserve(std::max<std::size_t>(64, totalPackBytes));
-            byte *hBase = cache.h_joinPack.ptr;
-            unsigned *smi1 = reinterpret_cast<unsigned *>(hBase + offSmi1);
-            unsigned *smi2 = reinterpret_cast<unsigned *>(hBase + offSmi2);
-            std::uint32_t *hostPos2 = reinterpret_cast<std::uint32_t *>(hBase + offPos2);
-            std::int16_t *hostCol1ToPos1 = reinterpret_cast<std::int16_t *>(hBase + offCol1);
-
-            for (unsigned s1 = 0; s1 < n1; ++s1)
-                smi1[s1] = m.GetMyInputSeqIndex(msa1.GetSequence(s1)->m_Label);
-            for (unsigned s2 = 0; s2 < n2; ++s2)
-                smi2[s2] = m.GetMyInputSeqIndex(msa2.GetSequence(s2)->m_Label);
-
-#pragma omp parallel for num_threads(threads) schedule(static) if(n2 >= 32 && threads > 1)
-            for (int s2 = 0; s2 < int(n2); ++s2) {
-                const char *chars = msa2.GetSequence(s2)->GetCharPtr();
-                std::uint32_t *dst = hostPos2 + std::size_t(s2) * stridePos2;
-                unsigned pos = 0;
-                for (unsigned c = 0; c < cols2; ++c) {
-                    if (chars[c] != '-')
-                        dst[pos++] = c;
-                }
-                asserta(pos == cache.seqLenHost[smi2[s2]]);
+        const bool leaf = buildLeafPost(m, cache, msa1, msa2);
+        if (!leaf && cache.hasFullTranspose) {
+            const unsigned words1 = (cols1+31)/32, words2 = (cols2+31)/32;
+            const size_t leftWords = size_t(n1)*words1;
+            const size_t bytes = (n1+n2+leftWords+size_t(n2)*words2)*sizeof(unsigned);
+            cache.h_joinPack.reserve(bytes);
+            auto *smi1 = reinterpret_cast<unsigned *>(cache.h_joinPack.ptr);
+            unsigned *smi2 = smi1+n1;
+            unsigned *masks = smi2+n2;
+            for (unsigned i = 0; i < n1; ++i) {
+                const Sequence &seq = *msa1.GetSequence(i);
+                smi1[i] = m.GetMyInputSeqIndex(seq.m_Label);
+                const unsigned len = packProfileRow(seq.GetCharPtr(),cols1,masks+size_t(i)*words1);
+                asserta(len==cache.seqLenHost[smi1[i]]);
             }
-
-            std::memset(hostCol1ToPos1, 0xff, std::size_t(cols1) * n1 * sizeof(std::int16_t));
-#pragma omp parallel for num_threads(threads) schedule(static) if(n1 >= 32 && threads > 1)
-            for (int s1 = 0; s1 < int(n1); ++s1) {
-                const char *chars = msa1.GetSequence(s1)->GetCharPtr();
-                unsigned pos = 0;
-                for (unsigned c = 0; c < cols1; ++c) {
-                    if (chars[c] != '-')
-                        hostCol1ToPos1[std::size_t(c) * n1 + s1] = std::int16_t(pos++);
-                }
-                asserta(pos == cache.seqLenHost[smi1[s1]]);
+            for (unsigned i = 0; i < n2; ++i) {
+                const Sequence &seq = *msa2.GetSequence(i);
+                smi2[i] = m.GetMyInputSeqIndex(seq.m_Label);
+                const unsigned len = packProfileRow(seq.GetCharPtr(),cols2,masks+leftWords+size_t(i)*words2);
+                asserta(len==cache.seqLenHost[smi2[i]]);
             }
-
-            cache.d_joinPack.upload(hBase, totalPackBytes);
-            byte *dBase = cache.d_joinPack.ptr;
-
+            cache.d_joinPack.upload(cache.h_joinPack.ptr,bytes);
+            const auto *ids = reinterpret_cast<const unsigned *>(cache.d_joinPack.ptr);
+            cache.col1ToPos1.reserve(size_t(cols1)*n1);
+            cache.posToCol2.reserve(size_t(stridePos2)*n2);
+            launchProfileMaps(ids+n1+n2,n1,n2,cols1,cols2,stridePos2,cache.col1ToPos1.ptr,cache.posToCol2.ptr);
             if (!launchBuildPostAccumulateFull(
-                    n, cols1, cols2, n1, n2, stridePos2,
-                    reinterpret_cast<const unsigned *>(dBase + offSmi1),
-                    reinterpret_cast<const unsigned *>(dBase + offSmi2),
-                    reinterpret_cast<const std::int16_t *>(dBase + offCol1),
-                    reinterpret_cast<const std::uint32_t *>(dBase + offPos2),
+                    n,cols1,cols2,n1,n2,stridePos2,ids,ids+n1,
+                    cache.col1ToPos1.ptr, cache.posToCol2.ptr,
                     cache.d_pairValBase.ptr, cache.d_pairRowBase.ptr, cache.d_pairTransRowBase.ptr,
                     cache.residentRowOffsets.ptr, cache.residentCols.ptr, cache.residentProbs.ptr,
                     cache.fullTransRowOffsets.ptr, cache.fullTransCols.ptr, cache.fullTransProbs.ptr,
                     cache.post.ptr)) {
                 return false;
             }
-        } else {
+        } else if (!leaf) {
             std::vector<unsigned> smi1(n1), smi2(n2);
             for (unsigned s1 = 0; s1 < n1; ++s1)
                 smi1[s1] = m.GetMyInputSeqIndex(msa1.GetSequence(s1)->m_Label);
@@ -609,7 +633,7 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
                 smi2[s2] = m.GetMyInputSeqIndex(msa2.GetSequence(s2)->m_Label);
 
             std::vector<std::uint32_t> hostPos2(std::size_t(n2) * stridePos2, 0);
-#pragma omp parallel for num_threads(threads) schedule(static) if(n2 >= 128 && threads > 1)
+#pragma omp parallel for num_threads(threads2) schedule(static) if(threads2 > 1)
             for (int s2 = 0; s2 < int(n2); ++s2) {
                 const char *chars = msa2.GetSequence(s2)->GetCharPtr();
                 std::uint32_t *dst = hostPos2.data() + std::size_t(s2) * stridePos2;
@@ -622,7 +646,7 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
             }
 
             std::vector<std::int16_t> hostCol1ToPos1(std::size_t(cols1) * n1, -1);
-#pragma omp parallel for num_threads(threads) schedule(static) if(n1 >= 128 && threads > 1)
+#pragma omp parallel for num_threads(threads1) schedule(static) if(threads1 > 1)
             for (int s1 = 0; s1 < int(n1); ++s1) {
                 const char *chars = msa1.GetSequence(s1)->GetCharPtr();
                 unsigned pos = 0;

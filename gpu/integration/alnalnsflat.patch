@@ -1,23 +1,26 @@
 --- src/alnalnsflat.cpp
 +++ integration/alnalnsflat.cpp
-@@ -3,1 +3,3 @@
--#include "alnrowavx2.h"
+@@ -1,6 +1,8 @@
+ #include "muscle.h"
+ #include "mpcflat.h"
+ #include "alnrowavx2.h"
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
-+#include "alnrowavx2.h"
-@@ -137,1 +139,1 @@
--	if (!UseRowPosts && !OldPath && cells > 256u*256u)
-+	if (!g_UseCudaBackend && !UseRowPosts && !OldPath && cells > 256u*256u)
-@@ -180,1 +182,3 @@
+ 
+ float CalcAlnFlat(const float *Post, uint LX, uint LY,
+   float *DPRows, char *TB, string &Path);
+@@ -177,7 +179,13 @@
+ 	if (SIZE(M.m_Weights) != SeqCount)
+ 		M.m_Weights.assign(SeqCount,1.0f);
+ 	string Path;
 -	float Score = AlignPost(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Path);
-+	float Score = 0;
-+	if (!(g_UseCudaBackend && CudaBuildAndAlignAlns(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Score,Path)))
-+		Score = AlignPost(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Path);
-@@ -184,1 +188,6 @@
--	for (uint SeqIndex1 = 0; SeqIndex1 < SeqCount1; ++SeqIndex1)
-+	if (g_UseCudaBackend && SeqCount1 + SeqCount2 >= 2)
++	float Score;
++	if (!(g_UseCudaBackend && CudaProfileEnabled() &&
++	  CudaBuildAndAlignAlns(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Score,Path)))
 +		{
-+		CudaAlignMSAsByPathFast(MSA1,MSA2,Path,*result);
-+		return result;
++		if (g_UseCudaBackend && !omp_in_parallel()) CudaEnsureHostSparsePosts(M);
++		Score = AlignPost(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Path);
 +		}
-+	for (uint SeqIndex1 = 0; SeqIndex1 < SeqCount1; ++SeqIndex1)
+ 	if (ptrScore) *ptrScore = Score;
+ 
+ 	MultiSequence *result = new MultiSequence();

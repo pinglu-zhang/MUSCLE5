@@ -1,5 +1,6 @@
 #include "cuda_hmm_shared.h"
 #include "large_consistency.h"
+#include "sparseposttranspose.h"
 
 namespace {
 using namespace gpu_pairs;
@@ -497,7 +498,7 @@ bool CudaLargeConsistency(MPCFlat &m)
             const auto &a = m.GetSparsePost(p);
             auto &dst = m.GetUpdatedSparsePost(p);
             const unsigned lx = a.m_LX, cnt = a.m_Offsets[lx];
-            dst.AllocLX(lx);
+            ReserveSparseRows(dst, std::max(lx, a.m_LY));
             dst.AllocVec(cnt);
             dst.m_LX = lx;
             dst.m_LY = a.m_LY;

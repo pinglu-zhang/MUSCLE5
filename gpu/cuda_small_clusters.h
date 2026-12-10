@@ -1,3 +1,20 @@
 #pragma once
+#include "mpcflat.h"
+#include <memory>
+
 class Super4;
-bool CudaAlignClusters(Super4 &s4);
+
+struct CudaClusterPosts {
+    vector<const Sequence *> reps;
+    vector<std::unique_ptr<MySparseMx>> posts;
+    vector<float> ea;
+    bool consistent = false;
+    vector<vector<float>> expected;
+};
+
+// A worker consumes only the bank supplied for its current MPCFlat::Run.
+extern thread_local CudaClusterPosts *g_CudaClusterPosts;
+size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
+    const vector<uint64> &pairCounts, size_t first, vector<CudaClusterPosts> &banks);
+void CudaTakeClusterPosts(MPCFlat &model, vector<byte> &done, uint &completed);
+bool CudaTakeClusterConsistency(MPCFlat &model);

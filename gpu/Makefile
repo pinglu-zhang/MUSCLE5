@@ -99,7 +99,6 @@ $(HOST)/myutils.o: $(INTEGRATION)/myutils.cpp $(INTEGRATION)/myopts.h $(OBJ)/git
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
 
 $(HOST)/main.o: private CPPFLAGS += -DMyCmdLine=ParseBackendOptions -DCheckUsedOpts=FinishBackendOptions
-$(HOST)/align.o $(HOST)/super5.o: private CPPFLAGS += -DLoadInput=LoadBackendInput
 $(HOST)/main.o $(HOST)/align.o $(HOST)/super5.o: $(GPU_DIR)/Makefile
 $(PATCHED): $(HOST)/%.o: $(INTEGRATION)/%.cpp | $(HOST)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"

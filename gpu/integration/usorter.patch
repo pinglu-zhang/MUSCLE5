@@ -1,11 +1,35 @@
 --- src/usorter.cpp
 +++ integration/usorter.cpp
-@@ -3,0 +4 @@
+@@ -1,6 +1,7 @@
+ #include "muscle.h"
+ #include "usorter.h"
+ #include "sort.h"
 +#include "dispatch.h"
-@@ -22,0 +24 @@
-+	if (g_UseCudaBackend) CudaUSorterReset(this);
-@@ -74,0 +77 @@
-+	if (g_UseCudaBackend) CudaUSorterAddSeq(this, Seq, L, SeqIndex);
-@@ -215,0 +219,2 @@
+ 
+ void USorter::Init()
+ 	{
+@@ -20,6 +21,7 @@
+ 
+ 	m_Rows.clear();
+ 	m_Rows.resize(m_DictSize);
++	if (g_UseCudaBackend && !omp_in_parallel()) CudaUSorterReset(this);
+ 	}
+ 
+ uint USorter::CharsToWord(const byte *Chars) const
+@@ -72,6 +74,7 @@
+ 			m_Rows[Word].push_back(Index);
+ 		}
+ 	m_IndexSeqIndexes.push_back(SeqIndex);
++	if (g_UseCudaBackend && !omp_in_parallel()) CudaUSorterAddSeq(this, Seq, L, SeqIndex);
+ 	}
+ 
+ namespace {
+@@ -230,6 +233,8 @@
+ 		if (Count) AppendRankedHits(Scratch.Counts, Scratch.Touched.data(), Count, TopSeqIndexes, &TopWordCounts);
+ 		return;
+ 		}
 +	if (g_UseCudaBackend && !omp_in_parallel() &&
 +	  CudaUSorterSearchSingle(*this, Seq, L, TopSeqIndexes, TopWordCounts, Limit)) return;
+ 	vector<uint> U(IndexSize, 0);
+ 	for (uint i = 0; i < WordCount; ++i)
+ 		{

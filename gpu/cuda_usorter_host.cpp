@@ -356,9 +356,11 @@ bool CudaUSorterActive()
         (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo);
 }
 
-void CudaUSorterSetBypass(bool bypass)
+bool CudaUSorterSetBypass(bool bypass)
 {
+    const bool previous = g_BypassUSorterGpu;
     g_BypassUSorterGpu = bypass;
+    return previous;
 }
 
 void CudaUSorterReset(const USorter *us)
@@ -370,9 +372,6 @@ void CudaUSorterReset(const USorter *us)
     auto it = map.find(us);
     if (it != map.end())
         map.erase(it);
-    unsigned wl = 0, ds = 0;
-    if (g_UseCudaBackend && supportedUSorterConfig(us, wl, ds))
-        map[us].reset(new GpuUSorterInstance(wl, ds));
 }
 
 void CudaUSorterReleaseAll()
@@ -384,7 +383,7 @@ void CudaUSorterReleaseAll()
 void CudaUSorterAddSeq(const USorter *us, const unsigned char *seq, unsigned len, unsigned /*seqIndex*/)
 {
     unsigned wl = 0, ds = 0;
-    if (!g_UseCudaBackend || !supportedUSorterConfig(us, wl, ds))
+    if (!g_UseCudaBackend || g_BypassUSorterGpu || !supportedUSorterConfig(us, wl, ds))
         return;
     if (len < wl)
         return;
