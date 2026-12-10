@@ -461,8 +461,15 @@ __global__ void addSortedCells(const unsigned *keys, const float *values, unsign
     if (k >= count || (k && keys[k - 1] == keys[k])) return;
     const unsigned cell = keys[k];
     float sum = post[cell];
-    for (unsigned i = k; i < count && keys[i] == cell; ++i)
-        sum = __fadd_rn(sum, values[i]);
+    unsigned i = k;
+    // Equal cell IDs are contiguous. One boundary check covers each full
+    // vector of inputs, with the eight additions still rounded in CPU order.
+    for (; count-i >= 8 && keys[i+7] == cell; i += 8) {
+#pragma unroll
+        for (unsigned j = 0; j < 8; ++j)
+            sum = __fadd_rn(sum,values[i+j]);
+    }
+    for (; i < count && keys[i] == cell; ++i) sum = __fadd_rn(sum,values[i]);
     post[cell] = sum;
 }
 

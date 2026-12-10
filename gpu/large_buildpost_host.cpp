@@ -679,7 +679,8 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
             cache.d_joinPack.upload(cache.h_joinPack.ptr,bytes);
             const auto *ids = reinterpret_cast<const unsigned *>(cache.d_joinPack.ptr);
             const bool scatter = size_t(n1)*n2 >= 128 &&
-                (n < 400 || n > 1024 || std::max(cols1, cols2) > 3 * stridePos2);
+                (n < 400 || n > 1024 || size_t(n1)*n2 >= 8192 ||
+                 std::max(cols1,cols2) > 3 * stridePos2);
             if (scatter) cache.posToCol1.reserve(size_t(stridePos2)*n1);
             else cache.col1ToPos1.reserve(size_t(cols1)*n1);
             cache.posToCol2.reserve(size_t(stridePos2)*n2);

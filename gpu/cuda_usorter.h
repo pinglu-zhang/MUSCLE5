@@ -83,3 +83,6 @@ bool CudaUSorterSearchSingle(
     std::vector<unsigned> &topSeqIndexes,
     std::vector<unsigned> &topWordCounts,
     unsigned limit);
+
+// Return the same qualifying prefix (including tie order) as stock USorter.
+unsigned CudaRankWordCounts(const unsigned *counts, unsigned size, unsigned limit, unsigned *order);

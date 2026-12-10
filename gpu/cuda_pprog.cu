@@ -109,8 +109,12 @@ __device__ void tracePackedPath(unsigned lx, unsigned ly, unsigned tileCols,
     *pathLen = n;
 }
 
-__global__ void classifyProfileTiles(const float *post, unsigned lx, unsigned ly, unsigned *rowMasks)
+__global__ void classifyProfileTiles(const float *post, unsigned lx, unsigned ly, unsigned *rowMasks, unsigned *progress)
 {
+    if (!blockIdx.y && !threadIdx.x) {
+        progress[blockIdx.x] = 0;
+        if (!blockIdx.x) progress[gridDim.x] = 0;
+    }
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const unsigned j = blockIdx.x*32 + lane;
     unsigned mask = 0;
@@ -126,9 +130,43 @@ __global__ void classifyProfileTiles(const float *post, unsigned lx, unsigned ly
         parts[0] | parts[1] | parts[2] | parts[3];
 }
 
-__global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *tb,
-    char *path, unsigned *pathLen, const unsigned *rowMasks, const float *right)
+// Decode 32 path steps together so the posterior reads are independent.
+// Lane zero adds the matched values in original forward path order.
+__device__ double orderedCrossScore(const float *post, unsigned lx, unsigned ly,
+    const char *path, unsigned length, bool reverse)
 {
+    const unsigned lane = threadIdx.x & 31, below = (1u << lane)-1;
+    unsigned x = 0, y = 0;
+    double sum = 0;
+    for (unsigned base = 0; base < length; base += 32) {
+        const unsigned i = base+lane;
+        const char step = i < length ? path[reverse ? length-1-i : i] : 0;
+        const unsigned xs = __ballot_sync(0xffffffff,step == 'B' || step == 'X');
+        const unsigned ys = __ballot_sync(0xffffffff,step == 'B' || step == 'Y');
+        float value = 0;
+        if (step == 'B')
+            value = post[size_t(x+__popc(xs & below))*ly+y+__popc(ys & below)];
+        unsigned matches = xs & ys;
+        while (matches) {
+            const float next = __shfl_sync(0xffffffff,value,__ffs(matches)-1);
+            sum = __dadd_rn(sum,double(next));
+            matches &= matches-1;
+        }
+        x += __popc(xs);
+        y += __popc(ys);
+    }
+    return x == lx && y == ly ? sum : -1.;
+}
+
+__global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *tb,
+    char *path, unsigned *pathLen, const unsigned *rowMasks, const float *right,
+    const float *post, const char *oldPath, unsigned oldLen, double *cross)
+{
+    if (threadIdx.x >= 32) {
+        const double sum = orderedCrossScore(post,lx,ly,oldPath,oldLen,false);
+        if (threadIdx.x == 32) cross[0] = sum;
+        return;
+    }
     // The path is monotone. Load each visited tile once with a coalesced
     // warp read, then trace its steps from registers.
     const unsigned lane = threadIdx.x;
@@ -168,6 +206,11 @@ __global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *
     for (unsigned i = lane; i < r + c; i += 32)
         path[length + i] = r ? 'X' : 'Y';
     if (lane == 0) *pathLen = length + r + c;
+    if (oldPath) {
+        __syncwarp();
+        const double sum = orderedCrossScore(post,lx,ly,path,length+r+c,true);
+        if (!lane) cross[1] = sum;
+    }
 }
 
 // Within a row the recurrence is a prefix maximum of max(diagonal + posterior,
@@ -175,64 +218,78 @@ __global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *
 __global__ void stripedProfileRows(const float *post, unsigned lx, unsigned ly,
     unsigned *progress, float *right, const unsigned *rowMasks, std::uint64_t *tb, float *score)
 {
-    const unsigned lane = threadIdx.x;
-    unsigned stripe = 0;
+    __shared__ float tilePost[32][32];
+    __shared__ unsigned claimed;
+    const unsigned lane = threadIdx.x & 31;
+
     // Claim in execution order so every waiting warp has a resident predecessor.
-    if (!lane) stripe = atomicAdd(progress,1u);
-    stripe = __shfl_sync(0xffffffff,stripe,0);
+    if (!threadIdx.x) claimed = atomicAdd(progress,1u);
+    __syncthreads();
+    const unsigned stripe = claimed;
     const unsigned j = stripe*32+lane, stripes = gridDim.x;
     float up = 0.f;
     for (unsigned first = 0; first < lx; first += 32) {
         const unsigned count = min(32u,lx-first);
         const std::size_t tile = std::size_t(first>>5)*stripes+stripe;
         const unsigned mask = rowMasks[tile];
-        if (stripe && !lane) {
-            cuda::atomic_ref<unsigned,cuda::thread_scope_device> ready(progress[stripe]);
-            while (ready.load(cuda::memory_order_acquire) < first+count) __nanosleep(32);
+        // Four warps stage the posterior while the predecessor is working.
+        // Only the first warp carries the ordered DP and traceback state.
+        if (mask) {
+            for (unsigned r = threadIdx.x >> 5; r < count; r += blockDim.x/32)
+                if (mask & (1u<<r))
+                    tilePost[r][lane] = j < ly ? post[size_t(first+r)*ly+j] : 0.f;
         }
-        __syncwarp();
-        const float edge = stripe && lane < count ? right[std::size_t(stripe-1)*lx+first+lane] : 0.f;
-        std::uint64_t packed;
-        float lastColumn;
-        if (!mask) {
-            packed = std::uint64_t(__float_as_uint(edge))<<32 | __float_as_uint(up);
-            lastColumn = fmaxf(__shfl_sync(0xffffffff,up,31),edge);
-            up = fmaxf(up,__shfl_sync(0xffffffff,edge,count-1));
-        } else {
-            packed = 0;
-            float prevLeft = stripe && first ? right[std::size_t(stripe-1)*lx+first-1] : 0.f;
-            lastColumn = 0;
-            for (unsigned r = 0; r < count; ++r) {
-                const float left = __shfl_sync(0xffffffff,edge,r);
-                float diag = __shfl_up_sync(0xffffffff,up,1);
-                if (!lane) diag = prevLeft;
-                float via = diag, best = up;
-                if (mask & (1u<<r)) {
-                    via = __fadd_rn(diag,j < ly ? post[std::size_t(first+r)*ly+j] : 0.f);
-                    best = fmaxf(via,up);
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            if (stripe && !lane) {
+                cuda::atomic_ref<unsigned,cuda::thread_scope_device> ready(progress[stripe]);
+                while (ready.load(cuda::memory_order_acquire) < first+count) __nanosleep(32);
+            }
+            __syncwarp();
+            const float edge = stripe && lane < count ? right[std::size_t(stripe-1)*lx+first+lane] : 0.f;
+            std::uint64_t packed;
+            float lastColumn;
+            if (!mask) {
+                packed = std::uint64_t(__float_as_uint(edge))<<32 | __float_as_uint(up);
+                lastColumn = fmaxf(__shfl_sync(0xffffffff,up,31),edge);
+                up = fmaxf(up,__shfl_sync(0xffffffff,edge,count-1));
+            } else {
+                packed = 0;
+                float prevLeft = stripe && first ? right[std::size_t(stripe-1)*lx+first-1] : 0.f;
+                lastColumn = 0;
+                for (unsigned r = 0; r < count; ++r) {
+                    const float left = __shfl_sync(0xffffffff,edge,r);
+                    float diag = __shfl_up_sync(0xffffffff,up,1);
+                    if (!lane) diag = prevLeft;
+                    float via = diag, best = up;
+                    if (mask & (1u<<r)) {
+                        via = __fadd_rn(diag,tilePost[r][lane]);
+                        best = fmaxf(via,up);
 #pragma unroll
-                    for (int offset=1; offset<32; offset*=2) {
-                        const float lower = __shfl_up_sync(0xffffffff,best,offset);
-                        if (lane >= unsigned(offset)) best = fmaxf(best,lower);
+                        for (int offset=1; offset<32; offset*=2) {
+                            const float lower = __shfl_up_sync(0xffffffff,best,offset);
+                            if (lane >= unsigned(offset)) best = fmaxf(best,lower);
+                        }
                     }
+                    best = fmaxf(best,left);
+                    packed |= std::uint64_t(via == best ? 0 : up == best ? 1 : 2) << (r*2);
+                    up = best;
+                    prevLeft = left;
+                    const float end = __shfl_sync(0xffffffff,best,31);
+                    if (lane == r) lastColumn = end;
                 }
-                best = fmaxf(best,left);
-                packed |= std::uint64_t(via == best ? 0 : up == best ? 1 : 2) << (r*2);
-                up = best;
-                prevLeft = left;
-                const float end = __shfl_sync(0xffffffff,best,31);
-                if (lane == r) lastColumn = end;
+            }
+            tb[tile*32+lane] = packed;
+            if (lane < count) right[std::size_t(stripe)*lx+first+lane] = lastColumn;
+            __syncwarp();
+            if (!lane) {
+                cuda::atomic_ref<unsigned,cuda::thread_scope_device> ready(progress[stripe+1]);
+                ready.store(first+count,cuda::memory_order_release);
             }
         }
-        tb[tile*32+lane] = packed;
-        if (lane < count) right[std::size_t(stripe)*lx+first+lane] = lastColumn;
-        __syncwarp();
-        if (!lane) {
-            cuda::atomic_ref<unsigned,cuda::thread_scope_device> ready(progress[stripe+1]);
-            ready.store(first+count,cuda::memory_order_release);
-        }
+        __syncthreads();
     }
-    if (j+1 == ly) *score = up;
+    if (threadIdx.x < 32 && j+1 == ly) *score = up;
 }
 
 // Single-block 32-warp persistent tile wavefront MEA DP + 2-bit packed traceback.
@@ -356,30 +413,10 @@ __global__ void computeCrossScoresKernel(
     const char * __restrict__ d_revNewPath, const unsigned * __restrict__ d_newLen,
     double * __restrict__ d_outBeforeAfter)
 {
-    if (threadIdx.x == 0u) {
-        unsigned i = 0u, j = 0u;
-        double sum = 0.0;
-        for (unsigned k = 0u; k < oldLen; ++k) {
-            const char step = d_oldPath[k];
-            if (step == 'B')
-                sum = __dadd_rn(sum, double(d_post[std::size_t(i) * ly + j]));
-            if (step != 'Y') ++i;
-            if (step != 'X') ++j;
-        }
-        d_outBeforeAfter[0] = (i == lx && j == ly) ? sum : -1.0;
-    } else if (threadIdx.x == 1u) {
-        const unsigned n = *d_newLen;
-        unsigned i = 0u, j = 0u;
-        double sum = 0.0;
-        for (unsigned k = n; k > 0u; --k) {
-            const char step = d_revNewPath[k - 1u];
-            if (step == 'B')
-                sum = __dadd_rn(sum, double(d_post[std::size_t(i) * ly + j]));
-            if (step != 'Y') ++i;
-            if (step != 'X') ++j;
-        }
-        d_outBeforeAfter[1] = (i == lx && j == ly) ? sum : -1.0;
-    }
+    const bool reverse = threadIdx.x >= 32;
+    const double sum = orderedCrossScore(d_post,lx,ly,reverse ? d_revNewPath : d_oldPath,
+        reverse ? *d_newLen : oldLen,reverse);
+    if (!(threadIdx.x & 31)) d_outBeforeAfter[reverse] = sum;
 }
 
 } // namespace
@@ -420,23 +457,17 @@ void launchWavefrontAlnFlat(
     std::uint64_t *d_tbPacked,
     char *d_revPath,
     unsigned *d_pathLen,
-    float *d_score)
+    float *d_score, const char *oldPath, unsigned oldLen, double *cross)
 {
     if (lx >= 96 && ly >= 96 && (lx-1)/32 < 65535) {
         const unsigned stripes = (ly+31)/32;
         auto *progress = reinterpret_cast<unsigned *>(d_bottomEdge);
-        cudaError_t status = cudaMemsetAsync(progress,0,(stripes+1)*sizeof(unsigned));
-        if (status == cudaSuccess) {
-            auto *rowMasks = reinterpret_cast<unsigned *>(d_corners);
-            classifyProfileTiles<<<dim3(stripes,(lx+31)/32),128>>>(d_post,lx,ly,rowMasks);
-            stripedProfileRows<<<stripes,32>>>(d_post,lx,ly,progress,d_rightEdge,rowMasks,d_tbPacked,d_score);
-            status = cudaGetLastError();
-        }
-        if (status == cudaSuccess) {
-            finishPackedPath<<<1,32>>>(lx,ly,d_tbPacked,d_revPath,d_pathLen,
-                reinterpret_cast<const unsigned *>(d_corners),d_rightEdge);
-            status = cudaGetLastError();
-        }
+        auto *rowMasks = reinterpret_cast<unsigned *>(d_corners);
+        classifyProfileTiles<<<dim3(stripes,(lx+31)/32),128>>>(d_post,lx,ly,rowMasks,progress);
+        stripedProfileRows<<<stripes,128>>>(d_post,lx,ly,progress,d_rightEdge,rowMasks,d_tbPacked,d_score);
+        finishPackedPath<<<1,oldPath ? 64 : 32>>>(lx,ly,d_tbPacked,d_revPath,d_pathLen,
+            rowMasks,d_rightEdge,d_post,oldPath,oldLen,cross);
+        const cudaError_t status = cudaGetLastError();
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         return;
     }
@@ -459,20 +490,8 @@ void launchWavefrontAlnFlat(
         d_post, lx, ly, tileRows, tileCols,
         d_bottomEdge, d_rightEdge, d_corners,
         d_tbPacked, d_revPath, d_pathLen, d_score);
-    const cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess)
-        throw std::runtime_error(cudaGetErrorString(err));
-}
-
-void launchCrossScores(
-    const float *d_post,
-    unsigned lx, unsigned ly,
-    const char *d_oldPath, unsigned oldLen,
-    const char *d_revNewPath, const unsigned *d_newLen,
-    double *d_outBeforeAfter)
-{
-    computeCrossScoresKernel<<<1, 32>>>(
-        d_post, lx, ly, d_oldPath, oldLen, d_revNewPath, d_newLen, d_outBeforeAfter);
+    if (oldPath)
+        computeCrossScoresKernel<<<1,64>>>(d_post,lx,ly,oldPath,oldLen,d_revPath,d_pathLen,cross);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(err));

@@ -21,3 +21,6 @@ void CudaAssertSeqsEqInput(const char *file, unsigned line, const MultiSequence 
 
 void CudaWriteMFAFast(const MultiSequence &ms, FILE *f);
 void CudaWriteMFAFileFast(const MultiSequence &ms, const std::string &fileName);
+
+bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &projection,
+    const std::vector<unsigned> &order, const std::vector<unsigned> &rows, std::size_t batchBytes);

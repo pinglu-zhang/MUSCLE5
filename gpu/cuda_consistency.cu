@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <stdexcept>
+#include <algorithm>
 
 namespace gpu_pairs {
 namespace {
@@ -161,7 +162,7 @@ __device__ float mateEvidence(Graph g,const float *left,const float *p,unsigned 
     return a;
 }
 __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,unsigned edge0,unsigned count,float inv,
-    const unsigned *bySequence)
+    const unsigned *bySequence, unsigned firstBlock, unsigned endBlock)
 {
     // Eight CUDA lanes reproduce one CPU accumulator tree. Each takes the
     // same FMA subsequence as its corresponding host accumulator.
@@ -175,8 +176,8 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
     const unsigned blocks=(g.activeCount+Bridges-1)/Bridges;
     const unsigned *bound=g.bounds+e.y*(blocks+1);
     const unsigned mask=0xffu<<(threadIdx.x&24);
-    float sum=2.f*p[k];
-    for (unsigned b=0;b<blocks;++b) {
+    float sum = firstBlock ? out[k] : 2.f*p[k];
+    for (unsigned b=firstBlock;b<endBlock;++b) {
         const unsigned start=bound[b],end=bound[b+1],n=end-start;
         unsigned tail=start;
         if (n>=16) {
@@ -194,11 +195,25 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
             const float pair56=__shfl_sync(mask,pair,5,8);
             if (!lane) sum=__fadd_rn(__fadd_rn(pair,pair12),__fadd_rn(pair34,pair56));
         }
-        if (!lane) for (unsigned j=tail;j<end;++j) {
-            const Term t=g.terms[j];sum=fmaf(left[t.residue],t.probability,sum);
+        for (; tail < end; tail += 8) {
+            const unsigned width = min(8u,end-tail);
+            float value = 0.f, probability = 0.f;
+            if (lane < width) {
+                const Term t = g.terms[tail+lane];
+                value = left[t.residue];
+                probability = t.probability;
+            }
+            // Every lane participates in the shuffle; only lane zero's
+            // sequential sum is carried into the next bridge block.
+            for (unsigned i = 0; i < width; ++i) {
+                const float v = __shfl_sync(mask,value,i,8);
+                const float w = __shfl_sync(mask,probability,i,8);
+                sum = __fmaf_rn(v,w,sum);
+            }
         }
     }
     if (!lane) {
+        if (endBlock < blocks) { out[k] = sum; return; }
         const unsigned a=g.mate[x],b=g.mate[y];
         if (a<g.n && a!=y) sum=fmaf(1.f-float(g.weight[a]),mateEvidence(g,left,p,e.y,a,bySequence),sum);
         if (b<g.n && b!=x) sum=fmaf(1.f-float(g.weight[b]),mateEvidence(g,left,p,e.y,b,bySequence),sum);
@@ -225,24 +240,92 @@ __global__ void expandByBridge(Graph g, const float *prob, unsigned row0, unsign
     }
 }
 
+// Keep the dense left panel for a bridge slice in L2 while all targets
+// visit it. Slices carry the FP32 accumulator to the next launch unchanged.
 __global__ void exactByTarget(Graph g, const float *prob, float *updated, unsigned seqLo,
-    unsigned seqHi, unsigned row0, unsigned pitch, const unsigned *bySequence, float inv)
+    unsigned seqHi, unsigned row0, unsigned pitch, const unsigned *bySequence,
+    unsigned bridgeLo, unsigned bridgeHi, float inv)
 {
     const unsigned y = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (y >= g.residues || g.owner[y] <= seqLo) return;
     const unsigned *offsets = bySequence + size_t(y) * g.n;
     const unsigned end = offsets[min(seqHi, g.owner[y])];
+    const unsigned first = offsets[bridgeLo], last = offsets[bridgeHi];
     for (unsigned k = offsets[seqLo] + (threadIdx.x & 31); k < end; k += 32) {
         const Neighbor x = g.neighbors[k];
         const float *col = g.dense + (x.residue - row0);
-        float sum = 2.f * prob[x.edge];
-        const unsigned last = g.offsets[y + 1];
-        for (unsigned j = g.offsets[y]; j < last; ++j) {
-            const Term t = g.terms[j];
-            sum = __fmaf_rn(col[size_t(t.residue) * pitch], t.probability, sum);
+        float sum = bridgeLo ? updated[x.edge] : 2.f * prob[x.edge];
+        unsigned j = first;
+        for (; last-j >= 4; j += 4) {
+            float value[4], weight[4];
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const Term t = g.terms[j+i];
+                value[i] = col[size_t(t.residue)*pitch];
+                weight[i] = t.probability;
+            }
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                sum = __fmaf_rn(value[i], weight[i], sum);
         }
-        updated[x.edge] = __fmul_rn(sum, inv);
+        for (; j < last; ++j) {
+            const Term t = g.terms[j];
+            sum = __fmaf_rn(col[size_t(t.residue)*pitch], t.probability, sum);
+        }
+        updated[x.edge] = bridgeHi == g.n ? __fmul_rn(sum,inv) : sum;
     }
+}
+
+__device__ unsigned firstBridge(const Term *terms, const unsigned *owner, unsigned first,
+    unsigned end, unsigned z)
+{
+    while (first < end) {
+        const unsigned mid = first+(end-first)/2;
+        if (owner[terms[mid].residue] < z) first = mid+1;
+        else end = mid;
+    }
+    return first;
+}
+
+// The compact active list already contains all default contributions in
+// order. Only the two endpoint mates override their default bridge weight.
+__global__ void pooledActiveEdges(Graph g, const float *prob, float *out, unsigned row0,
+    unsigned edge0, unsigned count, float inv, const unsigned *bySequence)
+{
+    const unsigned tid = blockIdx.x*blockDim.x+threadIdx.x;
+    if (tid >= count) return;
+    const unsigned k = edge0+tid;
+    const Link e = g.links[k];
+    const unsigned x = g.owner[e.x], y = g.owner[e.y];
+    if (g.blocked[x*g.n+y]) return;
+    const unsigned groups = (g.activeCount+Bridges-1)/Bridges;
+    const unsigned *bounds = g.bounds+size_t(e.y)*(groups+1);
+    const float *left = g.dense+size_t(e.x-row0)*g.residues;
+    unsigned first = bounds[0], end = bounds[groups];
+    unsigned a = g.mate[x], b = g.mate[y];
+    if (a == y) a = g.n;
+    if (b == x) b = g.n;
+    const unsigned mates[2] = {min(a,b),max(a,b)};
+    float sum = 2.f*prob[k];
+    for (unsigned i = 0; ; ++i) {
+        const unsigned z = i < 2 ? mates[i] : g.n;
+        const unsigned stop = z < g.n ? firstBridge(g.terms,g.owner,first,end,z) : end;
+        for (unsigned j = first; j < stop; ++j) {
+            const Term t = g.terms[j];
+            // The only non-unit active weight is two. Its power-of-two
+            // scaling is exact on either factor of these bounded probabilities.
+            sum = __fmaf_rn(left[t.residue],t.probability,sum);
+        }
+        if (z >= g.n) break;
+        const unsigned *offsets = bySequence+size_t(e.y)*g.n+z;
+        const unsigned raw = offsets[0], rawEnd = offsets[1];
+        for (unsigned j = raw; j < rawEnd; ++j) {
+            const Neighbor t = g.neighbors[j];
+            sum = __fmaf_rn(left[t.residue],prob[t.edge],sum);
+        }
+        first = stop + (g.weight[z] ? rawEnd-raw : 0);
+    }
+    out[k] = __fmul_rn(sum,inv);
 }
 
 template<bool UnitWeights>
@@ -298,7 +381,12 @@ void updateExactTile(Graph g, const float *p, float *out, unsigned seqLo, unsign
     unsigned row0, unsigned rows, const unsigned *bySequence)
 {
     expandByBridge<<<rows,128>>>(g, p, row0, rows);
-    exactByTarget<<<(g.residues+3)/4,128>>>(g, p, out, seqLo, seqHi, row0, rows, bySequence, 1.f/g.n);
+    // The A100 has 40 MiB L2. Leave room for the right rows and partial sums.
+    const unsigned slice = std::max(1u, unsigned((16ULL << 20) * g.n /
+        (sizeof(float) * size_t(rows) * g.residues)));
+    for (unsigned z = 0; z < g.n; z += slice)
+        exactByTarget<<<(g.residues+3)/4,128>>>(g,p,out,seqLo,seqHi,row0,rows,
+            bySequence,z,std::min(z+slice,g.n),1.f/g.n);
 }
 void runClusterIteration(Graph g, const float *invSize, const float *p, float *out, unsigned edges)
 {
@@ -360,13 +448,21 @@ void updateTile(Graph g, const float *p, float *out, unsigned row0, unsigned row
     unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled)
 {
     expand<<<rows,128>>>(g,p,row0);
-    if (hasBlocked)
-        blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
+    if (hasBlocked) {
+        const unsigned blocks = (g.activeCount+Bridges-1)/Bridges;
+        const unsigned slice = g.n < 256 ? blocks : std::max(1u,unsigned((20ULL << 20)*g.n /
+            (sizeof(float)*size_t(rows)*g.residues*Bridges)));
+        for (unsigned b = 0; b < blocks; b += slice)
+            blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,
+                bySequence,b,std::min(b+slice,blocks));
+    }
     if (hasPooled) {
         // With unit weights, groupTerms emitted every neighbor with its exact
         // probability. The compact term offsets equal the original row offsets.
         if (g.activeCount == g.n)
             pooledEdges<true><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+        else if (bySequence && g.activeCount)
+            pooledActiveEdges<<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
         else
             pooledEdges<false><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
     }

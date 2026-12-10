@@ -103,7 +103,7 @@
  #if MUSCLE_HMM_SIMD
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
  #endif
-@@ -623,11 +670,75 @@
+@@ -623,11 +670,67 @@
  void UClust::ClusterShard(const vector<uint> &Queries, const vector<uint> &BandRank, uint MinBand,
    uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
  	{
@@ -117,57 +117,49 @@
  	vector<uint> Cand, Ranked(MAX_REJECTS), WordCounts;
  	vector<float> Scores(MAX_REJECTS);
  	vector<string> Paths(MAX_REJECTS);
-+	struct ShardRank
-+		{
-+		vector<uint> words, counts[2];
-+		};
++	// Base counts refer to the index at window entry. A newly admitted
++	// centroid adds exactly one dot product of two word-count vectors.
++	struct ShardRank { vector<uint> counts[2]; };
 +	vector<ShardRank> snapshots;
-+	auto rank = [&](const Sequence &X, uint b, bool Relaxed, uint *out,
-+	  vector<uint> &cand, vector<uint> &counts, ShardRank *snapshot)
++	vector<vector<uint>> words, targets;
++	vector<uint> overlaps, added[4];
++	auto rank = [&](const Sequence &X, uint b, bool relaxed, uint *out, vector<uint> &cand,
++	  vector<uint> &counts, USorter *bands, const vector<uint> *delta, size_t j)
 +		{
 +		const uint L = X.GetLength();
-+		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
-+		uint Count = 0;
-+		auto collect = [&](uint band, uint probe)
++		const uint probe = relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
++		uint count = 0;
++		auto collect = [&](uint band, uint limit)
 +			{
-+			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
-+			USorter &index = Bands[band];
-+			if (!snapshot) index.SearchSeq(X.GetBytePtr(), L, cand, counts, probe);
++			auto &index = bands[band];
++			if (count == MAX_REJECTS || index.m_IndexSeqIndexes.empty()) return;
++			if (!delta) index.SearchSeq(X.GetBytePtr(), L, cand, counts, limit);
 +			else
 +				{
-+				auto &base = snapshot->counts[band-b];
-+				const size_t old = base.size(), size = index.m_IndexSeqIndexes.size();
-+				if (!old) index.CountWords(snapshot->words,base);
-+				else if (old < size)
++				const auto &base = snapshots[j].counts[band-b];
++				if (delta[band].empty()) index.RankFromCounts(base,limit,cand);
++				else
 +					{
-+					// Postings are appended in centroid insertion order. Only
-+					// centroids committed since this snapshot need new counts.
-+					base.resize(size,0);
-+					for (uint w : snapshot->words)
-+						{
-+						const auto &row = index.m_Rows[w];
-+						for (auto it = std::lower_bound(row.begin(),row.end(),uint(old)); it != row.end(); ++it)
-+							++base[*it];
-+						}
++					counts = base;
++					for (uint k : delta[band]) counts.push_back(overlaps[j*words.size()+k]);
++					index.RankFromCounts(counts,limit,cand);
 +					}
-+				index.RankFromCounts(base,probe,cand,&counts);
 +				}
 +			for (uint t : cand)
 +				{
-+				const uint LT = m_InputSeqs->GetSeqLength(t);
-+				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
-+				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
-+					continue;
-+				out[Count++] = t;
-+				if (Count == MAX_REJECTS) break;
++				const uint lt = m_InputSeqs->GetSeqLength(t);
++				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L,lt) ||
++				  (relaxed && m_DomainPolicy.IsCrossDomainPair(L,lt)))) continue;
++				out[count++] = t;
++				if (count == MAX_REJECTS) break;
 +				}
 +			};
-+		collect(b, Probe);
-+		if (MinBand == 0 && m_DomainPolicy.IsActive() && b + 1 < 4)
-+			collect(b + 1, MAX_REJECTS*4);
-+		return Count;
++		collect(b,probe);
++		if (MinBand == 0 && m_DomainPolicy.IsActive() && b+1 < 4) collect(b+1,MAX_REJECTS*4);
++		return count;
 +		};
 +	const bool device = CudaBatchDeviceEligible();
++	const bool verifyRanks = device && getenv("MUSCLE_CUDA_VERIFY");
 +	struct ShardSorterScope
 +		{
 +		bool previous;
@@ -179,18 +171,30 @@
  	for (size_t k = First; k < Queries.size(); k += Stride)
  		{
  		const uint q = Queries[k];
-@@ -642,28 +753,57 @@
+@@ -642,28 +745,115 @@
  			}
  		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
  		const bool Relaxed = MinEA < m_MinEA;
 -		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
 +		if (device && k >= batchEnd)
 +			{
-+			const uint n = uint(min(size_t(32), 1+(Queries.size()-1-k)/Stride));
++			size_t widest = 1;
++			for (uint i = 0; i < 4; ++i)
++				{
++				size_t size = Bands[i].m_IndexSeqIndexes.size();
++				if (!MinBand && m_DomainPolicy.IsActive() && i+1 < 4)
++					size += Bands[i+1].m_IndexSeqIndexes.size();
++				widest = max(widest,size);
++				}
++			const size_t window = max(size_t(1),min(size_t(128),(size_t(64)<<20)/sizeof(uint)/widest));
++			const uint n = uint(min(window,1+(Queries.size()-1-k)/Stride));
 +			batchStart = k;
 +			batchEnd = k+size_t(n)*Stride;
 +			vector<uint> queries(n);
-+			vector<vector<uint>> targets(n);
++			targets.resize(n);
++			words.resize(n);
++			for (auto &band : added) band.clear();
++			vector<uint> bands(n);
 +			vector<float> thresholds(n);
 +			snapshots.clear();
 +			snapshots.resize(n);
@@ -200,18 +204,55 @@
 +				{
 +				const uint id = queries[j] = Queries[k+size_t(j)*Stride];
 +				const Sequence &seq = *m_InputSeqs->GetSequence(id);
-+				const uint band = LengthBand(seq.GetLength(),m_DomainPolicy);
++				const uint band = bands[j] = LengthBand(seq.GetLength(),m_DomainPolicy);
++				targets[j].clear();
++				words[j].clear();
 +				if (band < MinBand) continue;
 +				thresholds[j] = IsProtectedBandSeq(band,BandRank[id]) ? m_MinEA : RoundMinEA;
 +				uint out[MAX_REJECTS];
 +				vector<uint> cand, counts;
-+				Bands[band].EncodeWords(seq.GetBytePtr(),seq.GetLength(),snapshots[j].words);
-+				const uint nr = rank(seq,band,thresholds[j]<m_MinEA,out,cand,counts,&snapshots[j]);
++				Bands[band].EncodeWords(seq.GetBytePtr(),seq.GetLength(),words[j]);
++				Bands[band].CountWords(words[j],snapshots[j].counts[0]);
++				if (MinBand == 0 && m_DomainPolicy.IsActive() && band+1 < 4)
++					Bands[band+1].CountWords(words[j],snapshots[j].counts[1]);
++				const uint nr = rank(seq,band,thresholds[j]<m_MinEA,out,cand,counts,Bands,added,j);
 +				targets[j].assign(out,out+nr);
 +				}
-+			CudaPrefetchShard(*m_InputSeqs, queries, targets, thresholds, BatchHmmEnabled(m_MillionScale), prefetched);
++			CudaShardWordOverlaps(words,Bands[0].m_DictSize,overlaps);
++			prefetched.clear();
++			const bool packets = BatchHmmEnabled(m_MillionScale);
++			CudaPrefetchShard(*m_InputSeqs,queries,targets,thresholds,packets,prefetched);
++
++			// Predict admissions from scores against the frozen index. Prefetch
++			// changed ranks in bulk. Only the serial loop below commits them.
++			USorter projected[4];
++			vector<uint> predicted[4];
++			for (uint i = 0; i < 4; ++i)
++				projected[i].m_IndexSeqIndexes = Bands[i].m_IndexSeqIndexes;
++			vector<vector<uint>> revised(n);
++			for (uint j = 0; j < n; ++j)
++				{
++				const uint band = bands[j];
++				if (band < MinBand) continue;
++				const Sequence &seq = *m_InputSeqs->GetSequence(queries[j]);
++				if (!predicted[band].empty() || (band+1 < 4 && !predicted[band+1].empty()))
++					{
++					uint out[MAX_REJECTS];
++					const uint nr = rank(seq,band,thresholds[j]<m_MinEA,out,Cand,WordCounts,
++					  projected,predicted,j);
++					revised[j].assign(out,out+nr);
++					if (revised[j] == targets[j]) revised[j].clear();
++					}
++				if (seq.GetLength() >= Bands[band].m_WordLength &&
++				  std::none_of(prefetched[j].begin(),prefetched[j].end(),
++				    [&](const CudaShardTrial &t) { return t.scalar >= thresholds[j]; }))
++					{
++					predicted[band].push_back(j);
++					projected[band].m_IndexSeqIndexes.push_back(queries[j]);
++					}
++				}
++			CudaPrefetchShard(*m_InputSeqs,queries,revised,thresholds,packets,prefetched);
 +			}
-+		ShardRank *snapshot = device ? &snapshots[(k-batchStart)/Stride] : nullptr;
  		uint Count = 0;
 -		auto collect = [&](uint band, uint probe)
 -			{
@@ -226,12 +267,21 @@
 -				Ranked[Count++] = t;
 -				if (Count == MAX_REJECTS) break;
 -				}
-+		const bool unchanged = snapshot && snapshot->counts[0].size() == Bands[b].m_IndexSeqIndexes.size() &&
-+		  (MinBand != 0 || !m_DomainPolicy.IsActive() || b == 3 ||
-+		  snapshot->counts[1].size() == Bands[b+1].m_IndexSeqIndexes.size());
-+		if (unchanged)
-+			for (const auto &t : prefetched[(k-batchStart)/Stride]) Ranked[Count++] = t.target;
-+		else Count = rank(X,b,Relaxed,Ranked.data(),Cand,WordCounts,snapshot);
++		const size_t slot = device ? (k-batchStart)/Stride : 0;
++		if (device && added[b].empty() && (MinBand || !m_DomainPolicy.IsActive() ||
++		  b == 3 || added[b+1].empty()))
++			{
++			Count = uint(targets[slot].size());
++			std::copy(targets[slot].begin(),targets[slot].end(),Ranked.begin());
++			}
++		else Count = rank(X,b,Relaxed,Ranked.data(),Cand,WordCounts,Bands,device ? added : nullptr,slot);
++		if (verifyRanks)
++			{
++			uint reference[MAX_REJECTS];
++			const uint nr = rank(X,b,Relaxed,reference,Cand,WordCounts,Bands,nullptr,0);
++			if (Count != nr || !std::equal(reference,reference+nr,Ranked.begin()))
++				Die("CUDA shard rank mismatch for sequence %u",q);
++			}
 +		auto cached = [&](uint target) -> const CudaShardTrial *
 +			{
 +			if (!device || prefetched.empty()) return nullptr;
@@ -254,7 +304,7 @@
  #if MUSCLE_HMM_SIMD
  			if (!Mega::m_Loaded)
  				{
-@@ -686,9 +826,14 @@
+@@ -686,9 +876,14 @@
  			else
  				{
  				BatchHmmTask tasks[MAX_REJECTS];
@@ -271,7 +321,7 @@
  				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
  				for (uint r = 1; r < Count; ++r)
  					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)
-@@ -697,7 +842,11 @@
+@@ -697,7 +892,11 @@
  			}
  		else
  #endif
@@ -284,3 +334,11 @@
  			{
  			const uint Team = min(ScoreThreads, Count);
  #pragma omp parallel num_threads(Team)
+@@ -722,6 +921,7 @@
+ 			{
+ 			Path.clear();
+ 			Bands[b].AddSeq(X.GetBytePtr(), L, q);
++			if (device && L >= Bands[b].m_WordLength) added[b].push_back(uint(slot));
+ 			}
+ 		}
+ 	}

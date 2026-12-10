@@ -61,6 +61,8 @@ struct CudaShardTrial {
     float scalar = -1.f, batch = -1.f;
     std::string path;
 };
+void CudaShardWordOverlaps(const std::vector<std::vector<unsigned>> &words, unsigned dictSize,
+    std::vector<unsigned> &overlaps);
 void CudaPrefetchShard(const MultiSequence &input, const std::vector<unsigned> &queries,
     const std::vector<std::vector<unsigned>> &targets, const std::vector<float> &minEA,
     bool batchHmm, std::vector<std::vector<CudaShardTrial>> &out);

@@ -5,7 +5,7 @@ struct Link {unsigned x,y;};
 struct Neighbor {unsigned residue,edge;};
 struct Entry;
 struct CsrPair {unsigned x,y,nx,row,entries,first,ny;};
-struct Term {unsigned residue;float probability;};
+struct alignas(8) Term {unsigned residue;float probability;};
 struct Graph {
     Link *links;
     Neighbor *neighbors;

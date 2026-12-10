@@ -40,14 +40,7 @@ void launchWavefrontAlnFlat(
     std::uint64_t *d_tbPacked,
     char *d_revPath,
     unsigned *d_pathLen,
-    float *d_score);
-
-void launchCrossScores(
-    const float *d_post,
-    unsigned lx, unsigned ly,
-    const char *d_oldPath, unsigned oldLen,
-    const char *d_revNewPath, const unsigned *d_newLen,
-    double *d_outBeforeAfter);
+    float *d_score, const char *oldPath, unsigned oldLen, double *cross);
 } // namespace gpu_pairs
 
 bool CudaBuildAndAlignAlns(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &msa2,

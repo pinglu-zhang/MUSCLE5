@@ -5,7 +5,11 @@
 #include "cuda_transaln.h"
 #include "cuda_transaln_kernels.h"
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cctype>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -654,4 +658,74 @@ void CudaWriteMFAFileFast(const MultiSequence &ms, const std::string &fileName)
     FILE *f = CreateStdioFile(fileName);
     CudaWriteMFAFast(ms, f);
     CloseStdioFile(f);
+}
+
+bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &projection,
+    const std::vector<unsigned> &order, const std::vector<unsigned> &rows, std::size_t batchBytes)
+{
+    const unsigned cols = projection.m_ExtendedMSAColCount;
+    const size_t body = size_t(cols) + (size_t(cols) + 79) / 80;
+    const unsigned threads = std::min(8u, GetRequestedThreadCount());
+    if (threads < 2) return false;
+    // One aligned output range and at most one split record per worker.
+    const size_t chunk = std::min(size_t(4) << 20, batchBytes/(2*threads)) & ~size_t(4095);
+    if (!cols || !chunk || body > chunk || order.size() < 2 ||
+        order.size() < (2u << 20)/body) return false;
+    struct stat info;
+    const int fd = fileno(file);
+    if (fstat(fd,&info) || !S_ISREG(info.st_mode)) return false;
+
+    std::vector<size_t> offsets;
+    size_t maxRecord = 0;
+    offsets.reserve(order.size()+1);
+    offsets.push_back(0);
+    for (unsigned gsi : order) {
+        const size_t len = 2 + strlen(s5.m_InputSeqs->GetLabel(gsi)) + body;
+        if (len > chunk || offsets.back() > size_t(INT64_MAX)-len) return false;
+        maxRecord = std::max(maxRecord,len);
+        offsets.push_back(offsets.back()+len);
+    }
+    const size_t bytes = offsets.back();
+    if (ftruncate(fd,off_t(bytes))) return false;
+
+    // Absolute offsets preserve guide-tree, input and replicate order.
+    // Aligned disjoint writes avoid two workers dirtying the same file page.
+    std::atomic<int> error{0};
+#pragma omp parallel num_threads(threads)
+    {
+        std::vector<char> buffer(chunk), partial(maxRecord);
+#pragma omp for schedule(dynamic,1)
+        for (size_t base = 0; base < bytes; base += chunk) {
+            if (error.load(std::memory_order_relaxed)) continue;
+            const size_t end = std::min(bytes,base+chunk);
+            size_t i = std::upper_bound(offsets.begin(),offsets.end(),base)-offsets.begin()-1;
+            for (; offsets[i] < end; ++i) {
+                const unsigned gsi = order[i];
+                const size_t len = offsets[i+1]-offsets[i], label = len-body-2;
+                const bool split = offsets[i] < base || offsets[i+1] > end;
+                char *record = split ? partial.data() : buffer.data()+(offsets[i]-base);
+                record[0] = '>';
+                std::memcpy(record+1,s5.m_InputSeqs->GetLabel(gsi),label);
+                record[label+1] = '\n';
+                const unsigned rep = s5.m_IsDupe[gsi] ? s5.m_GSIToDupeRepGSI[gsi] : gsi;
+                projection.RenderRow(rows[rep],0,cols,record+label+2,true);
+                if (split) {
+                    const size_t first = std::max(base,offsets[i]);
+                    std::memcpy(buffer.data()+(first-base), record+(first-offsets[i]),
+                        std::min(end,offsets[i+1])-first);
+                }
+            }
+            size_t done = 0;
+            while (done < end-base) {
+                const ssize_t n = pwrite(fd,buffer.data()+done,end-base-done,off_t(base+done));
+                if (n > 0) done += size_t(n);
+                else if (n == 0 || errno != EINTR) {
+                    error.store(n == 0 ? EIO : errno,std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+    }
+    if (error.load()) Die("Error writing projected FASTA: %s", strerror(error.load()));
+    return true;
 }

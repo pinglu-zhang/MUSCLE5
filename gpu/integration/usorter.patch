@@ -33,3 +33,16 @@
  	vector<uint> U(IndexSize, 0);
  	for (uint i = 0; i < WordCount; ++i)
  		{
+@@ -280,6 +285,12 @@
+ 	auto &Buffer = ThreadWorkspace<vector<uint>>();
+ 	Buffer.resize(IndexSize);
+ 	uint *Order = Buffer.data();
++	if (g_UseCudaBackend && IndexSize >= 64)
++		{
++		const uint hits = CudaRankWordCounts(U.data(),IndexSize,Limit,Order);
++		if (hits) AppendRankedHits(U,Order,hits,TopSeqIndexes,TopWordCounts);
++		return;
++		}
+ 	const uint Count=min(IndexSize,Limit);
+ 	if (Count==IndexSize) QuickSortOrderDesc(U.data(),IndexSize,Order);
+ 	else RankPrefixDescending(U.data(),IndexSize,Count,Order);

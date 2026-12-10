@@ -613,3 +613,28 @@ bool CudaUSorterSearchSingle(
     }
     return true;
 }
+
+unsigned CudaRankWordCounts(const unsigned *counts, unsigned size, unsigned limit, unsigned *order)
+{
+    if (!size || !limit) return 0;
+    const unsigned maxCount = *std::max_element(counts,counts+size);
+    // The unsigned stock cutoff underflows when the best count is zero or one.
+    if (maxCount < 2) return 0;
+    const unsigned cutoff = std::max(1u,maxCount/2-1);
+    const unsigned hits = unsigned(std::count_if(counts,counts+size,
+        [cutoff](unsigned n) { return n >= cutoff; }));
+    const unsigned take = std::min(hits,limit);
+    if (hits <= 32 && hits*4 <= size) {
+        unsigned used = 0;
+        for (unsigned i = 0; i < size; ++i)
+            if (counts[i] >= cutoff) order[used++] = i;
+        std::sort(order,order+used,[&](unsigned a,unsigned b) { return counts[a] > counts[b]; });
+        unsigned i = 1;
+        while (i < used && i <= take && counts[order[i-1]] != counts[order[i]]) ++i;
+        if (i == used || i > take) return take;
+    }
+    // Hoare partitioning can permute equal hits through discarded positions.
+    // Rank the original dense array for ties, stopping below the last hit.
+    RankPrefixDescending(counts,size,take,order);
+    return take;
+}

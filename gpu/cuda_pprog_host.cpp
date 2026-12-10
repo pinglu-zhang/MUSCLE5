@@ -94,22 +94,13 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
     double *dCross = reinterpret_cast<double *>(pws.dOutPack.ptr + 8);
     char *dRevPath = pws.dOutPack.ptr + headerBytes;
 
-    launchWavefrontAlnFlat(
-        d_post, lx, ly,
-        pws.bottomEdge.ptr, pws.rightEdge.ptr, pws.corners.ptr,
-        pws.tb.ptr, dRevPath, dPathLen, dScore);
-
-    if (oldPath != nullptr) {
-        const unsigned oldLen = unsigned(oldPath->size());
-        pws.oldPath.reserve(std::max(1u, oldLen));
-        if (oldLen)
-            pws.oldPath.upload(oldPath->data(), oldLen);
-        launchCrossScores(
-            d_post, lx, ly,
-            pws.oldPath.ptr, oldLen,
-            dRevPath, dPathLen,
-            dCross);
+    const unsigned oldLen = oldPath ? unsigned(oldPath->size()) : 0;
+    if (oldPath) {
+        pws.oldPath.reserve(std::max(1u,oldLen));
+        pws.oldPath.upload(oldPath->data(),oldLen);
     }
+    launchWavefrontAlnFlat(d_post,lx,ly,pws.bottomEdge.ptr,pws.rightEdge.ptr,pws.corners.ptr,
+        pws.tb.ptr,dRevPath,dPathLen,dScore,oldPath ? pws.oldPath.ptr : nullptr,oldLen,dCross);
 
     pws.dOutPack.download(pws.hOutPack.ptr, totalOutBytes);
     unsigned n = 0;

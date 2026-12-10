@@ -250,6 +250,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
             nullptr, dense.ptr, residues, n, 0};
         auto &termStarts = cw.termStarts;
         unsigned termCapacity = 2 * nnz;
+        const unsigned *termBase[2] = {};
         if (indexed) {
             auto &offsets = cw.offsets;
             const std::size_t cells = std::size_t(residues) * n + 1;
@@ -266,10 +267,20 @@ bool cudaBlockedConsistency(MPCFlat &m)
             if (!exactLarge) termCapacity = 0;
             for (unsigned iter = 0; !exactLarge && iter < 2; ++iter) {
                 const auto &ids = plan[iter].active;
+                if (ids.size() == n) {
+                    termBase[iter] = ds.ptr;
+                    termCapacity = 2*nnz;
+                    continue;
+                }
+                if (iter && ids == plan[0].active) {
+                    termBase[iter] = termBase[0];
+                    continue;
+                }
                 active.upload(ids.data(), ids.size());
                 termStarts[iter].reserve(residues + 1);
                 const unsigned used = activeTermStarts(offsets.ptr, termStarts[iter].ptr, n,
                     residues, active.ptr, unsigned(ids.size()), scratch.ptr, scratch.capacity);
+                termBase[iter] = termStarts[iter].ptr;
                 CudaStats().bytesToHost += sizeof(used);
                 termCapacity = std::max(termCapacity, used);
             }
@@ -341,7 +352,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 g.activeCount = unsigned(ps.active.size());
                 bounds.reserve(residues * ((g.activeCount + 23) / 24 + 1));
                 g.bounds = bounds.ptr;
-                groupTerms(g, src.ptr, indexed ? termStarts[iter].ptr : nullptr, bySequence);
+                groupTerms(g, src.ptr, termBase[iter], bySequence);
                 checkCuda(cudaGetLastError());
             }
             for (unsigned lo = 0; lo + 1 < n; ) {
@@ -421,7 +432,8 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 auto &xy = m.GetSparsePost(k);
                 for (unsigned j = 0; j < xy.m_Offsets[xy.m_LX]; ++j, ++edge) {
                     const float value = download[edge];
-                    if (xy.GetProb_Offset(j) != value) {
+                    const float expected = xy.GetProb_Offset(j);
+                    if (std::memcmp(&expected,&value,sizeof(float))) {
                         const auto p = m.GetPair(k);
                         Die("CUDA blocked consistency: iter %u pair %u,%u route %u entry %u %.9g vs CPU %.9g",
                             iter, p.first, p.second, unsigned(ps.blocked[p.first * n + p.second]),
