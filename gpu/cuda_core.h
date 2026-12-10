@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime_api.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -67,33 +68,34 @@ bool PollCudaContextWarmupOk();
 void WaitCudaContextWarmup();
 
 bool CudaHostClusterWorker();
+bool CudaResidentWorker();
 bool CudaProfileEnabled();
 bool CudaDeviceEligible();
 bool CudaForceGpuKernels();
 bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligible);
 
 struct CudaBatchStats {
-    std::size_t gpu = 0;
-    std::size_t candidates = 0;
-    std::size_t attempts = 0;
-    std::size_t retries = 0;
+    std::atomic<std::size_t> gpu{0};
+    std::atomic<std::size_t> candidates{0};
+    std::atomic<std::size_t> attempts{0};
+    std::atomic<std::size_t> retries{0};
 };
 
 struct CudaRuntimeStats {
     CudaBatchStats post;
     CudaBatchStats center;
     CudaBatchStats score;
-    unsigned directConsPasses = 0;
-    unsigned blockedConsPasses = 0;
-    unsigned largeConsPasses = 0;
-    std::size_t buildPostCalls = 0;
-    std::size_t buildPostCandidates = 0;
-    std::size_t pprogJoins = 0;
-    std::size_t eaDistBatches = 0;
-    std::size_t usorterBatches = 0;
-    std::size_t transAlnCalls = 0;
-    std::size_t bytesToDevice = 0;
-    std::size_t bytesToHost = 0;
+    std::atomic<unsigned> directConsPasses{0};
+    std::atomic<unsigned> blockedConsPasses{0};
+    std::atomic<unsigned> largeConsPasses{0};
+    std::atomic<std::size_t> buildPostCalls{0};
+    std::atomic<std::size_t> buildPostCandidates{0};
+    std::atomic<std::size_t> pprogJoins{0};
+    std::atomic<std::size_t> eaDistBatches{0};
+    std::atomic<std::size_t> usorterBatches{0};
+    std::atomic<std::size_t> transAlnCalls{0};
+    std::atomic<std::size_t> bytesToDevice{0};
+    std::atomic<std::size_t> bytesToHost{0};
 };
 
 CudaRuntimeStats &CudaStats();
@@ -104,7 +106,9 @@ void ReportCudaPairs();
 void ReleasePairHmmWorkspace();
 void ReleasePProgWorkspace();
 
-template<class T>
+bool CudaHasStreamOrderedAllocator();
+
+template<class T, bool DefaultStreamOnly = false>
 struct DeviceBuffer {
     T *ptr = nullptr;
     std::size_t capacity = 0;
@@ -112,7 +116,7 @@ struct DeviceBuffer {
     DeviceBuffer() = default;
     DeviceBuffer(const DeviceBuffer &) = delete;
     DeviceBuffer &operator=(const DeviceBuffer &) = delete;
-    ~DeviceBuffer() { if (ptr) safeCudaFree(ptr); }
+    ~DeviceBuffer() { clear(); }
 
     void swap(DeviceBuffer &other)
     {
@@ -123,7 +127,12 @@ struct DeviceBuffer {
     void clear()
     {
         if (ptr) {
-            safeCudaFree(ptr);
+#if CUDART_VERSION >= 11020
+            if (DefaultStreamOnly && CudaHasStreamOrderedAllocator()) {
+                if (cudaFreeAsync(ptr, nullptr) != cudaSuccess) cudaGetLastError();
+            } else
+#endif
+                safeCudaFree(ptr);
             ptr = nullptr;
             capacity = 0;
         }
@@ -139,6 +148,14 @@ struct DeviceBuffer {
         const std::size_t quantum = std::max(std::size_t(1), std::size_t(2 * 1024 * 1024) / sizeof(T));
         if (n >= quantum)
             n = ((n + quantum - 1) / quantum) * quantum;
+#if CUDART_VERSION >= 11020
+        if (DefaultStreamOnly && CudaHasStreamOrderedAllocator()) {
+            clear();
+            checkCuda(cudaMallocAsync(reinterpret_cast<void **>(&ptr), n * sizeof(T), nullptr));
+            capacity = n;
+            return;
+        }
+#endif
         if (ptr) {
             checkCuda(cudaFree(ptr));
             ptr = nullptr;
@@ -165,6 +182,9 @@ struct DeviceBuffer {
         }
     }
 };
+
+// Allocations used exclusively on the calling thread's default CUDA stream.
+template<class T> using StreamBuffer = DeviceBuffer<T, true>;
 
 template<class T, std::size_t MaxPinnedBytes = ~std::size_t(0)>
 struct PinnedHostBuffer {

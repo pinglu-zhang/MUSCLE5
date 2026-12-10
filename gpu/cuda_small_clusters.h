@@ -18,3 +18,16 @@ size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
     const vector<uint64> &pairCounts, size_t first, vector<CudaClusterPosts> &banks);
 void CudaTakeClusterPosts(MPCFlat &model, vector<byte> &done, uint &completed);
 bool CudaTakeClusterConsistency(MPCFlat &model);
+
+// A worker processes whole clusters in an OpenMP team with private device state.
+struct CudaClusterWorkerScope {
+    explicit CudaClusterWorkerScope(bool active = true);
+    CudaClusterWorkerScope(const CudaClusterWorkerScope &) = delete;
+    CudaClusterWorkerScope &operator=(const CudaClusterWorkerScope &) = delete;
+    ~CudaClusterWorkerScope();
+private:
+    bool active;
+};
+unsigned CudaClusterWorkerCount(Super4 &owner, const vector<uint> &order,
+    const vector<uint64> &pairCounts, unsigned threads);
+unsigned CudaScoreWorkerLimit();

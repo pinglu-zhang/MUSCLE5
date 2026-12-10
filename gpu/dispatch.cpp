@@ -144,10 +144,10 @@ bool DispatchCudaMpc(MPCFlat &model, vector<byte> &done, unsigned &completed)
     const unsigned pairs = unsigned(model.m_Pairs.size());
     if (!pairs || !CudaProfileEnabled() || (pairs < 16 && !CudaForceGpuKernels()))
         return false;
-    CudaMpcPosteriors(model, done, true);
+    CudaMpcPosteriors(model, done, !CudaResidentWorker());
     completed = unsigned(count(done.begin(), done.end(), byte(1)));
     if (completed != pairs)
         return false;
-    ProgressStep(pairs - 1, pairs, "Calc posteriors");
+    if (!CudaResidentWorker()) ProgressStep(pairs - 1, pairs, "Calc posteriors");
     return true;
 }

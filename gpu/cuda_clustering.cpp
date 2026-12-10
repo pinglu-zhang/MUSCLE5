@@ -61,8 +61,10 @@ void CudaClusterScores(const BatchHmmTask *tasks, size_t count, bool batch8, boo
     // While the device is occupied another worker can run its AVX2 packet.
     static std::mutex device;
     std::unique_lock<std::mutex> lock(device, std::defer_lock);
-    if (waitForDevice || CudaForceGpuKernels()) lock.lock();
-    else if (!lock.try_lock()) return;
+    if (!CudaResidentWorker()) {
+        if (waitForDevice || CudaForceGpuKernels()) lock.lock();
+        else if (!lock.try_lock()) return;
+    }
 
     try {
         WaitCudaContextWarmup();
@@ -522,7 +524,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     unsigned memberCount = 0;
     uint lastLength = UINT_MAX;
 
-    constexpr unsigned kBatchSize = 128;
+    constexpr unsigned kBatchSize = 256;
     std::vector<CompactSeqWords> batchWords(kBatchSize);
     std::vector<std::vector<std::uint16_t>> threadScratch(requestedThreads, std::vector<std::uint16_t>(dictSize, 0));
     std::vector<std::vector<unsigned>> threadOrder(requestedThreads);
@@ -957,7 +959,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
     std::unordered_map<std::uint64_t, float> scoreCache;
     scoreCache.reserve(4096);
 
-    constexpr unsigned kMaxBatch = 128;
+    constexpr unsigned kMaxBatch = 256;
     std::vector<CompactSeqWords> batchWords(kMaxBatch);
     std::vector<std::vector<std::uint16_t>> threadScratch(threadCount, std::vector<std::uint16_t>(dictSize, 0));
     std::vector<std::vector<unsigned>> threadOrder(threadCount);

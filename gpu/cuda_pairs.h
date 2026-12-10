@@ -3,6 +3,7 @@ class MPCFlat;
 class MultiSequence;
 class MySparseMx;
 
+bool CudaResidentWorker();
 bool CudaProfileEnabled();
 bool CudaDeviceEligible();
 bool CudaBatchDeviceEligible();

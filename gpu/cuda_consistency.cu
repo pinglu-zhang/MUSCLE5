@@ -205,6 +205,47 @@ __global__ void blockedEdges(Graph g,const float *p,float *out,unsigned row0,uns
         out[k]=sum*inv;
     }
 }
+// The unpooled CPU recurrence uses one ordered FMA chain per edge. All
+// lanes reading the same target row can share its bridge probabilities.
+__global__ void gatherTerms(Graph g, const float *prob, unsigned size)
+{
+    const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < size) {
+        const Neighbor v = g.neighbors[k];
+        g.terms[k] = {v.residue, prob[v.edge]};
+    }
+}
+
+__global__ void expandByBridge(Graph g, const float *prob, unsigned row0, unsigned pitch)
+{
+    const unsigned row = row0 + blockIdx.x;
+    for (unsigned j = g.offsets[row] + threadIdx.x; j < g.offsets[row + 1]; j += blockDim.x) {
+        const Neighbor v = g.neighbors[j];
+        g.dense[size_t(v.residue) * pitch + blockIdx.x] = prob[v.edge];
+    }
+}
+
+__global__ void exactByTarget(Graph g, const float *prob, float *updated, unsigned seqLo,
+    unsigned seqHi, unsigned row0, unsigned pitch, const unsigned *bySequence, float inv)
+{
+    const unsigned y = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (y >= g.residues || g.owner[y] <= seqLo) return;
+    const unsigned *offsets = bySequence + size_t(y) * g.n;
+    const unsigned end = offsets[min(seqHi, g.owner[y])];
+    for (unsigned k = offsets[seqLo] + (threadIdx.x & 31); k < end; k += 32) {
+        const Neighbor x = g.neighbors[k];
+        const float *col = g.dense + (x.residue - row0);
+        float sum = 2.f * prob[x.edge];
+        const unsigned last = g.offsets[y + 1];
+        for (unsigned j = g.offsets[y]; j < last; ++j) {
+            const Term t = g.terms[j];
+            sum = __fmaf_rn(col[size_t(t.residue) * pitch], t.probability, sum);
+        }
+        updated[x.edge] = __fmul_rn(sum, inv);
+    }
+}
+
+template<bool UnitWeights>
 __global__ void pooledEdges(Graph g,const float *p,float *out,unsigned row0,unsigned edge0,unsigned count,float inv)
 {
     const unsigned tid=blockIdx.x*blockDim.x+threadIdx.x;
@@ -216,10 +257,15 @@ __global__ void pooledEdges(Graph g,const float *p,float *out,unsigned row0,unsi
     const unsigned a=g.mate[x],b=g.mate[y];
     float sum=2.f*p[k];
     for (unsigned j=g.offsets[e.y];j<g.offsets[e.y+1];++j) {
-        const Neighbor v=g.neighbors[j];
-        const unsigned z=g.owner[v.residue];
-        const unsigned w=(z==a || z==b)?1:g.weight[z];
-        sum=fmaf(left[v.residue]*float(w),p[v.edge],sum);
+        if (UnitWeights) {
+            const Term t = g.terms[j];
+            sum = __fmaf_rn(left[t.residue], t.probability, sum);
+        } else {
+            const Neighbor v = g.neighbors[j];
+            const unsigned z = g.owner[v.residue];
+            const unsigned w = (z == a || z == b) ? 1 : g.weight[z];
+            sum = fmaf(left[v.residue] * float(w), p[v.edge], sum);
+        }
     }
     out[k]=sum*inv;
 }
@@ -243,6 +289,16 @@ __global__ void intersectClusterRows(Graph g, const float *invSize,
         j += y.residue <= x.residue;
     }
     updated[k] = sum * invSize[e.x];
+}
+void gatherExactTerms(Graph g, const float *p, unsigned neighbors)
+{
+    gatherTerms<<<(size_t(neighbors) + 255) / 256, 256>>>(g, p, neighbors);
+}
+void updateExactTile(Graph g, const float *p, float *out, unsigned seqLo, unsigned seqHi,
+    unsigned row0, unsigned rows, const unsigned *bySequence)
+{
+    expandByBridge<<<rows,128>>>(g, p, row0, rows);
+    exactByTarget<<<(g.residues+3)/4,128>>>(g, p, out, seqLo, seqHi, row0, rows, bySequence, 1.f/g.n);
 }
 void runClusterIteration(Graph g, const float *invSize, const float *p, float *out, unsigned edges)
 {
@@ -300,11 +356,19 @@ void groupTerms(Graph g,const float *p,const unsigned *termStarts,const unsigned
     }
     group<<<(g.residues+127)/128,128>>>(g,p,termStarts);
 }
-void updateTile(Graph g,const float *p,float *out,unsigned row0,unsigned rows,unsigned edge0,unsigned edges,
-    const unsigned *bySequence)
+void updateTile(Graph g, const float *p, float *out, unsigned row0, unsigned rows,
+    unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled)
 {
     expand<<<rows,128>>>(g,p,row0);
-    blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
-    pooledEdges<<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+    if (hasBlocked)
+        blockedEdges<<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,bySequence);
+    if (hasPooled) {
+        // With unit weights, groupTerms emitted every neighbor with its exact
+        // probability. The compact term offsets equal the original row offsets.
+        if (g.activeCount == g.n)
+            pooledEdges<true><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+        else
+            pooledEdges<false><<<(edges+127)/128,128>>>(g,p,out,row0,edge0,edges,1.f/g.n);
+    }
 }
 }

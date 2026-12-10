@@ -64,11 +64,6 @@ void startCudaContextWarmup()
                 return status;
             selectedCudaDevice = devId;
             g_CudaContextStarted.store(true, std::memory_order_relaxed);
-            try {
-                InitPairHmmExpTable();
-            } catch (const std::exception &) {
-                return cudaErrorMemoryAllocation;
-            }
             return cudaSuccess;
         }).share();
     } catch (const std::system_error &) {
@@ -122,6 +117,37 @@ void EnsureCudaDeviceSelected()
     g_CudaContextStarted.store(true, std::memory_order_relaxed);
 }
 
+bool CudaHasStreamOrderedAllocator()
+{
+#if CUDART_VERSION >= 11020
+    // The command selects a single device before any workspace is allocated.
+    static const bool supported = [] {
+        int pools = 0;
+        if (cudaDeviceGetAttribute(&pools,cudaDevAttrMemoryPoolsSupported,GetCudaDeviceId()) != cudaSuccess || !pools) {
+            cudaGetLastError();
+            return false;
+        }
+        // Traceback synchronizes between joins. Keep enough pool backing for
+        // the next HMM batch, scaled to the selected device's capacity.
+        cudaMemPool_t pool;
+        cudaDeviceProp prop{};
+        std::uint64_t threshold = 0;
+        if (cudaGetDeviceProperties(&prop, GetCudaDeviceId()) == cudaSuccess &&
+            cudaDeviceGetDefaultMemPool(&pool, GetCudaDeviceId()) == cudaSuccess &&
+            cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) == cudaSuccess) {
+            const auto retained = std::min<std::uint64_t>(6ULL << 30, prop.totalGlobalMem / 16);
+            threshold = std::max(threshold, retained);
+            if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
+                cudaGetLastError();
+        }
+        return true;
+    }();
+    return supported;
+#else
+    return false;
+#endif
+}
+
 void NoteCudaContextActive()
 {
     g_CudaContextStarted.store(true, std::memory_order_relaxed);
@@ -152,7 +178,7 @@ void WaitCudaContextWarmup()
 
 bool CudaProfileEnabled()
 {
-    return !omp_in_parallel() && !CudaHostClusterWorker() && opt_gpu && (optset_align || optset_super5) &&
+    return (!omp_in_parallel() || CudaResidentWorker()) && !CudaHostClusterWorker() && opt_gpu && (optset_align || optset_super5) &&
         (g_Alpha == ALPHA_Amino || g_Alpha == ALPHA_Nucleo) && !Mega::m_Loaded;
 }
 
@@ -262,27 +288,30 @@ void ReportCudaPairs()
     CudaUSorterReleaseAll();
 
     const CudaRuntimeStats &st = CudaStats();
-    if (st.usorterBatches)
-        Log("CUDA USorter word-count batches: %zu\n", st.usorterBatches);
-    if (st.score.candidates)
-        Log("CUDA score batch: %zu/%zu pairs on GPU\n", st.score.gpu, st.score.candidates);
-    if (st.buildPostCandidates)
-        Log("CUDA profile buildpost: %zu/%zu joins on GPU\n", st.buildPostCalls, st.buildPostCandidates);
-    if (st.pprogJoins)
-        Log("CUDA progressive profile joins: %zu\n", st.pprogJoins);
-    if (st.eaDistBatches)
-        Log("CUDA consensus distance batches: %zu\n", st.eaDistBatches);
-    if (st.transAlnCalls)
-        Log("CUDA transitive expansions: %zu\n", st.transAlnCalls);
+    if (st.usorterBatches.load())
+        Log("CUDA USorter word-count batches: %zu\n", st.usorterBatches.load());
+    if (st.score.candidates.load())
+        Log("CUDA score batch: %zu/%zu pairs on GPU; band attempts=%zu, full retries=%zu\n",
+            st.score.gpu.load(), st.score.candidates.load(), st.score.attempts.load(), st.score.retries.load());
+    if (st.post.attempts.load())
+        Log("CUDA posterior band attempts=%zu, full retries=%zu\n", st.post.attempts.load(), st.post.retries.load());
+    if (st.buildPostCandidates.load())
+        Log("CUDA profile buildpost: %zu/%zu joins on GPU\n", st.buildPostCalls.load(), st.buildPostCandidates.load());
+    if (st.pprogJoins.load())
+        Log("CUDA progressive profile joins: %zu\n", st.pprogJoins.load());
+    if (st.eaDistBatches.load())
+        Log("CUDA consensus distance batches: %zu\n", st.eaDistBatches.load());
+    if (st.transAlnCalls.load())
+        Log("CUDA transitive expansions: %zu\n", st.transAlnCalls.load());
 
-    const unsigned totalConsPasses = st.directConsPasses + st.blockedConsPasses + st.largeConsPasses;
+    const unsigned totalConsPasses = st.directConsPasses.load() + st.blockedConsPasses.load() + st.largeConsPasses.load();
     Log("CUDA posterior batch: %zu/%zu pairs on GPU\n"
         "CUDA center trials: %zu/%zu; band attempts=%zu, full retries=%zu\n"
         "CUDA consistency passes: %u (direct=%u, blocked=%u, large=%u)\n"
         "CUDA transfer bytes: H2D %zu (%s), D2H %zu (%s)\n",
-        st.post.gpu, st.post.candidates,
-        st.center.gpu, st.center.candidates, st.post.attempts, st.post.retries,
-        totalConsPasses, st.directConsPasses, st.blockedConsPasses, st.largeConsPasses,
-        st.bytesToDevice, FormatCudaBytes(st.bytesToDevice).c_str(),
-        st.bytesToHost, FormatCudaBytes(st.bytesToHost).c_str());
+        st.post.gpu.load(), st.post.candidates.load(),
+        st.center.gpu.load(), st.center.candidates.load(), st.center.attempts.load(), st.center.retries.load(),
+        totalConsPasses, st.directConsPasses.load(), st.blockedConsPasses.load(), st.largeConsPasses.load(),
+        st.bytesToDevice.load(), FormatCudaBytes(st.bytesToDevice.load()).c_str(),
+        st.bytesToHost.load(), FormatCudaBytes(st.bytesToHost.load()).c_str());
 }

@@ -20,7 +20,7 @@ struct PProgPairDesc {
 // One bit per MSA column, low bit first. The two maps are expanded on device.
 unsigned packProfileRow(const char *chars, unsigned cols, unsigned *masks);
 void launchProfileMaps(const unsigned *masks, unsigned n1, unsigned n2, unsigned cols1,
-    unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right);
+    unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right, unsigned *leftInverse = nullptr);
 
 void launchAccumPosteriorFlat3(
     unsigned cols1, unsigned cols2,

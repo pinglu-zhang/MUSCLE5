@@ -1,9 +1,60 @@
 #include "cuda_hmm_shared.h"
 #include "cuda_small_clusters.h"
+#include "cuda_pprog.h"
 #include "super4.h"
 #include "sparseposttranspose.h"
 
 thread_local CudaClusterPosts *g_CudaClusterPosts = nullptr;
+
+namespace {
+thread_local bool residentWorker = false;
+}
+bool CudaResidentWorker()
+{
+    return residentWorker;
+}
+CudaClusterWorkerScope::CudaClusterWorkerScope(bool enabled) : active(enabled && !residentWorker)
+{
+    if (active) {
+        EnsureCudaDeviceSelected();
+        residentWorker = true;
+    }
+}
+CudaClusterWorkerScope::~CudaClusterWorkerScope()
+{
+    if (!active) return;
+    CudaReleaseBuildPost(nullptr);
+    ReleasePProgWorkspace();
+    ReleasePairHmmWorkspace();
+    residentWorker = false;
+}
+
+unsigned CudaScoreWorkerLimit()
+{
+    // Budget independent score, traceback and posterior scratch for each stream.
+    EnsureCudaDeviceSelected();
+    size_t freeBytes = 0, totalBytes = 0;
+    if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) return 0;
+    return std::min(8u, unsigned(freeBytes / (6ULL << 30)));
+}
+
+unsigned CudaClusterWorkerCount(Super4 &owner, const vector<uint> &order,
+    const vector<uint64> &pairCounts, unsigned threads)
+{
+    if (!CudaDeviceEligible() || threads < 2 || omp_get_dynamic()) return 1;
+    size_t freeBytes = 0, totalBytes = 0;
+    if (cudaMemGetInfo(&freeBytes,&totalBytes) != cudaSuccess) return 1;
+    // Include the HMM tape, consistency lookup, two sparse banks and transpose.
+    uint64 perWorker = 2ULL << 30;
+    for (uint c : order) {
+        const unsigned len = owner.m_ClusterMFAs[c]->GetMaxSeqLength();
+        const uint64 rows = pairCounts[c] * (len+1ULL);
+        if (rows > freeBytes/256 || len > 1024) return 1;
+        perWorker = std::max<uint64>(perWorker, (2ULL << 30) + rows*256);
+    }
+    return std::max(1u, std::min({4u, threads, unsigned(order.size()),
+        unsigned((freeBytes-freeBytes/4)/perWorker)}));
+}
 
 bool CudaHostClusterWorker()
 {

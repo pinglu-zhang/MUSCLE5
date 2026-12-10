@@ -45,6 +45,7 @@ void launchInputEdges(const Model *model, const unsigned char *letters,
 void launchPosterior(DeviceBatch, int jobs, int threads, int maxRows, bool band, bool trace, bool sparse = true);
 void launchRollingPosterior(DeviceBatch, int jobs, int maxY, unsigned radius, bool trace, bool sparse = true);
 void launchBatchScores(DeviceBatch, int jobs, int maxY, bool spans);
+void launchTraceBatchPaths(DeviceBatch, unsigned jobs);
 void launchPackPaths(DeviceBatch, unsigned count, const unsigned *offsets, char *packed);
 void launchSpans(DeviceBatch, int jobs);
 void launchPack(DeviceBatch, int jobs);

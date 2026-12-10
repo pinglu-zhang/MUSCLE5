@@ -27,31 +27,36 @@ struct CachedBuildPost {
     std::vector<std::uint32_t> pairNnzHost;
     std::vector<std::uint16_t> seqLenHost;
 
-    DeviceBuffer<float> residentProbs;
-    DeviceBuffer<std::uint16_t> residentCols;
-    DeviceBuffer<std::uint32_t> residentRowOffsets;
+    StreamBuffer<float> residentProbs;
+    StreamBuffer<std::uint16_t> residentCols;
+    StreamBuffer<std::uint32_t> residentRowOffsets;
 
-    DeviceBuffer<std::uint32_t> fullTransRowOffsets;
-    DeviceBuffer<std::uint16_t> fullTransCols;
-    DeviceBuffer<float> fullTransProbs;
+    StreamBuffer<std::uint32_t> fullTransRowOffsets;
+    StreamBuffer<std::uint16_t> fullTransCols;
+    StreamBuffer<float> fullTransProbs;
 
-    DeviceBuffer<std::uint64_t> d_pairValBase;
-    DeviceBuffer<std::uint64_t> d_pairRowBase;
-    DeviceBuffer<std::uint64_t> d_pairTransRowBase;
-    DeviceBuffer<unsigned> d_smi1;
-    DeviceBuffer<unsigned> d_smi2;
-    DeviceBuffer<BpRetainedPair> d_retPairs;
+    StreamBuffer<std::uint64_t> d_pairValBase;
+    StreamBuffer<std::uint64_t> d_pairRowBase;
+    StreamBuffer<std::uint64_t> d_pairTransRowBase;
+    StreamBuffer<unsigned> d_smi1;
+    StreamBuffer<unsigned> d_smi2;
+    StreamBuffer<BpRetainedPair> d_retPairs;
 
-    DeviceBuffer<float> post;
-    DeviceBuffer<byte> d_joinPack;
+    StreamBuffer<unsigned> posToCol1, keys, sortedKeys;
+    StreamBuffer<float> values, sortedValues;
+    StreamBuffer<byte> sortScratch;
+    StreamBuffer<unsigned> scatterStarts;
+    StreamBuffer<std::uint16_t> lengths;
+    StreamBuffer<float> post;
+    StreamBuffer<byte> d_joinPack;
     CappedPinnedBuffer<byte> h_joinPack;
-    DeviceBuffer<std::int16_t> col1ToPos1;
-    DeviceBuffer<std::uint32_t> posToCol2;
-    DeviceBuffer<BpPairDesc> pairDescs;
-    DeviceBuffer<BpTransJob> transJobs;
-    DeviceBuffer<std::uint32_t> transRowOffsets;
-    DeviceBuffer<std::uint16_t> transCols;
-    DeviceBuffer<float> transProbs;
+    StreamBuffer<std::int16_t> col1ToPos1;
+    StreamBuffer<std::uint32_t> posToCol2;
+    StreamBuffer<BpPairDesc> pairDescs;
+    StreamBuffer<BpTransJob> transJobs;
+    StreamBuffer<std::uint32_t> transRowOffsets;
+    StreamBuffer<std::uint16_t> transCols;
+    StreamBuffer<float> transProbs;
 
     void reset()
     {
@@ -90,6 +95,14 @@ struct CachedBuildPost {
         d_smi1.clear();
         d_smi2.clear();
         d_retPairs.clear();
+        posToCol1.clear();
+        keys.clear();
+        sortedKeys.clear();
+        values.clear();
+        sortedValues.clear();
+        sortScratch.clear();
+        scatterStarts.clear();
+        lengths.clear();
         post.clear();
         d_joinPack.clear();
         h_joinPack.clear();
@@ -117,6 +130,10 @@ struct CachedBuildPost {
 
 CachedBuildPost &buildPostCache()
 {
+    if (CudaResidentWorker()) {
+        static thread_local CachedBuildPost local;
+        return local;
+    }
     static CachedBuildPost cache;
     return cache;
 }
@@ -174,6 +191,7 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
         cache.d_pairValBase.upload(cache.pairValBaseHost.data(), numPairs);
         cache.d_pairRowBase.upload(cache.pairRowBaseHost.data(), numPairs);
         cache.d_pairTransRowBase.upload(transRowBase.data(), numPairs);
+        cache.lengths.upload(cache.seqLenHost.data(), cache.seqLenHost.size());
 
         const unsigned chunkCap = 131072u;
         std::vector<BpTransJob> jobs;
@@ -209,6 +227,53 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
         cache.fullTransCols.clear();
         cache.fullTransProbs.clear();
     }
+}
+
+void scatterProfile(CachedBuildPost &cache, MPCFlat &m, unsigned cols1, unsigned cols2,
+    unsigned n1, unsigned n2, const unsigned *host1, const unsigned *host2, const unsigned *deviceIds)
+{
+    const unsigned cells = cols1 * cols2;
+    const int bits = 32 - __builtin_clz(cells);
+    checkCuda(cudaMemsetAsync(cache.post.ptr, 0, size_t(cells) * sizeof(float)));
+    const BpScatterInput input{deviceIds, deviceIds + n1, cache.lengths.ptr, cache.d_pairValBase.ptr,
+        cache.d_pairRowBase.ptr, cache.d_pairTransRowBase.ptr, cache.posToCol1.ptr, cache.posToCol2.ptr,
+        cache.residentRowOffsets.ptr, cache.fullTransRowOffsets.ptr, cache.residentCols.ptr,
+        cache.fullTransCols.ptr, cache.residentProbs.ptr, cache.fullTransProbs.ptr,
+        cache.seqCount, n2, cols2, cache.maxSeqLen};
+
+    // Only the prefix offsets cross PCIe. The kernels already have the sequence
+    // IDs, both orientations of the CSR, and the profile coordinate maps.
+    std::vector<unsigned> starts;
+    unsigned count = 0;
+    size_t firstPair = 0;
+    auto flush = [&] {
+        if (count) {
+            cache.scatterStarts.upload(starts.data(), starts.size());
+            cache.keys.reserve(count);
+            cache.values.reserve(count);
+            cache.sortedKeys.reserve(count);
+            cache.sortedValues.reserve(count);
+            cache.sortScratch.reserve(buildPostSortBytes(count, bits));
+            scatterBuildPost(input, firstPair, unsigned(starts.size()), cache.scatterStarts.ptr,
+                cache.keys.ptr, cache.values.ptr, cache.sortedKeys.ptr, cache.sortedValues.ptr,
+                count, bits, cache.sortScratch.ptr, cache.sortScratch.capacity, cache.post.ptr);
+        }
+        firstPair += starts.size();
+        starts.clear();
+        count = 0;
+    };
+    for (unsigned a = 0; a < n1; ++a) {
+        for (unsigned b = 0; b < n2; ++b) {
+            const unsigned x = host1[a], y = host2[b];
+            const unsigned pair = m.GetPairIndex(std::min(x,y), std::max(x,y));
+            const unsigned nnz = cache.pairNnzHost[pair];
+            if (size_t(count) + nnz > 2u * 1024 * 1024 || starts.size() == 65536)
+                flush();
+            starts.push_back(count);
+            count += nnz;
+        }
+    }
+    flush();
 }
 
 bool ensureBuildPostCache(MPCFlat &m)
@@ -613,10 +678,14 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
             }
             cache.d_joinPack.upload(cache.h_joinPack.ptr,bytes);
             const auto *ids = reinterpret_cast<const unsigned *>(cache.d_joinPack.ptr);
-            cache.col1ToPos1.reserve(size_t(cols1)*n1);
+            const bool scatter = size_t(n1)*n2 >= 128 &&
+                (n < 400 || n > 1024 || std::max(cols1, cols2) > 3 * stridePos2);
+            if (scatter) cache.posToCol1.reserve(size_t(stridePos2)*n1);
+            else cache.col1ToPos1.reserve(size_t(cols1)*n1);
             cache.posToCol2.reserve(size_t(stridePos2)*n2);
-            launchProfileMaps(ids+n1+n2,n1,n2,cols1,cols2,stridePos2,cache.col1ToPos1.ptr,cache.posToCol2.ptr);
-            if (!launchBuildPostAccumulateFull(
+            launchProfileMaps(ids+n1+n2,n1,n2,cols1,cols2,stridePos2,cache.col1ToPos1.ptr,cache.posToCol2.ptr,scatter ? cache.posToCol1.ptr : nullptr);
+            if (scatter) scatterProfile(cache,m,cols1,cols2,n1,n2,smi1,smi2,ids);
+            else if (!launchBuildPostAccumulateFull(
                     n,cols1,cols2,n1,n2,stridePos2,ids,ids+n1,
                     cache.col1ToPos1.ptr, cache.posToCol2.ptr,
                     cache.d_pairValBase.ptr, cache.d_pairRowBase.ptr, cache.d_pairTransRowBase.ptr,

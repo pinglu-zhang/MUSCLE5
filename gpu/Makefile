@@ -113,11 +113,12 @@ $(CLI)/%.o: $(GPU_DIR)/%.cpp | $(CLI)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
 
 # Initializers from every object in this directory are opt-in via on_demand.ld.
-$(DEVICE)/%.o: private CPPFLAGS += -I$(CUDA_HOME)/include
+$(GPU_OBJECTS): $(GPU_DIR)/Makefile
+$(DEVICE)/%.o: private CPPFLAGS += -I$(CUDA_HOME)/include -DCUDA_API_PER_THREAD_DEFAULT_STREAM
 $(DEVICE)/%.o: $(GPU_DIR)/%.cpp | $(DEVICE)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
 $(DEVICE)/%.o: $(GPU_DIR)/%.cu | $(DEVICE)
-	$(NVCC) $(NVFLAGS) -MMD -MP -c "$<" -o "$@"
+	$(NVCC) $(NVFLAGS) --default-stream per-thread -MMD -MP -c "$<" -o "$@"
 
 -include $(HOST_OBJECTS:.o=.d) $(CLI_OBJECTS:.o=.d) $(GPU_OBJECTS:.o=.d)
 endif

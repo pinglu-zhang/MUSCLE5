@@ -13,7 +13,7 @@
  	m_JoinIndexes1.clear();
  	m_JoinIndexes2.clear();
  	m_Weights.clear();
-+	if (g_UseCudaBackend && !omp_in_parallel()) CudaReleaseBuildPost(this);
++	if (g_UseCudaBackend && CudaProfileEnabled()) CudaReleaseBuildPost(this);
  	FreeSparsePosts();
  	m_ptrSparsePosts = &m_SparsePosts1;
  	m_ptrUpdatedSparsePosts = &m_SparsePosts2;
@@ -36,7 +36,7 @@
 +		CudaTakeClusterPosts(*this,gpuDone,PairCounter);
 +		if (PairCounter == PairCount) return;
 +		}
-+	else if (g_UseCudaBackend && ShowProgress && DispatchCudaMpc(*this,gpuDone,PairCounter))
++	else if (g_UseCudaBackend && (ShowProgress || CudaResidentWorker()) && DispatchCudaMpc(*this,gpuDone,PairCounter))
 +		return;
  #pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
  	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)

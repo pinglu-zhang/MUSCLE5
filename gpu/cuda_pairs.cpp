@@ -17,9 +17,9 @@ Model loadHostPairHmmModel()
     return p;
 }
 
-std::size_t consistencyTileCells(std::size_t residues, unsigned longest, bool indexed)
+std::size_t consistencyTileCells(std::size_t residues, unsigned longest, bool indexed, bool exactLarge)
 {
-    const std::size_t usual = 128u * 1024 * 1024;
+    const std::size_t usual = (exactLarge ? 256u : 128u) * 1024 * 1024;
     return indexed ? std::max(usual, residues * longest) : usual;
 }
 
@@ -36,8 +36,6 @@ std::size_t consistencyEdgeLimit(MPCFlat &m)
         }
         return 32000000;
     }
-    if (n > 1024)
-        return 0;
     std::size_t residues = 0;
     unsigned longest = 0;
     for (unsigned i = 0; i < n; ++i) {
@@ -47,10 +45,17 @@ std::size_t consistencyEdgeLimit(MPCFlat &m)
         residues += length;
         longest = std::max(longest, length);
     }
+    // The row index is scanned by CUB with a signed item count.
+    if (residues > (INT_MAX - 1u) / n)
+        return 0;
+    if (n > 1024 && (!optset_align || longest > 1024 ||
+        getenv("MUSCLE_CUDA_FORCE_SLABS") || getenv("MUSCLE_CUDA_FORCE_BATCH_COLS") ||
+        !std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; })))
+        return 0;
     std::size_t freeBytes = 0, totalBytes = 0;
     if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess)
         return 0;
-    const std::size_t lookup = consistencyTileCells(residues, longest, true) * sizeof(float);
+    const std::size_t lookup = consistencyTileCells(residues, longest, true, n > 1024) * sizeof(float);
     const std::size_t fixed = (std::size_t(1) << 29) + lookup + (residues * n + 1) * sizeof(unsigned);
     const std::size_t budget = freeBytes - freeBytes / 4;
     const std::size_t perEdge = sizeof(Link) + 2 * sizeof(Neighbor) + 2 * sizeof(Term) + 2 * sizeof(float);
@@ -101,7 +106,7 @@ void visitRetainedCsr(const MPCFlat &m, const std::vector<unsigned> &start,
     }
 }
 
-void downloadIndexedPass(MPCFlat &m, const DeviceBuffer<float> &src,
+void downloadIndexedPass(MPCFlat &m, const StreamBuffer<float> &src,
     const std::vector<unsigned> &edgeBase, std::vector<float> &tile, unsigned iter, bool verify)
 {
     const unsigned pairs = unsigned(m.m_Pairs.size());
@@ -166,10 +171,13 @@ bool cudaBlockedConsistency(MPCFlat &m)
     if (retained.model != &m || retained.pairs != m.m_Pairs.size())
         return false;
     CudaBridgeSchedule plan[2];
-    if (n >= 48) {
+    const bool exactLarge = n > 1024;
+    if (exactLarge && !std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; }))
+        return false;
+    if (!exactLarge && n >= 48) {
         if (!BuildCudaBridgeSchedule(m, 0, plan[0]) || !BuildCudaBridgeSchedule(m, 1, plan[1]))
             return false;
-    } else {
+    } else if (!exactLarge) {
         // The CPU's exact pass visits every bridge in sequence order.
         for (auto &ps : plan) {
             ps.weight.assign(n, 1);
@@ -212,7 +220,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
     // A CPU retry can resume only after a result has been published to the model.
     unsigned publishedPasses = 0;
     try {
-        const unsigned tileRows = unsigned(consistencyTileCells(residues, longest, indexed) / residues);
+        const unsigned tileRows = unsigned(consistencyTileCells(residues, longest, indexed, exactLarge) / residues);
         if (longest > tileRows)
             return false;
         std::vector<unsigned> owners(residues);
@@ -251,14 +259,17 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 const unsigned *rows, const Entry *entries) {
                 countCsrRows(g, d, size, rows, entries, offsets.ptr);
             });
-            prefixCsrRows(offsets.ptr, ds.ptr, n, residues);
-            termCapacity = 0;
-            for (unsigned iter = 0; iter < 2; ++iter) {
+            // Keep CUB scratch on this worker's stream across the index and both passes.
+            auto &scratch = cw.sortScratch;
+            scratch.reserve(std::max(csrScanBytes(unsigned(cells)), csrScanBytes(residues + 1)));
+            prefixCsrRows(offsets.ptr, ds.ptr, n, residues, scratch.ptr, scratch.capacity);
+            if (!exactLarge) termCapacity = 0;
+            for (unsigned iter = 0; !exactLarge && iter < 2; ++iter) {
                 const auto &ids = plan[iter].active;
                 active.upload(ids.data(), ids.size());
                 termStarts[iter].reserve(residues + 1);
                 const unsigned used = activeTermStarts(offsets.ptr, termStarts[iter].ptr, n,
-                    residues, active.ptr, unsigned(ids.size()));
+                    residues, active.ptr, unsigned(ids.size()), scratch.ptr, scratch.capacity);
                 CudaStats().bytesToHost += sizeof(used);
                 termCapacity = std::max(termCapacity, used);
             }
@@ -310,25 +321,29 @@ bool cudaBlockedConsistency(MPCFlat &m)
         std::vector<float> download(keepInVram ? 0 : downloadSize);
         for (unsigned iter = 0; iter < 2; ++iter) {
             const unsigned pairs = unsigned(m.m_Pairs.size());
-            if (!verify)
+            if (!verify && !CudaResidentWorker())
                 ProgressStep(0, pairs, "Consistency (%u/%u)", iter + 1, 2u);
             auto &ps = plan[iter];
             auto &src = iter ? b : a;
             auto &dst = iter ? a : b;
-            weight.upload(ps.weight.data(), n);
-            mate.upload(ps.mate.data(), n);
-            active.upload(ps.active.data(), ps.active.size());
-            blocked.upload(ps.blocked.data(), ps.blocked.size());
-            g.weight = weight.ptr;
-            g.mate = mate.ptr;
-            g.active = active.ptr;
-            g.blocked = blocked.ptr;
-            g.activeCount = unsigned(ps.active.size());
-            bounds.reserve(residues * ((g.activeCount + 23) / 24 + 1));
-            g.bounds = bounds.ptr;
             const unsigned *bySequence = indexed ? cw.offsets.ptr : nullptr;
-            groupTerms(g, src.ptr, indexed ? termStarts[iter].ptr : nullptr, bySequence);
-            checkCuda(cudaGetLastError());
+            if (exactLarge) {
+                gatherExactTerms(g, src.ptr, 2 * nnz);
+            } else {
+                weight.upload(ps.weight.data(), n);
+                mate.upload(ps.mate.data(), n);
+                active.upload(ps.active.data(), ps.active.size());
+                blocked.upload(ps.blocked.data(), ps.blocked.size());
+                g.weight = weight.ptr;
+                g.mate = mate.ptr;
+                g.active = active.ptr;
+                g.blocked = blocked.ptr;
+                g.activeCount = unsigned(ps.active.size());
+                bounds.reserve(residues * ((g.activeCount + 23) / 24 + 1));
+                g.bounds = bounds.ptr;
+                groupTerms(g, src.ptr, indexed ? termStarts[iter].ptr : nullptr, bySequence);
+                checkCuda(cudaGetLastError());
+            }
             for (unsigned lo = 0; lo + 1 < n; ) {
                 unsigned hi = lo + 1;
                 while (hi + 1 < n && start[hi + 1] - start[lo] <= tileRows)
@@ -336,13 +351,25 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 const unsigned rows = start[hi] - start[lo], edges = firstEdge[hi] - firstEdge[lo];
                 if (edges) {
                     checkCuda(cudaMemset(dense.ptr, 0, std::size_t(rows) * residues * sizeof(float)));
-                    updateTile(g, src.ptr, dst.ptr, start[lo], rows, firstEdge[lo], edges, bySequence);
+                    if (exactLarge)
+                        updateExactTile(g, src.ptr, dst.ptr, lo, hi, start[lo], rows, bySequence);
+                    else {
+                        bool hasBlocked = false, hasPooled = false;
+                        for (unsigned x = lo; x < hi && !(hasBlocked && hasPooled); ++x) {
+                            const auto first = ps.blocked.begin() + size_t(x) * n + x + 1;
+                            const auto end = ps.blocked.begin() + size_t(x + 1) * n;
+                            hasBlocked |= std::find(first, end, 1) != end;
+                            hasPooled |= std::find(first, end, 0) != end;
+                        }
+                        updateTile(g, src.ptr, dst.ptr, start[lo], rows, firstEdge[lo], edges,
+                            bySequence, hasBlocked, hasPooled);
+                    }
                     checkCuda(cudaGetLastError());
                 }
                 lo = hi;
             }
-            checkCuda(cudaDeviceSynchronize());
-            if (!verify)
+            checkCuda(cudaStreamSynchronize(nullptr));
+            if (!verify && !CudaResidentWorker())
                 ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, 2u);
 
             if (keepInVram) {
@@ -403,9 +430,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 }
             }
         }
-        (n < 48 ? CudaStats().directConsPasses : CudaStats().blockedConsPasses) += 2u;
+        (exactLarge ? CudaStats().largeConsPasses : n < 48 ? CudaStats().directConsPasses : CudaStats().blockedConsPasses) += 2u;
         Log("CUDA %s consistency: %u sequences, %u entries, 2 iterations\n",
-            n < 48 ? "direct" : (indexed ? "indexed" : "blocked"), n, nnz);
+            exactLarge ? "resident exact" : n < 48 ? "direct" : (indexed ? "indexed" : "blocked"), n, nnz);
         return true;
     } catch (const std::exception &e) {
         if (checked)
@@ -427,25 +454,32 @@ bool cudaBlockedConsistency(MPCFlat &m)
 
 PairHmmWorkspace &pairHmmWorkspace()
 {
+    if (CudaResidentWorker()) {
+        static thread_local PairHmmWorkspace local;
+        return local;
+    }
     static PairHmmWorkspace ws;
     return ws;
 }
 
 ConsistencyWorkspace &consWorkspace()
 {
+    if (CudaResidentWorker()) {
+        static thread_local ConsistencyWorkspace local;
+        return local;
+    }
     static ConsistencyWorkspace cw;
     return cw;
 }
 
 RetainedPosteriors &retainedPosteriors()
 {
+    if (CudaResidentWorker()) {
+        static thread_local RetainedPosteriors local;
+        return local;
+    }
     static RetainedPosteriors ret;
     return ret;
-}
-
-void InitPairHmmExpTable()
-{
-    pairHmmWorkspace().initExp();
 }
 
 void ReleasePairHmmWorkspace()
@@ -470,7 +504,7 @@ bool useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs
     const std::vector<IdPair> &pairs, std::vector<Prepared> &work)
 {
     const unsigned n = GetGlobalMSSeqCount();
-    if (!optset_super5 || n < 64 || ws.inputTableDeclined)
+    if (!optset_super5 || n < 64 || ws.inputTableDeclined || CudaResidentWorker())
         return false;
     if (ws.inputOffsets.empty()) {
         std::vector<unsigned> starts(n+1);
@@ -731,6 +765,7 @@ bool CudaDirectConsistency(MPCFlat &m)
     }
     CudaReleaseBuildPost(&m);
     if (n > 1024 && optset_align) {
+        if (retained.model == &m && cudaBlockedConsistency(m)) return true;
         consWorkspace().clear();
         return CudaLargeConsistency(m);
     }
@@ -799,14 +834,14 @@ bool CudaDirectConsistency(MPCFlat &m)
         b.reserve(nnz);
         for (unsigned iter = 0; iter < iterations; ++iter) {
             const unsigned pairs = unsigned(m.m_Pairs.size());
-            if (!verify)
+            if (!verify && !CudaResidentWorker())
                 ProgressStep(0, pairs, "Consistency (%u/%u)", iter + 1, iterations);
-            DeviceBuffer<float> &src = iter % 2 ? b : a, &dst = iter % 2 ? a : b;
+            StreamBuffer<float> &src = iter % 2 ? b : a, &dst = iter % 2 ? a : b;
             runDirectIteration(dl.ptr, dn.ptr, dr.ptr, src.ptr, dst.ptr, ws.matrix.ptr, residues, nnz, 1.f / n);
             checkCuda(cudaGetLastError());
             if (!verify) {
-                checkCuda(cudaDeviceSynchronize());
-                ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, iterations);
+                checkCuda(cudaStreamSynchronize(nullptr));
+                if (!CudaResidentWorker()) ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, iterations);
             }
             if (!verify && iter == 0 && iterations == 2)
                 continue;

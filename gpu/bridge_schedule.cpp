@@ -30,7 +30,7 @@ static bool cudaTargetsFit(MPCFlat &M,uint X,uint Lo,uint Hi,uint MaxKeys,size_t
 bool BuildCudaBridgeSchedule(MPCFlat &m,unsigned iter,CudaBridgeSchedule &out)
 	{
 	const unsigned n=m.GetSeqCount();
-	if (n<48 || n>1024 || omp_in_parallel()) return false;
+	if (n<48 || n>1024 || (omp_in_parallel() && !CudaResidentWorker())) return false;
 	unsigned longest=0;
 	for (unsigned i=0;i<n;++i) longest=max(longest,m.GetSeqLength(i));
 	const size_t rowBudget=EffectiveRowBudget(longest), workBudget=EffectiveWorkerBudget(longest);

@@ -11,6 +11,22 @@ struct alignas(16) BpPairDesc {
     std::uint64_t rowBaseAndFlag;
 };
 
+struct BpScatterInput {
+    const unsigned *sequenceIds1, *sequenceIds2;
+    const std::uint16_t *lengths;
+    const std::uint64_t *valuesBase, *rowsBase, *transRowsBase;
+    const unsigned *map1, *map2;
+    const unsigned *rows, *transRows;
+    const std::uint16_t *cols, *transCols;
+    const float *probs, *transProbs;
+    unsigned seqCount, n2, cols2, stride;
+};
+
+std::size_t buildPostSortBytes(unsigned count, int bits);
+void scatterBuildPost(const BpScatterInput &input, std::size_t firstPair, unsigned pairCount,
+    const unsigned *starts, unsigned *keys, float *values, unsigned *sortedKeys, float *sortedValues,
+    unsigned count, int bits, void *scratch, std::size_t scratchBytes, float *post);
+
 struct BpTransJob {
     std::uint64_t srcValBase;
     std::uint64_t srcRowBase;

@@ -1,17 +1,18 @@
 --- src/uclust.cpp
 +++ integration/uclust.cpp
-@@ -4,7 +4,9 @@
+@@ -4,7 +4,10 @@
  #include "hmmrolling.h"
  #include "hmmsimd.h"
  #include "mega.h"
 -#include "hmmbatchavx2.h"
 +#include "dispatch.h"
 +#include "cuda_clustering.h"
++#include "cuda_small_clusters.h"
 +#include "cuda_usorter.h"
  
  float UClust::AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path)
  	{
-@@ -182,6 +184,8 @@
+@@ -182,6 +185,8 @@
  			TargetBatch = min(TargetBatch, max(8u, 2u*IndexSize));
  		const uint Count = min(TargetBatch, uint(Order.size())-First);
  		End = Start + Count;
@@ -20,7 +21,7 @@
  #pragma omp parallel for num_threads(Threads) schedule(dynamic, 1)
  		for (int j = 0; j < (int) Count; ++j)
  			{
-@@ -195,11 +199,37 @@
+@@ -195,11 +200,37 @@
  			T.Hit = UINT_MAX;
  			T.Deferred.clear();
  			T.Path.clear();
@@ -59,7 +60,7 @@
  				if (EA == RetryScore)
  					{
  					T.Deferred.assign(T.Tried.begin()+k,T.Tried.end());
-@@ -275,10 +305,24 @@
+@@ -275,10 +306,24 @@
  		Starts[Count] = Tasks.size();
  		if (!Tasks.empty())
  			{
@@ -84,7 +85,7 @@
  				D.EA = ScoreCentroid(*Seqs[D.Query],*Seqs[D.Target],
  				  WorkerScratch[omp_get_thread_num()],U.m_MinEA,D.Path);
  				}
-@@ -434,7 +478,7 @@
+@@ -434,7 +479,7 @@
  					if (!ranks[p].empty())
  						tasks[count++] = {m_InputSeqs->GetSequence(FragIndexes[k+p]),
  						  m_InputSeqs->GetSequence(ranks[p][0]), p};
@@ -93,7 +94,7 @@
  				  [&](size_t p, float ea, uint, uint, const AlnSpanStats &) { firstEA[p] = ea; });
  				}
  #endif
-@@ -532,6 +576,8 @@
+@@ -532,6 +577,8 @@
  	if (!QueryOrder) InputSeqs.GetLengthOrder(LengthOrder);
  	const vector<uint> &Order = QueryOrder ? *QueryOrder : LengthOrder;
  	const uint QueryCount = SIZE(Order);
@@ -102,7 +103,17 @@
  #if MUSCLE_HMM_SIMD
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
  #endif
-@@ -628,6 +674,65 @@
+@@ -623,11 +670,75 @@
+ void UClust::ClusterShard(const vector<uint> &Queries, const vector<uint> &BandRank, uint MinBand,
+   uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
+ 	{
++	// Independent shards never share centroid state. A bounded number can
++	// score on their own default streams while the remaining workers use
++	// the shared scorer or their CPU packet scratch.
++	CudaClusterWorkerScope shardWorker(CudaBatchDeviceEligible() && Stride > 1 &&
++	  omp_get_thread_num() < int(CudaScoreWorkerLimit()));
+ 	USorter Bands[4];
+ 	for (auto &B : Bands) B.Init();
  	vector<uint> Cand, Ranked(MAX_REJECTS), WordCounts;
  	vector<float> Scores(MAX_REJECTS);
  	vector<string> Paths(MAX_REJECTS);
@@ -168,28 +179,14 @@
  	for (size_t k = First; k < Queries.size(); k += Stride)
  		{
  		const uint q = Queries[k];
-@@ -642,28 +747,51 @@
+@@ -642,28 +753,57 @@
  			}
  		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
  		const bool Relaxed = MinEA < m_MinEA;
 -		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
--		uint Count = 0;
--		auto collect = [&](uint band, uint probe)
--			{
--			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
--			Bands[band].SearchSeq(X.GetBytePtr(), L, Cand, WordCounts, probe);
--			for (uint t : Cand)
--				{
--				const uint LT = m_InputSeqs->GetSeqLength(t);
--				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
--				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
--					continue;
--				Ranked[Count++] = t;
--				if (Count == MAX_REJECTS) break;
--				}
 +		if (device && k >= batchEnd)
 +			{
-+			const uint n = uint(min(size_t(128), 1+(Queries.size()-1-k)/Stride));
++			const uint n = uint(min(size_t(32), 1+(Queries.size()-1-k)/Stride));
 +			batchStart = k;
 +			batchEnd = k+size_t(n)*Stride;
 +			vector<uint> queries(n);
@@ -215,7 +212,26 @@
 +			CudaPrefetchShard(*m_InputSeqs, queries, targets, thresholds, BatchHmmEnabled(m_MillionScale), prefetched);
 +			}
 +		ShardRank *snapshot = device ? &snapshots[(k-batchStart)/Stride] : nullptr;
-+		const uint Count = rank(X,b,Relaxed,Ranked.data(),Cand,WordCounts,snapshot);
+ 		uint Count = 0;
+-		auto collect = [&](uint band, uint probe)
+-			{
+-			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
+-			Bands[band].SearchSeq(X.GetBytePtr(), L, Cand, WordCounts, probe);
+-			for (uint t : Cand)
+-				{
+-				const uint LT = m_InputSeqs->GetSeqLength(t);
+-				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
+-				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
+-					continue;
+-				Ranked[Count++] = t;
+-				if (Count == MAX_REJECTS) break;
+-				}
++		const bool unchanged = snapshot && snapshot->counts[0].size() == Bands[b].m_IndexSeqIndexes.size() &&
++		  (MinBand != 0 || !m_DomainPolicy.IsActive() || b == 3 ||
++		  snapshot->counts[1].size() == Bands[b+1].m_IndexSeqIndexes.size());
++		if (unchanged)
++			for (const auto &t : prefetched[(k-batchStart)/Stride]) Ranked[Count++] = t.target;
++		else Count = rank(X,b,Relaxed,Ranked.data(),Cand,WordCounts,snapshot);
 +		auto cached = [&](uint target) -> const CudaShardTrial *
 +			{
 +			if (!device || prefetched.empty()) return nullptr;
@@ -238,7 +254,7 @@
  #if MUSCLE_HMM_SIMD
  			if (!Mega::m_Loaded)
  				{
-@@ -686,9 +814,14 @@
+@@ -686,9 +826,14 @@
  			else
  				{
  				BatchHmmTask tasks[MAX_REJECTS];
@@ -255,3 +271,16 @@
  				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
  				for (uint r = 1; r < Count; ++r)
  					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)
+@@ -697,7 +842,11 @@
+ 			}
+ 		else
+ #endif
+-		if (ScoreThreads > 1 && Count > 1)
++		if (ScoreThreads > 1 && Count > 1 &&
++		  (!device || !std::all_of(Ranked.begin(),Ranked.begin()+Count,[&](uint t) {
++		      const auto *trial=cached(t);
++		      return trial && trial->scalar>=0;
++		  })))
+ 			{
+ 			const uint Team = min(ScoreThreads, Count);
+ #pragma omp parallel num_threads(Team)

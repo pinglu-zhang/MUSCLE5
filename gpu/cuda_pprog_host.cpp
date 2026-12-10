@@ -29,14 +29,14 @@ namespace {
 using namespace gpu_pairs;
 
 struct PProgWorkspace {
-    DeviceBuffer<float> post, bottomEdge, rightEdge, corners;
-    DeviceBuffer<std::int16_t> col1ToPos1;
-    DeviceBuffer<unsigned> masks;
+    StreamBuffer<float> post, bottomEdge, rightEdge, corners;
+    StreamBuffer<std::int16_t> col1ToPos1;
+    StreamBuffer<unsigned> masks;
     CappedPinnedBuffer<unsigned> hostMasks;
-    DeviceBuffer<std::uint32_t> pos2ToCol2;
-    DeviceBuffer<PProgPairDesc> pairDescs;
-    DeviceBuffer<std::uint64_t> tb;
-    DeviceBuffer<char> dOutPack, oldPath;
+    StreamBuffer<std::uint32_t> pos2ToCol2;
+    StreamBuffer<PProgPairDesc> pairDescs;
+    StreamBuffer<std::uint64_t> tb;
+    StreamBuffer<char> dOutPack, oldPath;
     CappedPinnedBuffer<char> hOutPack;
 
     void clear()
@@ -59,6 +59,10 @@ struct PProgWorkspace {
 
 PProgWorkspace &pprogWorkspace()
 {
+    if (CudaResidentWorker()) {
+        static thread_local PProgWorkspace local;
+        return local;
+    }
     static PProgWorkspace pws;
     return pws;
 }

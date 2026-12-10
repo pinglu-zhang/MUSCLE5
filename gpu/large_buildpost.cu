@@ -1,6 +1,7 @@
 #include "large_buildpost.h"
 #include "cuda_pair_types.h"
 #include <cuda_runtime.h>
+#include <cub/device/device_radix_sort.cuh>
 #include <stdexcept>
 
 namespace gpu_pairs {
@@ -424,6 +425,66 @@ __global__ void expandLeaf(unsigned ly, const std::uint32_t *rows,
     __syncthreads();
     for (unsigned k = rows[x] + threadIdx.x; k < rows[x+1]; k += blockDim.x)
         row[cols[k]] = probs[k];
+}
+
+// Each pair writes a distinct interval in the original (s1,s2) order.
+__global__ void mapSparseCells(BpScatterInput input, size_t firstPair, const unsigned *starts,
+    unsigned *keys, float *values)
+{
+    const size_t index = firstPair + blockIdx.x;
+    const unsigned s1 = unsigned(index / input.n2), s2 = unsigned(index % input.n2);
+    const unsigned u = input.sequenceIds1[s1], v = input.sequenceIds2[s2];
+    const unsigned lo = min(u, v), hi = max(u, v);
+    const size_t pair = size_t(lo) * (2ULL * input.seqCount - lo - 1) / 2 + (hi - lo - 1);
+    const bool transposed = u > v;
+    const auto *rows = transposed ? input.transRows + input.transRowsBase[pair] :
+        input.rows + input.rowsBase[pair];
+    const auto *cols = (transposed ? input.transCols : input.cols) + input.valuesBase[pair];
+    const float *probs = (transposed ? input.transProbs : input.probs) + input.valuesBase[pair];
+    const unsigned *left = input.map1 + size_t(s1) * input.stride;
+    const unsigned *right = input.map2 + size_t(s2) * input.stride;
+    const unsigned first = starts[blockIdx.x];
+    for (unsigned x = threadIdx.x; x < input.lengths[u]; x += blockDim.x) {
+        const unsigned row = left[x] * input.cols2;
+        for (unsigned k = rows[x]; k < rows[x + 1]; ++k) {
+            keys[first + k] = row + right[cols[k]];
+            values[first + k] = probs[k];
+        }
+    }
+}
+
+// Stable radix sorting retains the CPU pair order for every output cell.
+// One thread performs each cell's ordered additions, continuing across batches.
+__global__ void addSortedCells(const unsigned *keys, const float *values, unsigned count, float *post)
+{
+    const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= count || (k && keys[k - 1] == keys[k])) return;
+    const unsigned cell = keys[k];
+    float sum = post[cell];
+    for (unsigned i = k; i < count && keys[i] == cell; ++i)
+        sum = __fadd_rn(sum, values[i]);
+    post[cell] = sum;
+}
+
+std::size_t buildPostSortBytes(unsigned count, int bits)
+{
+    size_t bytes = 0;
+    checkBpCuda(cub::DeviceRadixSort::SortPairs(nullptr, bytes,
+        static_cast<const unsigned *>(nullptr), static_cast<unsigned *>(nullptr),
+        static_cast<const float *>(nullptr), static_cast<float *>(nullptr), int(count), 0, bits));
+    return bytes;
+}
+
+void scatterBuildPost(const BpScatterInput &input, size_t firstPair, unsigned pairCount,
+    const unsigned *starts, unsigned *keys, float *values, unsigned *sortedKeys, float *sortedValues,
+    unsigned count, int bits, void *scratch, size_t scratchBytes, float *post)
+{
+    mapSparseCells<<<pairCount, 128>>>(input, firstPair, starts, keys, values);
+    checkBpCuda(cudaGetLastError());
+    checkBpCuda(cub::DeviceRadixSort::SortPairs(scratch, scratchBytes, keys, sortedKeys,
+        values, sortedValues, int(count), 0, bits));
+    addSortedCells<<<(count + 255) / 256, 256>>>(sortedKeys, sortedValues, count, post);
+    checkBpCuda(cudaGetLastError());
 }
 
 void launchBuildPostLeaf(unsigned lx, unsigned ly, const std::uint32_t *rows,

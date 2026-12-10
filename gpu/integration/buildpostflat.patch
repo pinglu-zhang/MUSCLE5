@@ -23,7 +23,7 @@
  
  bool MPCFlat::PrepareRefinementPosts()
  	{
-+	if (g_UseCudaBackend && !omp_in_parallel())
++	if (g_UseCudaBackend && CudaProfileEnabled())
 +		{
 +		bool prepared;
 +		if (CudaResidentRefinementPosts(*this, prepared)) return prepared;

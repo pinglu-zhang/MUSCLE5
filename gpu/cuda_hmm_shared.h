@@ -14,22 +14,22 @@
 #include <vector>
 
 struct PairHmmWorkspace {
-    DeviceBuffer<gpu_pairs::Model> model;
-    DeviceBuffer<byte> seq;
-    DeviceBuffer<gpu_pairs::Edge> edges;
-    DeviceBuffer<float> expTable, matrix, boundary;
-    DeviceBuffer<unsigned> rows, used;
-    DeviceBuffer<gpu_pairs::Job> jobs;
-    DeviceBuffer<gpu_pairs::Result> results;
-    DeviceBuffer<gpu_pairs::Entry> entries;
-    DeviceBuffer<char> paths, packedPaths;
-    DeviceBuffer<unsigned> traceOffsets, localStarts;
+    StreamBuffer<gpu_pairs::Model> model;
+    StreamBuffer<byte> seq;
+    StreamBuffer<gpu_pairs::Edge> edges;
+    StreamBuffer<float> expTable, matrix, boundary;
+    StreamBuffer<unsigned> rows, used;
+    StreamBuffer<gpu_pairs::Job> jobs;
+    StreamBuffer<gpu_pairs::Result> results;
+    StreamBuffer<gpu_pairs::Entry> entries;
+    StreamBuffer<char> paths, packedPaths;
+    StreamBuffer<unsigned> traceOffsets, localStarts;
     gpu_pairs::Model hostModel{};
     bool hasHostModel = false;
     // SetGlobalInputMS installs immutable ungapped rows for the command.
-    DeviceBuffer<byte> inputLetters;
-    DeviceBuffer<gpu_pairs::Edge> inputEdges;
-    DeviceBuffer<unsigned> inputStarts;
+    StreamBuffer<byte> inputLetters;
+    StreamBuffer<gpu_pairs::Edge> inputEdges;
+    StreamBuffer<unsigned> inputStarts;
     std::unordered_map<const byte *, unsigned> inputOffsets;
     bool inputEdgesReady = false, inputTableDeclined = false;
 
@@ -42,10 +42,13 @@ struct PairHmmWorkspace {
     {
         if (expTable.ptr)
             return;
-        std::vector<float> lut(5 * gpu_pairs::ExpScale + 1);
-        float (*volatile hostExp)(float) = ::expf;
-        for (unsigned k = 0; k < lut.size(); ++k)
-            lut[k] = hostExp(-float(k) / gpu_pairs::ExpScale);
+        static const std::vector<float> lut = [] {
+            std::vector<float> table(5 * gpu_pairs::ExpScale + 1);
+            float (*volatile hostExp)(float) = ::expf;
+            for (unsigned k = 0; k < table.size(); ++k)
+                table[k] = hostExp(-float(k) / gpu_pairs::ExpScale);
+            return table;
+        }();
         expTable.upload(lut.data(), lut.size());
     }
 
@@ -91,8 +94,8 @@ struct SavedCsr {
         unsigned entries;
     };
     std::vector<Source> sources;
-    DeviceBuffer<gpu_pairs::Entry> entries;
-    DeviceBuffer<unsigned> rows;
+    StreamBuffer<gpu_pairs::Entry> entries;
+    StreamBuffer<unsigned> rows;
 };
 
 struct RetainedPosteriors {
@@ -117,15 +120,15 @@ struct RetainedPosteriors {
 };
 
 struct ConsistencyWorkspace {
-    DeviceBuffer<gpu_pairs::Link> links;
-    DeviceBuffer<gpu_pairs::Neighbor> neighbors;
-    DeviceBuffer<gpu_pairs::Term> terms;
-    DeviceBuffer<float> a, b;
-    DeviceBuffer<unsigned> ds, owner, weight, mate, active, bounds;
-    DeviceBuffer<unsigned> termStarts[2];
-    DeviceBuffer<unsigned> offsets, keys, ids, sortKeysOut, sortIdsOut;
-    DeviceBuffer<byte> blocked, sortScratch;
-    DeviceBuffer<gpu_pairs::CsrPair> descriptors;
+    StreamBuffer<gpu_pairs::Link> links;
+    StreamBuffer<gpu_pairs::Neighbor> neighbors;
+    StreamBuffer<gpu_pairs::Term> terms;
+    StreamBuffer<float> a, b;
+    StreamBuffer<unsigned> ds, owner, weight, mate, active, bounds;
+    StreamBuffer<unsigned> termStarts[2];
+    StreamBuffer<unsigned> offsets, keys, ids, sortKeysOut, sortIdsOut;
+    StreamBuffer<byte> blocked, sortScratch;
+    StreamBuffer<gpu_pairs::CsrPair> descriptors;
 
     void clear()
     {
@@ -172,7 +175,6 @@ struct Prepared {
 PairHmmWorkspace &pairHmmWorkspace();
 ConsistencyWorkspace &consWorkspace();
 RetainedPosteriors &retainedPosteriors();
-void InitPairHmmExpTable();
 
 void syncPairHmmModel(PairHmmWorkspace &ws);
 bool useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs,
@@ -298,7 +300,7 @@ void runPairHmmBatch(
     std::stable_sort(work.begin(), work.end(), [](const Prepared &a, const Prepared &b) {
         if (a.rolling != b.rolling) return !a.rolling;
         if (a.job.radius != b.job.radius) return a.job.radius < b.job.radius;
-        return a.job.ny / 32 < b.job.ny / 32;
+        return (a.job.ny-1) / 64 < (b.job.ny-1) / 64;
     });
 
     try {
@@ -331,9 +333,8 @@ void runPairHmmBatch(
         if (skipHostSparse)
             keep->hostSkipped = true;
 
-        // About a thousand CTAs fill an A100. Limit scratch for short pairs
-        // without cutting concurrency for long rolling jobs.
-        const std::uint64_t cellsForGrid = (workCells/work.size())*1024;
+        // Group several CTA waves per launch while bounding the DP scratch in VRAM.
+        const std::uint64_t cellsForGrid = (workCells/work.size())*3072;
         unsigned maxCells = unsigned(std::max<std::uint64_t>(128u<<20,
             std::min<std::uint64_t>(cellsForGrid,768u<<20)));
         std::size_t freeBytes = 0, totalBytes = 0;
@@ -354,7 +355,7 @@ void runPairHmmBatch(
                 const Prepared &cand = work[begin + jobs.size()];
                 if (cand.rolling != rolling || cand.job.radius != radius)
                     break;
-                if (jobs.size() >= 256 && (cand.job.ny-1)/64 != (work[begin].job.ny-1)/64)
+                if (jobs.size() >= 1024 && (cand.job.ny-1)/64 != (work[begin].job.ny-1)/64)
                     break;
                 gpu_pairs::Job j = cand.job;
                 const std::uint64_t n = std::uint64_t(gpu_pairs::tiles(j.nx)) * gpu_pairs::tiles(j.ny) *
@@ -393,6 +394,8 @@ void runPairHmmBatch(
             gpu_pairs::DeviceBatch b{ws.model.ptr, dSeq, dEdges, ws.expTable.ptr, ws.jobs.ptr,
                 ws.matrix.ptr, needSparse ? ws.rows.ptr : nullptr, needSparse ? ws.used.ptr : nullptr,
                 ws.results.ptr, nullptr, ws.boundary.ptr, needPath ? ws.paths.ptr : nullptr};
+            const bool batchTrace = needPath && !fused && count >= 64;
+            if (batchTrace) b.paths = nullptr;
             const double before = trace ? CudaClockSeconds() : 0.0;
             if (fused)
                 gpu_pairs::launchBatchScores(b, count, maxY, wantSpan);
@@ -401,6 +404,11 @@ void runPairHmmBatch(
             else
                 gpu_pairs::launchPosterior(b, count, 32 * ((maxY + 32) / 32), maxX, band, needPath, needSparse);
             checkCuda(cudaGetLastError());
+            if (batchTrace) {
+                b.paths = ws.paths.ptr;
+                gpu_pairs::launchTraceBatchPaths(b, count);
+                checkCuda(cudaGetLastError());
+            }
             if (wantSpan && !fused) {
                 gpu_pairs::launchSpans(b, count);
                 checkCuda(cudaGetLastError());
@@ -523,7 +531,8 @@ void runPairHmmBatch(
         }
         const unsigned nDone = unsigned(std::count(done.begin(), done.end(), 1));
         if (trace) {
-            ProgressLog("CUDA timing: pairs=%u total=%.4fs hmm_ea=%.4fs pack_copy=%.4fs install=%.4fs (band attempts=%u retries=%u)\n",
+            auto logTiming = CudaResidentWorker() ? Log : ProgressLog;
+            logTiming("CUDA timing: pairs=%u total=%.4fs hmm_ea=%.4fs pack_copy=%.4fs install=%.4fs (band attempts=%u retries=%u)\n",
                 nDone, CudaClockSeconds() - start, kernel, transfer, install, attempts, retries);
         }
         stats.attempts += attempts;

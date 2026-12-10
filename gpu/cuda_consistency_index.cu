@@ -88,17 +88,13 @@ void checked(cudaError_t status)
     if (status != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(status));
 }
-void exclusiveSum(unsigned *array, int count)
+}
+std::size_t csrScanBytes(unsigned count)
 {
     size_t bytes = 0;
-    checked(cub::DeviceScan::ExclusiveSum(nullptr, bytes, array, array, count));
-    struct Scratch {
-        void *p = nullptr;
-        ~Scratch() { if (p && cudaFree(p) != cudaSuccess) cudaGetLastError(); }
-    } scratch;
-    checked(cudaMalloc(&scratch.p, bytes));
-    checked(cub::DeviceScan::ExclusiveSum(scratch.p, bytes, array, array, count));
-}
+    unsigned *array = nullptr;
+    checked(cub::DeviceScan::ExclusiveSum(nullptr, bytes, array, array, int(count)));
+    return bytes;
 }
 void countCsrRows(Graph graph, const CsrPair *pairs, unsigned count, const unsigned *rows,
     const Entry *entries, unsigned *offsets)
@@ -107,19 +103,20 @@ void countCsrRows(Graph graph, const CsrPair *pairs, unsigned count, const unsig
     checked(cudaGetLastError());
 }
 
-void prefixCsrRows(unsigned *offsets, unsigned *rowStarts, unsigned n, unsigned residues)
+void prefixCsrRows(unsigned *offsets, unsigned *rowStarts, unsigned n, unsigned residues,
+    void *scratch, std::size_t bytes)
 {
-    exclusiveSum(offsets, int(size_t(n) * residues + 1));
+    checked(cub::DeviceScan::ExclusiveSum(scratch, bytes, offsets, offsets, int(size_t(n) * residues + 1)));
     copyStarts<<<(residues + 256) / 256,256>>>(offsets, rowStarts, n, residues);
     checked(cudaGetLastError());
 }
 
 unsigned activeTermStarts(const unsigned *offsets, unsigned *starts, unsigned n,
-    unsigned residues, const unsigned *active, unsigned activeCount)
+    unsigned residues, const unsigned *active, unsigned activeCount, void *scratch, std::size_t bytes)
 {
     countActive<<<(residues + 3) / 4,128>>>(offsets, starts, n, residues, active, activeCount);
     checked(cudaGetLastError());
-    exclusiveSum(starts, int(residues+1));
+    checked(cub::DeviceScan::ExclusiveSum(scratch, bytes, starts, starts, int(residues + 1)));
     unsigned total;
     checked(cudaMemcpy(&total, starts + residues, sizeof(total), cudaMemcpyDeviceToHost));
     return total;

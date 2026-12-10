@@ -18,7 +18,7 @@
 +	if (!(g_UseCudaBackend && CudaProfileEnabled() &&
 +	  CudaBuildAndAlignAlns(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Score,Path)))
 +		{
-+		if (g_UseCudaBackend && !omp_in_parallel()) CudaEnsureHostSparsePosts(M);
++		if (g_UseCudaBackend && CudaProfileEnabled()) CudaEnsureHostSparsePosts(M);
 +		Score = AlignPost(M,MSA1,MSA2,UseRowPosts,OldPath,Gain,Path);
 +		}
  	if (ptrScore) *ptrScore = Score;

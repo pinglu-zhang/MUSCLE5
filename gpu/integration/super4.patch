@@ -39,7 +39,7 @@
  	for (uint c = 0; c < ClusterCount; ++c)
  		{
  		if (uniques[c] == 1)
-@@ -599,36 +604,84 @@
+@@ -599,36 +604,114 @@
  			AssertSameLabels(*m_ClusterMFAs[c]);
  			m_ClusterMSAs[c] = new MultiSequence;
  			m_ClusterMSAs[c]->Copy(*m_ClusterMFAs[c]);
@@ -58,6 +58,36 @@
  		ProgressStep(completed++,ClusterCount,"Align clusters");
 -		}
 +		};
++	// Each worker owns a model, a default CUDA stream and its scratch banks.
++	// The splits and output slots were assigned in input order above.
++	const uint gpuTeam = g_UseCudaBackend && serial.size() > 1 ?
++	  CudaClusterWorkerCount(*this, serial, pairs, Threads) : 1;
++	if (gpuTeam > 1)
++		{
++		opt(randomchaintree);
++		opt(input_order);
++		if (!opt_input_order) opt(tree_order);
++		const uint mxcsr = CaptureMxcsr();
++#pragma omp parallel num_threads(gpuTeam)
++			{
++			SyncMxcsr(mxcsr);
++			CudaClusterWorkerScope scope;
++			MPCFlat model;
++			model.m_AllowFastConvergence = fastConv;
++			model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
++			model.m_RefineIterCount = m_MPC.m_RefineIterCount;
++			model.m_D.m_Disable = m_MPC.m_D.m_Disable;
++#pragma omp for schedule(dynamic,1)
++			for (size_t k = 0; k < serial.size(); ++k)
++				{
++				const uint c = serial[k];
++				align(c,model,&refineBits[c]);
++#pragma omp critical(super4_cluster_progress)
++				ProgressStep(completed++,ClusterCount,"Align clusters");
++				}
++			}
++		nextSerial = serial.size();
++		}
 +	const bool overlap = g_UseCudaBackend && CudaProfileEnabled() && Threads >= 4 &&
 +	  !omp_get_dynamic() && !serial.empty() && small.size()-firstSmall >= 2;
 +	if (!overlap)
@@ -144,7 +174,7 @@
  	}
  
  void Super4::DeleteClusterMSAs()
-@@ -811,7 +864,7 @@
+@@ -811,7 +894,7 @@
  			const Sequence *x = m_ConsensusSeqs.GetSequence(edge.Lo), *y = m_ConsensusSeqs.GetSequence(edge.Hi);
  			if (x->GetLength() && y->GetLength()) tasks.push_back({x,y,i});
  			}

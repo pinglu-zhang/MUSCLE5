@@ -11,7 +11,7 @@ constexpr unsigned kPostCol2Tile = 256;
 constexpr unsigned kPostWarpsPerBlock = 8;
 
 __global__ void expandProfileMaps(const unsigned *masks, unsigned n1, unsigned n2,
-    unsigned cols1, unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right)
+    unsigned cols1, unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right, unsigned *leftInverse)
 {
     const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (row >= n1 + n2) return;
@@ -28,8 +28,10 @@ __global__ void expandProfileMaps(const unsigned *masks, unsigned n1, unsigned n
         const unsigned col = 32 * w + lane;
         const unsigned bit = 1u << lane;
         const unsigned residue = pos + __popc(mask & (bit - 1));
-        if (lhs && col < cols)
-            left[size_t(col) * n1 + local] = (mask & bit) ? std::int16_t(residue) : -1;
+        if (lhs && col < cols) {
+            if (!leftInverse) left[size_t(col) * n1 + local] = (mask & bit) ? std::int16_t(residue) : -1;
+            else if (mask & bit) leftInverse[size_t(local)*stridePos2+residue] = col;
+        }
         else if (!lhs && (mask & bit))
             right[size_t(local) * stridePos2 + residue] = col;
         pos += __popc(mask);
@@ -86,11 +88,8 @@ __global__ void accumPosteriorFlat3Kernel(
     }
 }
 
-// In a zero tile the score at (i,j) is max(top[j], left[i]). Keep these
-// boundaries in the usual traceback allocation, two floats per lane.
 __device__ void tracePackedPath(unsigned lx, unsigned ly, unsigned tileCols,
-    const std::uint64_t *tb, char *path, unsigned *pathLen,
-    const unsigned *rowMasks = nullptr, const float *right = nullptr)
+    const std::uint64_t *tb, char *path, unsigned *pathLen)
 {
     unsigned r = lx, c = ly, n = 0;
     while (r || c) {
@@ -98,23 +97,10 @@ __device__ void tracePackedPath(unsigned lx, unsigned ly, unsigned tileCols,
         if (!r) step = 'Y';
         else if (!c) step = 'X';
         else {
-            const unsigned i = (r-1)&31, j = (c-1)&31;
-            const unsigned tr = (r-1)>>5, tc = (c-1)>>5;
-            const std::size_t tile = std::size_t(tr)*tileCols + tc;
-            const std::uint64_t *words = tb+tile*32;
-            if (rowMasks && !rowMasks[tile]) {
-                const float corner = tr && tc ? right[std::size_t(tc-1)*lx + tr*32-1] : 0.f;
-                const float above = __uint_as_float(unsigned(words[j]));
-                const float before = __uint_as_float(unsigned(words[i]>>32));
-                const float topPrev = j ? __uint_as_float(unsigned(words[j-1])) : corner;
-                const float leftPrev = i ? __uint_as_float(unsigned(words[i-1]>>32)) : corner;
-                const float best = fmaxf(above,before);
-                step = fmaxf(topPrev,leftPrev) == best ? 'B' :
-                    fmaxf(above,leftPrev) == best ? 'X' : 'Y';
-            } else {
-                const unsigned code = unsigned(words[j] >> (2*i)) & 3;
-                step = code == 0 ? 'B' : code == 1 ? 'X' : 'Y';
-            }
+            const unsigned i = (r - 1) & 31, j = (c - 1) & 31;
+            const size_t tile = size_t((r - 1) / 32) * tileCols + (c - 1) / 32;
+            const unsigned code = unsigned(tb[tile * 32 + j] >> (2 * i)) & 3;
+            step = code == 0 ? 'B' : code == 1 ? 'X' : 'Y';
         }
         if (step != 'Y') --r;
         if (step != 'X') --c;
@@ -143,7 +129,45 @@ __global__ void classifyProfileTiles(const float *post, unsigned lx, unsigned ly
 __global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *tb,
     char *path, unsigned *pathLen, const unsigned *rowMasks, const float *right)
 {
-    tracePackedPath(lx,ly,(ly+31)/32,tb,path,pathLen,rowMasks,right);
+    // The path is monotone. Load each visited tile once with a coalesced
+    // warp read, then trace its steps from registers.
+    const unsigned lane = threadIdx.x;
+    const unsigned tileCols = (ly + 31) / 32;
+    unsigned r = lx, c = ly, length = 0;
+    while (r && c) {
+        const unsigned tileRow = (r - 1) / 32, tileCol = (c - 1) / 32;
+        const size_t tile = size_t(tileRow) * tileCols + tileCol;
+        const auto word = tb[tile * 32 + lane];
+        const bool empty = rowMasks[tile] == 0;
+        const float corner = empty && tileRow && tileCol ?
+            right[size_t(tileCol - 1) * lx + tileRow * 32 - 1] : 0.f;
+        while (r > tileRow * 32 && c > tileCol * 32) {
+            const unsigned i = (r - 1) & 31, j = (c - 1) & 31;
+            char step;
+            if (empty) {
+                const float top = __uint_as_float(unsigned(word));
+                const float left = __uint_as_float(unsigned(word >> 32));
+                const float above = __shfl_sync(0xffffffff, top, j);
+                const float before = __shfl_sync(0xffffffff, left, i);
+                const float topPrev = j ? __shfl_sync(0xffffffff, top, j - 1) : corner;
+                const float leftPrev = i ? __shfl_sync(0xffffffff, left, i - 1) : corner;
+                const float best = fmaxf(above, before);
+                step = fmaxf(topPrev, leftPrev) == best ? 'B' :
+                    fmaxf(above, leftPrev) == best ? 'X' : 'Y';
+            } else {
+                const unsigned half = i < 16 ? unsigned(word) : unsigned(word >> 32);
+                const unsigned code = (__shfl_sync(0xffffffff, half, j) >> (2 * (i & 15))) & 3;
+                step = code == 0 ? 'B' : code == 1 ? 'X' : 'Y';
+            }
+            if (lane == 0) path[length] = step;
+            ++length;
+            if (step != 'Y') --r;
+            if (step != 'X') --c;
+        }
+    }
+    for (unsigned i = lane; i < r + c; i += 32)
+        path[length + i] = r ? 'X' : 'Y';
+    if (lane == 0) *pathLen = length + r + c;
 }
 
 // Within a row the recurrence is a prefix maximum of max(diagonal + posterior,
@@ -361,9 +385,9 @@ __global__ void computeCrossScoresKernel(
 } // namespace
 
 void launchProfileMaps(const unsigned *masks, unsigned n1, unsigned n2, unsigned cols1,
-    unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right)
+    unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right, unsigned *leftInverse)
 {
-    expandProfileMaps<<<(n1 + n2 + 3) / 4,128>>>(masks,n1,n2,cols1,cols2,stridePos2,left,right);
+    expandProfileMaps<<<(n1 + n2 + 3) / 4,128>>>(masks,n1,n2,cols1,cols2,stridePos2,left,right,leftInverse);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
@@ -409,24 +433,21 @@ void launchWavefrontAlnFlat(
             status = cudaGetLastError();
         }
         if (status == cudaSuccess) {
-            finishPackedPath<<<1,1>>>(lx,ly,d_tbPacked,d_revPath,d_pathLen,
+            finishPackedPath<<<1,32>>>(lx,ly,d_tbPacked,d_revPath,d_pathLen,
                 reinterpret_cast<const unsigned *>(d_corners),d_rightEdge);
             status = cudaGetLastError();
         }
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         return;
     }
-    static int configuredWarps = 0;
-    if (configuredWarps == 0) {
-        constexpr unsigned kSmem32 = 32u * 32u * 33u * sizeof(float);
+    static const unsigned configuredWarps = [] {
+        constexpr unsigned bytes = 32u * 32u * 33u * sizeof(float);
         if (cudaFuncSetAttribute(wavefrontAlnFlatKernel,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem32) == cudaSuccess) {
-            configuredWarps = 32;
-        } else {
-            cudaGetLastError();
-            configuredWarps = 8;
-        }
-    }
+                cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess)
+            return 32u;
+        cudaGetLastError();
+        return 8u;
+    }();
     const unsigned tileRows = (lx + 31u) / 32u;
     const unsigned tileCols = (ly + 31u) / 32u;
     const unsigned maxWaveTiles = (tileRows < tileCols) ? tileRows : tileCols;

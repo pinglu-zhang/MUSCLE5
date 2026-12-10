@@ -58,6 +58,24 @@ __device__ __forceinline__ unsigned cell(int i, int j, int tileCols)
 {
     return ((i/Tile*tileCols+j/Tile)*Tile+((i+j)&31))*Tile+(j&31);
 }
+
+__device__ void tracePairPath(DeviceBatch b, unsigned pair)
+{
+    const Job job = b.jobs[pair];
+    const float *matrix = b.matrix + job.cells;
+    const unsigned tileCols = (job.ny + 31) / 32;
+    char *path = b.paths + job.pathOffset;
+    int row = job.nx, col = job.ny;
+    unsigned length = 0;
+    while (row || col) {
+        const char dir = !row ? 'Y' : !col ? 'X' : char(matrix[cell(row-1,col-1,tileCols)]);
+        path[length++] = dir;
+        if (dir != 'Y') --row;
+        if (dir != 'X') --col;
+    }
+    b.results[pair].pathLength = length;
+}
+
 // expf8 in hmmbatchavx2.h. Every intermediate here corresponds to one AVX2
 // multiply, nearest-even round or FMA, including the sign-bit coefficient blend.
 __device__ __forceinline__ float batchExp(float x)
@@ -410,17 +428,7 @@ __global__ void posterior(DeviceBatch b)
         __syncthreads();
     }
     if (j==ny) b.results[pair].score=up;
-    if (Trace && j==0) {
-        int row=nx,col=ny;
-        unsigned n=0;
-        while (row || col) {
-            const char dir=!row?'Y':(!col?'X':char(matrix[cell(row-1,col-1,tileCols)]));
-            b.paths[job.pathOffset+n++]=dir;
-            if (dir!='Y') --row;
-            if (dir!='X') --col;
-        }
-        b.results[pair].pathLength=n;
-    }
+    if (Trace && j==0 && b.paths) tracePairPath(b, pair);
 }
 
 struct BandCell {
@@ -803,17 +811,7 @@ void rollingPosterior(DeviceBatch b, unsigned previousRadius)
         if (j == ny)
             b.results[pair].score = regM[s];
     }
-    if (Trace && tid == 0) {
-        int row = nx, col = ny;
-        unsigned n = 0;
-        while (row || col) {
-            const char dir = !row ? 'Y' : (!col ? 'X' : char(matrix[cell(row - 1, col - 1, tileCols)]));
-            b.paths[job.pathOffset + n++] = dir;
-            if (dir != 'Y') --row;
-            if (dir != 'X') --col;
-        }
-        b.results[pair].pathLength = n;
-    }
+    if (Trace && tid == 0 && b.paths) tracePairPath(b, pair);
 }
 
 template<int Threads, int Slots, bool Trace, bool Sparse>
@@ -842,6 +840,14 @@ void dispatchRollingMode(DeviceBatch b, int jobs, unsigned radius, bool trace, b
     else launchRollingPasses<Threads, Slots, false, false>(b, jobs, radius);
 }
 
+// A long serial traceback would leave the other threads of its HMM CTA idle.
+__global__ void traceBatchPaths(DeviceBatch b, unsigned count)
+{
+    const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= count) return;
+    tracePairPath(b, pair);
+}
+
 __global__ void packPaths(DeviceBatch b, const unsigned *offsets, char *packed)
 {
     const unsigned k = blockIdx.x, offset = offsets[k];
@@ -855,10 +861,12 @@ __global__ void pack(DeviceBatch b)
 {
     const Job job=b.jobs[blockIdx.x];
     const Result r=b.results[blockIdx.x];
+    if (!r.nnz) return;
     const int lane=threadIdx.x&31, tileCols=(job.ny+31)/32;
     const unsigned *offsets=b.rows+job.rows;
     const float *mat=b.matrix+job.cells;
     for (int i=threadIdx.x/32;i<job.nx;i+=blockDim.x/32) {
+        if (offsets[i] == offsets[i+1]) continue;
         unsigned out=r.start+offsets[i];
         for (int base=0;base<job.ny;base+=32) {
             const int j=base+lane;
@@ -928,6 +936,11 @@ void launchInputEdges(const Model *model, const unsigned char *letters,
     const unsigned *starts, unsigned count, Edge *edges)
 {
     inputEdges<<<(count + 127) / 128, 128>>>(model, letters, starts, count, edges);
+}
+
+void launchTraceBatchPaths(DeviceBatch b, unsigned jobs)
+{
+    traceBatchPaths<<<(jobs + 31) / 32, 32>>>(b, jobs);
 }
 
 void launchPackPaths(DeviceBatch b, unsigned count, const unsigned *offsets, char *packed)
