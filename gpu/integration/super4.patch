@@ -40,7 +40,7 @@
  	for (uint c = 0; c < ClusterCount; ++c)
  		{
  		if (uniques[c] == 1)
-@@ -599,36 +605,131 @@
+@@ -599,36 +605,133 @@
  			AssertSameLabels(*m_ClusterMFAs[c]);
  			m_ClusterMSAs[c] = new MultiSequence;
  			m_ClusterMSAs[c]->Copy(*m_ClusterMFAs[c]);
@@ -62,7 +62,7 @@
 +	// Each worker owns a model, a default CUDA stream and its scratch banks.
 +	// The splits and output slots were assigned in input order above.
 +	CudaSharedInputScope inputTables(g_UseCudaBackend && serial.size() > 1);
-+	vector<vector<uint>> queues;
++	vector<CudaClusterQueue> queues;
 +	if (g_UseCudaBackend) CudaPlanClusterWorkers(*this,serial,pairs,Threads,queues);
 +	const uint gpuTeam = uint(queues.size());
 +	if (gpuTeam > 1)
@@ -80,7 +80,6 @@
 +			{
 +			SyncMxcsr(mxcsr);
 +			const bool device = omp_get_thread_num() < int(gpuTeam);
-+			CudaClusterWorkerScope scope(device);
 +			MPCFlat model;
 +			model.m_AllowFastConvergence = fastConv;
 +			model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
@@ -96,7 +95,10 @@
 +				{
 +				// Respect a runtime thread limit smaller than the requested team.
 +				for (uint w = omp_get_thread_num(); w < gpuTeam; w += omp_get_num_threads())
-+					for (uint c : queues[w]) runCluster(c);
++					{
++					CudaClusterWorkerScope scope(true, queues[w].admittedBytes);
++					for (uint c : queues[w].clusters) runCluster(c);
++					}
 +				}
 +			else
 +				for (size_t k = nextHost.fetch_add(1); k < small.size(); k = nextHost.fetch_add(1))
@@ -192,7 +194,7 @@
  	}
  
  void Super4::DeleteClusterMSAs()
-@@ -811,7 +912,7 @@
+@@ -811,7 +914,7 @@
  			const Sequence *x = m_ConsensusSeqs.GetSequence(edge.Lo), *y = m_ConsensusSeqs.GetSequence(edge.Hi);
  			if (x->GetLength() && y->GetLength()) tasks.push_back({x,y,i});
  			}

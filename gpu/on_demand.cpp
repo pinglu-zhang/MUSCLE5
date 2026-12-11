@@ -14,7 +14,7 @@ static void FinishCudaRuntime()
 
 bool ActivateCudaRuntime()
 {
-    // Called once on the main thread, immediately after parsing -gpu.
+    // Called once on the main thread after a -gpu input passes dispatch.
     // Destructors registered by the constructors must run before the runtime
     // finalizers, as they would with ordinary ELF startup and shutdown.
     if (std::atexit(FinishCudaRuntime) != 0)

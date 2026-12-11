@@ -151,15 +151,9 @@
  #if MUSCLE_HMM_SIMD
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
  #endif
-@@ -623,11 +716,96 @@
- void UClust::ClusterShard(const vector<uint> &Queries, const vector<uint> &BandRank, uint MinBand,
+@@ -624,10 +717,90 @@
    uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
  	{
-+	// Independent shards never share centroid state. A bounded number can
-+	// score on their own default streams while the remaining workers use
-+	// the shared scorer or their CPU packet scratch.
-+	CudaClusterWorkerScope shardWorker(CudaBatchDeviceEligible() && Stride > 1 &&
-+	  omp_get_thread_num() < int(CudaScoreWorkerLimit()));
  	USorter Bands[4];
 +	const bool device = CudaBatchDeviceEligible();
 +	struct ShardSorterScope
@@ -248,7 +242,7 @@
  	for (size_t k = First; k < Queries.size(); k += Stride)
  		{
  		const uint q = Queries[k];
-@@ -642,28 +820,199 @@
+@@ -642,28 +815,199 @@
  			}
  		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
  		const bool Relaxed = MinEA < m_MinEA;
@@ -465,7 +459,7 @@
  #if MUSCLE_HMM_SIMD
  			if (!Mega::m_Loaded)
  				{
-@@ -686,9 +1035,14 @@
+@@ -686,9 +1030,14 @@
  			else
  				{
  				BatchHmmTask tasks[MAX_REJECTS];
@@ -482,7 +476,7 @@
  				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
  				for (uint r = 1; r < Count; ++r)
  					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)
-@@ -697,7 +1051,11 @@
+@@ -697,7 +1046,11 @@
  			}
  		else
  #endif
@@ -495,7 +489,7 @@
  			{
  			const uint Team = min(ScoreThreads, Count);
  #pragma omp parallel num_threads(Team)
-@@ -722,6 +1080,7 @@
+@@ -722,6 +1075,7 @@
  			{
  			Path.clear();
  			Bands[b].AddSeq(X.GetBytePtr(), L, q);
@@ -503,5 +497,9 @@
  			}
  		}
  	}
-@@ -731,0 +1091 @@
+@@ -731,0 +1086 @@
 +	CudaSharedInputScope sharedWords(g_UseCudaBackend && Order.size() > ShardTarget);
+@@ -756,0 +1112 @@
++			const uint deviceWorkers = CudaBatchDeviceEligible() ? CudaScoreWorkerLimit() : 0;
+@@ -759,0 +1116 @@
++				CudaClusterWorkerScope shardWorker(uint(omp_get_thread_num()) < deviceWorkers);

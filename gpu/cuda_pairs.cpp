@@ -17,25 +17,36 @@ Model loadHostPairHmmModel()
     return p;
 }
 
-std::size_t consistencyTileCells(std::size_t residues, unsigned longest, bool indexed, bool exactLarge)
+std::size_t consistencyTileCells(const CudaDeviceProfile &profile, std::size_t residues, unsigned longest,
+    bool indexed, unsigned sequences, size_t edges = 0)
 {
-    const std::size_t usual = (exactLarge ? 256u : 128u) * 1024 * 1024;
-    return indexed ? std::max(usual, residues * longest) : usual;
+    const bool exactLarge = sequences > 1024;
+    const size_t sequenceRows = residues * sequences;
+    // The dense panel reuses the HMM matrix included in each worker's admission.
+    size_t bytes = CudaResidentWorker() ? profile.workerScratchBytes() / 4 :
+        AdaptiveVramReserveBytes(profile.budgetBytes, 32, 128, exactLarge ? 1536 : 768);
+    if (exactLarge) {
+        // Each target warp revisits its adjacency list for every L2 slice.
+        // Size the panel so a slice can cover at least two warps of bridges.
+        const size_t bridges = 2 * unsigned(profile.hardware.warpSize);
+        bytes = std::min(bytes, profile.l2SliceBytes() * sequences / bridges);
+    } else if (indexed && sequences >= 256 && !CudaResidentWorker() && edges > sequenceRows) {
+        // Two directed adjacency lists share each edge. Denser lists benefit
+        // from carrying more bridge groups through each pass over the targets.
+        // Admission has no edge count yet and budgets the full panel.
+        const size_t groups = std::min<size_t>(3, (edges + sequenceRows - 1) / sequenceRows);
+        const size_t cacheBytes = profile.l2SliceBytes() * sequences / (Bridges * groups);
+        bytes = std::min(bytes, std::max<size_t>(128u << 20, cacheBytes));
+    }
+    const size_t cells = bytes / sizeof(float);
+    return indexed ? std::max(cells, residues * longest) : cells;
 }
 
-std::size_t consistencyEdgeLimit(MPCFlat &m)
+std::size_t consistencyEdgeLimit(MPCFlat &m, size_t &liveFree)
 {
     const unsigned n = m.GetSeqCount();
     if (m.m_ConsistencyIterCount != 2 || n < 3)
         return 0;
-    if (n <= 192) {
-        for (unsigned i = 0; i < n; ++i) {
-            const unsigned length = m.GetSeqLength(i);
-            if (!length || length > 16384)
-                return 0;
-        }
-        return 32000000;
-    }
     std::size_t residues = 0;
     unsigned longest = 0;
     for (unsigned i = 0; i < n; ++i) {
@@ -52,14 +63,25 @@ std::size_t consistencyEdgeLimit(MPCFlat &m)
         getenv("MUSCLE_CUDA_FORCE_SLABS") || getenv("MUSCLE_CUDA_FORCE_BATCH_COLS") ||
         !std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; })))
         return 0;
-    std::size_t freeBytes = 0, totalBytes = 0;
-    if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess)
-        return 0;
-    const std::size_t lookup = consistencyTileCells(residues, longest, true, n > 1024) * sizeof(float);
-    const std::size_t fixed = (std::size_t(1) << 29) + lookup + (residues * n + 1) * sizeof(unsigned);
-    const std::size_t budget = freeBytes - freeBytes / 4;
+    const auto &profile = GetCudaDeviceProfile();
+    const bool indexed = n >= 48 && longest <= 1024;
+    const size_t cells = consistencyTileCells(profile, residues, longest, indexed, n);
+    const size_t pitch = indexed && n >= 256 && n <= 1024 ? (residues + 31) & ~size_t(31) : residues;
+    const size_t lookup = std::min(cells / residues, residues) * pitch * sizeof(float);
+    const std::size_t fixed = AdaptiveVramReserveBytes(profile.budgetBytes, 64, 128, 512) + lookup +
+        (indexed ? (residues * n + 1) * sizeof(unsigned) : 0);
     const std::size_t perEdge = sizeof(Link) + 2 * sizeof(Neighbor) + 2 * sizeof(Term) + 2 * sizeof(float);
-    return budget > fixed ? std::min((budget - fixed) / perEdge, std::size_t(INT_MAX / 2)) : 0;
+    const size_t limit = n <= 192 ? 32000000 : INT_MAX / 2;
+    // A resident queue already owns this share of the live admission budget.
+    size_t budget = CudaAdmittedClusterBytes();
+    if (profile.budgetBytes <= (16ULL << 30) || !budget) {
+        size_t freeBytes, totalBytes;
+        if (CudaMemoryInfo(freeBytes, totalBytes) != cudaSuccess)
+            return 0;
+        liveFree = freeBytes;
+        budget = freeBytes - freeBytes / 4;
+    }
+    return budget > fixed ? std::min((budget - fixed) / perEdge, limit) : 0;
 }
 
 void publishIteration(MPCFlat &m, const std::vector<float> &values, unsigned iter, bool blocked)
@@ -220,7 +242,10 @@ bool cudaBlockedConsistency(MPCFlat &m)
     // A CPU retry can resume only after a result has been published to the model.
     unsigned publishedPasses = 0;
     try {
-        const unsigned tileRows = unsigned(consistencyTileCells(residues, longest, indexed, exactLarge) / residues);
+        const auto &profile = GetCudaDeviceProfile();
+        const size_t l2Budget = profile.l2SliceBytes();
+        const size_t cells = consistencyTileCells(profile, residues, longest, indexed, n, nnz);
+        const unsigned tileRows = unsigned(cells / residues);
         if (longest > tileRows)
             return false;
         std::vector<unsigned> owners(residues);
@@ -242,7 +267,8 @@ bool cudaBlockedConsistency(MPCFlat &m)
         auto &dense = pairHmmWorkspace().matrix;
         const bool tiled = indexed && !exactLarge && n >= 256;
         const size_t pitch = tiled ? ((size_t(residues)+31)&~size_t(31)) : residues;
-        dense.reserve(std::size_t(std::min(tileRows, residues)) * pitch);
+        const size_t panelCells = std::size_t(std::min(tileRows, residues)) * pitch;
+        dense.reserve(panelCells, panelCells);
         a.reserve(nnz);
         links.reserve(nnz);
         neighbors.reserve(2 * nnz);
@@ -250,8 +276,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
         owner.upload(owners.data(), owners.size());
         Graph g{links.ptr, neighbors.ptr, nullptr, ds.ptr, owner.ptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, dense.ptr, residues, n, 0, 0, nullptr};
+        if (tiled || exactLarge)
+            g.panelRows = std::min(tileRows, residues);
         if (tiled) {
-            g.panelRows = std::min(tileRows,residues);
             std::vector<unsigned> panelStarts(n);
             for (unsigned i = 0; i < n; ++i)
                 panelStarts[i] = (start[i]&~31u)*g.panelRows + (start[i]&31u);
@@ -317,17 +344,16 @@ bool cudaBlockedConsistency(MPCFlat &m)
         }
 
         bool keepInVram = !verify;
-        if (keepInVram) {
-            std::size_t freeB = 0, totalB = 0;
-            const std::size_t needMore = std::size_t(nnz) * sizeof(float) +
-                std::size_t(termCapacity) * sizeof(Term) + (512ULL << 20);
-            if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess || freeB < needMore) {
-                if (retained.hostSkipped)
-                    materializeRetainedToHost(m, retained);
-                retained.clear();
-                keepInVram = false;
-            }
-        } else {
+        // The admission limit for a resident graph already accounts for
+        // both probability buffers and two directed terms per retained edge.
+        const bool admitted = CudaAdmittedClusterBytes() && profile.budgetBytes > (16ULL << 30);
+        if (keepInVram && !admitted) {
+            size_t freeBytes, totalBytes;
+            const size_t needMore = size_t(nnz) * sizeof(float) + size_t(termCapacity) * sizeof(Term) +
+                AdaptiveVramReserveBytes(profile.budgetBytes, 64, 128, 512);
+            keepInVram = CudaMemoryInfo(freeBytes, totalBytes) == cudaSuccess && freeBytes >= needMore;
+        }
+        if (!keepInVram) {
             if (retained.hostSkipped)
                 materializeRetainedToHost(m, retained);
             retained.clear();
@@ -340,6 +366,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
         for (unsigned k = 0; k+1 < edgeBase.size(); ++k)
             downloadSize = std::max(downloadSize, edgeBase[k+1]-edgeBase[k]);
         std::vector<float> download(keepInVram ? 0 : downloadSize);
+        const bool sparsePanel = uint64_t(nnz) * 64 < uint64_t(residues) * residues;
         for (unsigned iter = 0; iter < 2; ++iter) {
             const unsigned pairs = unsigned(m.m_Pairs.size());
             if (!verify && !CudaResidentWorker())
@@ -360,20 +387,23 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 g.active = active.ptr;
                 g.blocked = blocked.ptr;
                 g.activeCount = unsigned(ps.active.size());
-                bounds.reserve(residues * ((g.activeCount + 23) / 24 + 1));
+                bounds.reserve(residues * ((g.activeCount + Bridges - 1) / Bridges + 1));
                 g.bounds = bounds.ptr;
                 groupTerms(g, src.ptr, termBase[iter], bySequence);
                 checkCuda(cudaGetLastError());
             }
+            if (sparsePanel)
+                checkCuda(cudaMemsetAsync(dense.ptr, 0, panelCells * sizeof(float)));
             for (unsigned lo = 0; lo + 1 < n; ) {
                 unsigned hi = lo + 1;
                 while (hi + 1 < n && start[hi + 1] - start[lo] <= tileRows)
                     ++hi;
                 const unsigned rows = start[hi] - start[lo], edges = firstEdge[hi] - firstEdge[lo];
                 if (edges) {
-                    checkCuda(cudaMemsetAsync(dense.ptr,0,size_t(g.panelRows ? g.panelRows : rows)*pitch*sizeof(float)));
+                    if (!sparsePanel)
+                        checkCuda(cudaMemsetAsync(dense.ptr, 0, size_t(g.panelRows ? g.panelRows : rows)*pitch*sizeof(float)));
                     if (exactLarge)
-                        updateExactTile(g, src.ptr, dst.ptr, lo, hi, start[lo], rows, bySequence);
+                        updateExactTile(g, src.ptr, dst.ptr, lo, hi, start[lo], rows, bySequence, l2Budget);
                     else {
                         bool hasBlocked = false, hasPooled = false;
                         for (unsigned x = lo; x < hi && !(hasBlocked && hasPooled); ++x) {
@@ -383,8 +413,12 @@ bool cudaBlockedConsistency(MPCFlat &m)
                             hasPooled |= std::find(first, end, 0) != end;
                         }
                         updateTile(g, src.ptr, dst.ptr, start[lo], rows, firstEdge[lo], edges,
-                            bySequence, hasBlocked, hasPooled);
+                            bySequence, hasBlocked, hasPooled, l2Budget);
                     }
+                    // Only expand's scattered cells can be nonzero. Restore them
+                    // before the next tile reuses the allocation with a new row base.
+                    if (sparsePanel && hi + 1 < n)
+                        clearConsistencyTile(g, start[lo], rows, exactLarge);
                     checkCuda(cudaGetLastError());
                 }
                 lo = hi;
@@ -537,7 +571,7 @@ bool prepareResidentInput(PairHmmWorkspace &ws)
             if (total > INT_MAX) break;
             starts[i+1] = unsigned(total);
         }
-        if (!total || total > INT_MAX || cudaMemGetInfo(&freeBytes, &deviceBytes) != cudaSuccess ||
+        if (!total || total > INT_MAX || CudaMemoryInfo(freeBytes, deviceBytes) != cudaSuccess ||
             total * (sizeof(Edge)+1) > freeBytes / 4) {
             ws.inputTableDeclined = true;
             return false;
@@ -729,11 +763,8 @@ void CudaMpcPosteriors(MPCFlat &m, std::vector<byte> &done, bool showStartProgre
     }
     for (auto p : m.m_Pairs)
         pairs.push_back({p.first, p.second});
-    retained.edgeLimit = consistencyEdgeLimit(m);
-    if (retained.edgeLimit && CudaDeviceEligible()) {
+    if (m.m_ConsistencyIterCount == 2 && n >= 3)
         retained.model = &m;
-        retained.skipHostDownload = true;
-    }
     const unsigned pairCount = unsigned(pairs.size());
     runPairHmmBatch(
         seqs, pairs, done, PairHmmMode::Profile, false, true, &retained,
@@ -752,7 +783,12 @@ void CudaMpcPosteriors(MPCFlat &m, std::vector<byte> &done, bool showStartProgre
             m.m_DistMx[p.a][p.b] = m.m_DistMx[p.b][p.a] = r.score / std::min(j.nx, j.ny);
         },
         16u,
-        [showStartProgress, pairCount]() {
+        [showStartProgress, pairCount, &retained, &m](size_t &liveFree) {
+            retained.edgeLimit = consistencyEdgeLimit(m, liveFree);
+            if (retained.edgeLimit)
+                retained.skipHostDownload = true;
+            else
+                retained.clear();
             if (showStartProgress)
                 ProgressStep(0, pairCount, "Calc posteriors");
         });
@@ -796,7 +832,7 @@ void CudaProfilePosteriors(const MultiSequence &a, const MultiSequence &b,
             posts[index] = out.release();
         },
         16u,
-        [progressDesc, pairCount, lo, hi]() {
+        [progressDesc, pairCount, lo, hi](size_t &) {
             if (progressDesc != nullptr)
                 ProgressStep(0, pairCount, "%s [%u x %u, %u pairs]", progressDesc, lo, hi, pairCount);
         });

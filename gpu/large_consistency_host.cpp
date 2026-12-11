@@ -403,7 +403,7 @@ bool CudaLargeConsistency(MPCFlat &m)
         CudaReleaseBuildPost(&m);
 
         std::size_t freeBytes = 0, totalBytes = 0;
-        checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+        checkCuda(CudaMemoryInfo(freeBytes, totalBytes));
         // Keep the free-memory fraction when it exceeds the device-scaled minimum.
         const std::size_t safetyMargin = std::max(freeBytes / 16,
             AdaptiveVramReserveBytes(totalBytes, 16, 256, 1536));

@@ -72,7 +72,7 @@ bool ShouldActivateCudaForInput(const MultiSequence &sequences)
     if (optset_stratified && replicates != 1)
         replicates *= 4;
     const std::uint64_t pairs = std::uint64_t(n) * (n - 1) / 2;
-    // A short queue of long rolling pairs underfills the A100. The CPU's
+    // A short queue of long rolling pairs offers little GPU parallelism. The CPU's
     // long-sequence SIMD path amortizes its scratch within each worker.
     if (pairs < 16u * threads && shortCells < pairCells / 2)
         return false;
@@ -111,32 +111,21 @@ void LoadBackendInput(MultiSequence &sequences)
     if (!opt_gpu || (!optset_align && !optset_super5))
         return;
 
-    const int devId = optset_gpu_device ? int(opt_gpu_device) : 0;
     if (Mega::m_Loaded) {
         ProgressLog("GPU: skipped (-mega profile inputs use CPU)\n");
-        if (optset_gpu_device) {
-            if (!EnsureCudaRuntimeActivated())
-                Die("Cannot register CUDA runtime cleanup");
-            ConfigureCudaBackend(devId, true, false);
-        }
         return;
     }
 
     const bool useGpu = ShouldActivateCudaForInput(sequences);
     if (!useGpu) {
         ProgressLog("GPU: skipped (workload below GPU threshold, using CPU)\n");
-        if (!optset_gpu_device)
-            return;
-        if (!EnsureCudaRuntimeActivated())
-            Die("Cannot register CUDA runtime cleanup");
-        ConfigureCudaBackend(devId, true, false);
         return;
     }
 
     if (!EnsureCudaRuntimeActivated())
         Die("Cannot register CUDA runtime cleanup");
-    if (ConfigureCudaBackend(devId, optset_gpu_device, true))
-        g_UseCudaBackend = true;
+    const int devId = optset_gpu_device ? int(opt_gpu_device) : 0;
+    g_UseCudaBackend = ConfigureCudaBackend(devId, optset_gpu_device);
 }
 
 bool DispatchCudaMpc(MPCFlat &model, vector<byte> &done, unsigned &completed)

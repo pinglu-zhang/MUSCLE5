@@ -7,8 +7,12 @@
 All three Make entry points (the repository root `Makefile`, `gpu/Makefile`, and `src/Makefile.cuda`) invoke the same build rules and produce `bin/muscle`:
 
 ```bash
-# Build unified CPU + CUDA binary (embeds sm_80 SASS + compute_80 PTX)
-make -j16 CUDA_HOME=/usr/local/cuda CUDA_ARCH=80
+# Build for the first GPU reported by nvidia-smi (headless default 80)
+make -j16 CUDA_HOME=/usr/local/cuda
+
+# Build a distributable fatbin, or specify the set of compute capabilities
+make -j16 PORTABLE=1
+make -j16 CUDA_ARCHS="75 80 86 89 90 120"
 
 # Build pure CPU binary when CUDA Toolkit is unavailable
 make -j16 CPU_ONLY=1
@@ -22,11 +26,15 @@ make help
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `CUDA_HOME` | Auto-detected from `nvcc` or `/usr/local/cuda` | Path to CUDA Toolkit installation |
-| `CUDA_ARCH` | `80` | Target compute capability (`sm_$(CUDA_ARCH)` + PTX `compute_$(CUDA_ARCH)`) |
+| `CUDA_ARCH` | Local compute capability | Single native target plus PTX, e.g. `CUDA_ARCH=80` or `CUDA_ARCH=120` |
+| `CUDA_ARCHS` | Empty | Space-separated list of native targets. Takes precedence over `CUDA_ARCH` and `PORTABLE` |
+| `PORTABLE` | `0` | With `1`, request `75 80 86 89 90 100 120` |
 | `CPU_ONLY` | `0` | Set to `1` to build a pure CPU binary without `nvcc` or `libcudart_static` |
 | `TARGET` | `bin/muscle` | Output executable path |
 | `BUILD` | `obj/muscle` | Build directory for objects and patched integration sources |
 | `PREFIX` | `/usr/local` | Installation prefix used by `make install` |
+
+Multi-architecture builds embed SASS for the requested targets supported by `nvcc --list-gpu-code` and PTX for the highest included target. Automatic detection uses the highest supported compute capability at or below the local GPU when the toolkit predates it. Changing targets rebuilds the CUDA objects.
 
 ---
 
@@ -35,9 +43,9 @@ make help
 CPU execution is always the default, even when GPUs are present. A CPU run does not initialize the CUDA runtime or require NVIDIA drivers.
 
 - `-gpu`: Enable bit-identical CUDA GPU acceleration for `-align` and `-super5` (supports protein, `-nt` nucleotide, `-perturb`, `-perm`, `-stratified`, `-diversified`, `-replicates`, and `-hmmin`).
-- `-gpu_device N`: Select CUDA device index `N` (default `0`; validated against `cudaGetDeviceCount`).
+- Use `-gpu_device N` to select CUDA device index `N` (default `0`). Device validation runs when the input activates GPU execution.
 
-When `-gpu` is requested (unless `-quiet` is set), MUSCLE5 prints a single startup status line to `stderr` (and `-log`) indicating either the active CUDA device (`GPU: CUDA device 0 (...)`) or the reason GPU offload was skipped (such as small/short-sequence inputs where SIMD/OpenMP CPU is faster). Any runtime CUDA error falls back to CPU with a once-per-stage `GPU warning:` diagnostic, and `-log` records per-stage GPU execution counts and human-readable `H2D`/`D2H` transfer totals.
+When `-gpu` is requested (unless `-quiet` is set), MUSCLE5 prints a single startup status line to `stderr` (and `-log`) indicating either the active CUDA device (`GPU: CUDA device 0 (...)`) or the reason GPU offload was skipped (such as small/short-sequence inputs where SIMD/OpenMP CPU is faster). After activation, the backend reads the selected device's SM, cache and memory limits. The planners use live free memory for workspace and worker budgets. Consistency sizes bridge slices to three quarters of L2. Cluster workers reuse their admitted pair-HMM workspace for the dense lookup panel. An execution-stage failure falls back to CPU with a once-per-stage `GPU warning:` diagnostic, and `-log` records per-stage GPU execution counts and `H2D`/`D2H` transfer totals.
 
 ---
 
@@ -69,6 +77,7 @@ Set these environment variables alongside `-gpu` to audit bit-exactness and stag
 - `MUSCLE_CUDA_VERIFY=1`: Forces GPU execution across all eligible kernels (bypassing workload cost gates) and cross-checks every GPU posterior matrix, k-mer ranking, consistency pass, profile accumulation, wavefront alignment, and transitive expansion against the CPU reference implementation.
 - `MUSCLE_CUDA_VERIFY_CONS=1`: Enables per-iteration CPU vs. GPU sparse consistency verification only.
 - `MUSCLE_CUDA_TIMING=1`: Logs per-batch pair-HMM kernel, pack/transfer, and host installation timings via `ProgressLog`.
+- `MUSCLE_CUDA_VRAM_CAP_MIB=8192` limits the capacity used for GPU memory planning. Live allocations and other device users reduce the available budget. This setting leaves physical capacity, SM count and L2 properties as reported by CUDA.
 
 Example end-to-end exactness check comparing CPU, `-gpu`, and `MUSCLE_CUDA_VERIFY=1` runs:
 

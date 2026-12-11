@@ -174,15 +174,25 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
         totalTransRows += std::uint64_t(cache.seqLenHost[ends.second]) + 1ULL;
     }
 
-    std::size_t freeBytes = 0, totalBytes = 0;
-    if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess)
-        return;
-    const std::size_t needBytes = std::size_t(cache.totalEntries) * (sizeof(float) + sizeof(std::uint16_t))
-        + std::size_t(totalTransRows) * sizeof(std::uint32_t)
-        + std::size_t(numPairs) * (3 * sizeof(std::uint64_t) + sizeof(BpTransJob));
-    const std::size_t keepFree = AdaptiveVramReserveBytes(totalBytes, 16, 256, 2048);
-    if (freeBytes <= keepFree || needBytes > freeBytes - keepFree)
-        return;
+    constexpr unsigned chunkCap = 131072u;
+    const bool keepJobs = CudaResidentWorker() && GetCudaDeviceProfile().budgetBytes > (16ULL << 30);
+    // A reused transpose needs no device allocation, including its descriptors.
+    const bool fits = totalTransRows <= cache.fullTransRowOffsets.capacity &&
+        cache.totalEntries <= std::min(cache.fullTransCols.capacity, cache.fullTransProbs.capacity) &&
+        numPairs <= std::min({cache.d_pairValBase.capacity, cache.d_pairRowBase.capacity,
+            cache.d_pairTransRowBase.capacity}) && cache.seqLenHost.size() <= cache.lengths.capacity &&
+        std::min(numPairs, chunkCap) <= cache.transJobs.capacity;
+    if (!fits) {
+        std::size_t freeBytes, totalBytes;
+        if (CudaMemoryInfo(freeBytes, totalBytes) != cudaSuccess)
+            return;
+        const std::size_t needBytes = std::size_t(cache.totalEntries) * (sizeof(float) + sizeof(std::uint16_t))
+            + std::size_t(totalTransRows) * sizeof(std::uint32_t)
+            + std::size_t(numPairs) * (3 * sizeof(std::uint64_t) + sizeof(BpTransJob));
+        const std::size_t keepFree = AdaptiveVramReserveBytes(totalBytes, 16, 256, 2048);
+        if (freeBytes <= keepFree || needBytes > freeBytes - keepFree)
+            return;
+    }
 
     try {
         cache.fullTransRowOffsets.reserve(totalTransRows);
@@ -193,7 +203,6 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
         cache.d_pairTransRowBase.upload(transRowBase.data(), numPairs);
         cache.lengths.upload(cache.seqLenHost.data(), cache.seqLenHost.size());
 
-        const unsigned chunkCap = 131072u;
         std::vector<BpTransJob> jobs;
         jobs.reserve(std::min(numPairs, chunkCap));
         for (unsigned pLo = 0; pLo < numPairs; pLo += chunkCap) {
@@ -217,7 +226,8 @@ void tryPretransposeBuildPostCache(const MPCFlat &m, CachedBuildPost &cache)
                 cache.residentRowOffsets.ptr, cache.residentCols.ptr, cache.residentProbs.ptr,
                 cache.fullTransRowOffsets.ptr, cache.fullTransCols.ptr, cache.fullTransProbs.ptr);
         }
-        cache.transJobs.clear();
+        if (!keepJobs)
+            cache.transJobs.clear();
         cache.pairTransRowBaseHost.swap(transRowBase);
         cache.totalTransRows = totalTransRows;
         cache.hasFullTranspose = true;
@@ -356,7 +366,7 @@ bool ensureBuildPostCache(MPCFlat &m)
         WaitCudaContextWarmup();
 
         std::size_t freeBytes = 0, totalBytes = 0;
-        checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+        checkCuda(CudaMemoryInfo(freeBytes, totalBytes));
         const std::size_t residentBytes = std::size_t(totalEntries) * (sizeof(float) + sizeof(std::uint16_t))
             + std::size_t(totalRows) * sizeof(std::uint32_t);
         const std::size_t reserveForWork = AdaptiveVramReserveBytes(totalBytes, 16, 256, 3072);
@@ -364,7 +374,7 @@ bool ensureBuildPostCache(MPCFlat &m)
             pairHmmWorkspace().releaseScratch();
             consWorkspace().clear();
             ReleasePProgWorkspace();
-            checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+            checkCuda(CudaMemoryInfo(freeBytes, totalBytes));
         }
         if (freeBytes <= reserveForWork || residentBytes > freeBytes - reserveForWork) {
             cache.declinedOwner = &m;
@@ -376,7 +386,7 @@ bool ensureBuildPostCache(MPCFlat &m)
         cache.residentCols.reserve(totalEntries);
         cache.residentRowOffsets.reserve(totalRows);
 
-        const std::size_t maxChunkEntries = std::min<std::uint64_t>(totalEntries, 128ULL * 1024 * 1024);
+        const size_t maxChunkEntries = std::min<size_t>(totalEntries, ClampCudaSize(freeBytes / 240, 16u << 20, 192u << 20));
         const std::size_t maxChunkRows = std::min<std::uint64_t>(totalRows, 64ULL * 1024 * 1024);
         PinnedHostBuffer<float> hProbs;
         PinnedHostBuffer<std::uint16_t> hCols;
@@ -387,6 +397,29 @@ bool ensureBuildPostCache(MPCFlat &m)
 
         const unsigned threads = std::max(1u, GetRequestedThreadCount());
         for (unsigned pLo = 0; pLo < numPairs; ) {
+            // A single dense outlier may exceed the staging chunk on a small
+            // device. Keep its CSR row offsets and stream its values in order.
+            if (nnzList[pLo] > hProbs.capacity) {
+                const MySparseMx &mx = *(*m.m_ptrSparsePosts)[pLo];
+                const size_t rows = mx.m_LX + 1;
+                checkCuda(cudaMemcpy(cache.residentRowOffsets.ptr+rowBase[pLo], mx.m_Offsets,
+                    rows*sizeof(unsigned), cudaMemcpyHostToDevice));
+                for (size_t k = 0; k < nnzList[pLo]; k += hProbs.capacity) {
+                    const size_t count = std::min<size_t>(nnzList[pLo]-k, hProbs.capacity);
+                    for (size_t i = 0; i < count; ++i) {
+                        hProbs.ptr[i] = mx.GetProb_Offset(unsigned(k+i));
+                        hCols.ptr[i] = std::uint16_t(mx.GetCol_Offset(unsigned(k+i)));
+                    }
+                    checkCuda(cudaMemcpy(cache.residentProbs.ptr+valBase[pLo]+k, hProbs.ptr,
+                        count*sizeof(float), cudaMemcpyHostToDevice));
+                    checkCuda(cudaMemcpy(cache.residentCols.ptr+valBase[pLo]+k, hCols.ptr,
+                        count*sizeof(std::uint16_t), cudaMemcpyHostToDevice));
+                }
+                CudaStats().bytesToDevice += rows*sizeof(unsigned) +
+                    size_t(nnzList[pLo])*(sizeof(float) + sizeof(std::uint16_t));
+                ++pLo;
+                continue;
+            }
             unsigned pHi = pLo;
             std::uint64_t chunkEntries = 0, chunkRows = 0;
             while (pHi < numPairs) {
@@ -688,7 +721,7 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
             // Larger joins stream prefix offsets in chunks after uploading their maps.
             const bool packedStarts = scatter && pairs <= MaxScatterPairs;
             const size_t bytes = (mapWords+(packedStarts ? pairs : 0))*sizeof(unsigned);
-            cache.h_joinPack.reserve(bytes);
+            cache.h_joinPack.reserve(bytes, true, m.m_Pairs.size() * sizeof(BpPairDesc));
             auto *smi1 = reinterpret_cast<unsigned *>(cache.h_joinPack.ptr);
             unsigned *smi2 = smi1+n1;
             unsigned *masks = smi2+n2;
@@ -773,13 +806,20 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
 
             cache.posToCol2.upload(hostPos2.data(), hostPos2.size());
             cache.col1ToPos1.upload(hostCol1ToPos1.data(), hostCol1ToPos1.size());
-            const std::uint64_t maxTransEntries = 160ULL * 1024 * 1024;
-            const std::uint64_t maxTransRows = 262144ULL * (std::uint64_t(cache.maxSeqLen) + 1ULL);
+            // A join can use existing scratch without asking every other stream
+            // to stop in cudaMemGetInfo. On small devices check every growth.
+            const size_t total = GetCudaDeviceProfile().budgetBytes;
+            const size_t smallBytes = total <= (16ULL << 30) ? 0 :
+                AdaptiveVramReserveBytes(total, 4096, 1, 8);
+            const size_t entryCapacity = std::min(cache.transCols.capacity, cache.transProbs.capacity);
+            size_t maxTransEntries = std::max(entryCapacity, smallBytes / (sizeof(float) + sizeof(std::uint16_t)));
+            size_t maxTransRows = std::max(cache.transRowOffsets.capacity, smallBytes / sizeof(unsigned));
+            bool checkedGrowth = false;
             std::vector<BpPairDesc> hostDescs;
             std::vector<BpTransJob> hostJobs;
 
-            for (unsigned s1Start = 0; s1Start < n1; ) {
-                unsigned s1End = s1Start;
+            for (unsigned s1Start = 0, s2Start = 0; s1Start < n1; ) {
+                unsigned s1End = s1Start, s2End = n2;
                 std::uint64_t transEntries = 0;
                 std::uint64_t transRows = 0;
                 while (s1End < n1 && (s1End - s1Start) < 256u) {
@@ -787,13 +827,30 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
                     const std::uint16_t lu = cache.seqLenHost[u];
                     std::uint64_t rowTransEntries = 0;
                     std::uint64_t rowTransRows = 0;
-                    for (unsigned s2 = 0; s2 < n2; ++s2) {
+                    for (unsigned s2 = s2Start; s2 < n2; ++s2) {
                         const unsigned v = smi2[s2];
-                        if (v < u) {
-                            const unsigned p = m.GetPairIndex(v, u);
-                            rowTransEntries += cache.pairNnzHost[p];
-                            rowTransRows += std::uint64_t(lu) + 1ULL;
+                        if (v >= u) continue;
+                        const size_t entries = cache.pairNnzHost[m.GetPairIndex(v, u)];
+                        const size_t rows = size_t(lu) + 1;
+                        if (!checkedGrowth && (transEntries + rowTransEntries + entries > maxTransEntries ||
+                                transRows + rowTransRows + rows > maxTransRows)) {
+                            size_t freeBytes, totalBytes;
+                            checkCuda(CudaMemoryInfo(freeBytes, totalBytes));
+                            maxTransEntries = std::max(maxTransEntries, std::min<size_t>(freeBytes / 180, 256u << 20));
+                            maxTransRows = std::max(maxTransRows, std::min<size_t>(
+                                freeBytes / (8 * sizeof(unsigned)), 262144ULL * (cache.maxSeqLen + 1ULL)));
+                            checkedGrowth = true;
                         }
+                        // Split even a single left row if its right partners
+                        // exceed the window. Partial sums stay in profile order.
+                        if (s1End == s1Start && (rowTransEntries + entries > maxTransEntries ||
+                                rowTransRows + rows > maxTransRows)) {
+                            if (s2 == s2Start) return false;
+                            s2End = s2;
+                            break;
+                        }
+                        rowTransEntries += entries;
+                        rowTransRows += rows;
                     }
                     if (s1End > s1Start &&
                         (transEntries + rowTransEntries > maxTransEntries ||
@@ -802,10 +859,12 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
                     transEntries += rowTransEntries;
                     transRows += rowTransRows;
                     ++s1End;
+                    if (s2Start || s2End < n2) break;
                 }
 
                 const unsigned batchN1 = s1End - s1Start;
-                hostDescs.resize(std::size_t(batchN1) * n2);
+                const unsigned batchN2 = s2End - s2Start;
+                hostDescs.resize(std::size_t(batchN1) * batchN2);
                 hostJobs.clear();
                 std::uint64_t curTransVal = 0;
                 std::uint64_t curTransRow = 0;
@@ -814,9 +873,9 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
                 for (unsigned localS1 = 0; localS1 < batchN1; ++localS1) {
                     const unsigned u = smi1[s1Start + localS1];
                     const std::uint16_t lu = cache.seqLenHost[u];
-                    BpPairDesc *descRow = hostDescs.data() + std::size_t(localS1) * n2;
-                    for (unsigned s2 = 0; s2 < n2; ++s2) {
-                        const unsigned v = smi2[s2];
+                    BpPairDesc *descRow = hostDescs.data() + std::size_t(localS1) * batchN2;
+                    for (unsigned s2 = 0; s2 < batchN2; ++s2) {
+                        const unsigned v = smi2[s2Start+s2];
                         if (u < v) {
                             const unsigned p = m.GetPairIndex(u, v);
                             descRow[s2] = {cache.pairValBaseHost[p], cache.pairRowBaseHost[p]};
@@ -842,9 +901,9 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
                 cache.pairDescs.upload(hostDescs.data(), hostDescs.size());
                 if (!hostJobs.empty()) {
                     cache.transJobs.upload(hostJobs.data(), hostJobs.size());
-                    cache.transRowOffsets.reserve(curTransRow ? curTransRow : 1);
-                    cache.transCols.reserve(curTransVal ? curTransVal : 1);
-                    cache.transProbs.reserve(curTransVal ? curTransVal : 1);
+                    cache.transRowOffsets.reserve(std::max<size_t>(1,curTransRow), maxTransRows);
+                    cache.transCols.reserve(std::max<size_t>(1,curTransVal), maxTransEntries);
+                    cache.transProbs.reserve(std::max<size_t>(1,curTransVal), maxTransEntries);
                     launchBuildPostTranspose(
                         cache.transJobs.ptr, unsigned(hostJobs.size()), cache.maxSeqLen,
                         cache.residentRowOffsets.ptr, cache.residentCols.ptr, cache.residentProbs.ptr,
@@ -853,15 +912,16 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
 
                 if (!launchBuildPostAccumulate(
                         cols1, cols2,
-                        s1Start, batchN1, n1, n2,
-                        stridePos2, s1Start == 0,
-                        cache.col1ToPos1.ptr, cache.posToCol2.ptr, cache.pairDescs.ptr,
+                        s1Start, batchN1, n1, batchN2,
+                        stridePos2, s1Start == 0 && s2Start == 0,
+                        cache.col1ToPos1.ptr, cache.posToCol2.ptr + size_t(s2Start)*stridePos2, cache.pairDescs.ptr,
                         cache.residentRowOffsets.ptr, cache.residentCols.ptr, cache.residentProbs.ptr,
                         cache.transRowOffsets.ptr, cache.transCols.ptr, cache.transProbs.ptr,
                         cache.post.ptr)) {
                     return false;
                 }
-                s1Start = s1End;
+                s2Start = s2End == n2 ? 0 : s2End;
+                if (!s2Start) s1Start = s1End;
             }
         }
 

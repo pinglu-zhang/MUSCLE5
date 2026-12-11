@@ -866,9 +866,9 @@ __global__ void pack(DeviceBatch b, unsigned capacity)
     const unsigned *offsets=b.rows+job.rows;
     const float *mat=b.matrix+job.cells;
     for (int i=threadIdx.x/32;i<job.nx;i+=blockDim.x/32) {
-        if (offsets[i] == offsets[i+1]) continue;
         unsigned out=r.start+offsets[i];
-        for (int base=0;base<job.ny;base+=32) {
+        const unsigned end=r.start+offsets[i+1];
+        for (int base=0;out<end && base<job.ny;base+=32) {
             const int j=base+lane;
             const float p=j<job.ny?mat[cell(i,j,tileCols)]:0.f;
             const unsigned mask=__ballot_sync(0xffffffff,p>=0.01f);

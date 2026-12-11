@@ -1,4 +1,5 @@
 #include "cuda_pprog.h"
+#include "cuda_core.h"
 #include "cuda_pair_types.h"
 #include <cuda_runtime.h>
 #include <cuda/atomic>
@@ -177,26 +178,42 @@ __global__ void finishPackedPath(unsigned lx, unsigned ly, const std::uint64_t *
         const size_t tile = size_t(tileRow) * tileCols + tileCol;
         const auto word = tb[tile * 32 + lane];
         const bool empty = rowMasks[tile] == 0;
-        const float corner = empty && tileRow && tileCol ?
-            right[size_t(tileCol - 1) * lx + tileRow * 32 - 1] : 0.f;
+        if (empty) {
+            // In an empty tile the score is the maximum of its top and
+            // left boundaries. Both are monotone. Trace diagonals while
+            // either boundary still attains the score, then follow the
+            // winning boundary to the tile edge (the CPU prefers X on a tie).
+            const unsigned i = (r - 1) & 31, j = (c - 1) & 31;
+            const float corner = tileRow && tileCol ?
+                right[size_t(tileCol - 1) * lx + tileRow * 32 - 1] : 0.f;
+            const float top = __uint_as_float(unsigned(word));
+            const float left = __uint_as_float(unsigned(word >> 32));
+            const float best = fmaxf(__shfl_sync(0xffffffff, top, j), __shfl_sync(0xffffffff, left, i));
+            const unsigned lowerTop = __ballot_sync(0xffffffff, lane <= j && top < best);
+            const unsigned lowerLeft = __ballot_sync(0xffffffff, lane <= i && left < best);
+            const unsigned topRun = j + 1 - (32 - __clz(lowerTop)) + unsigned(!lowerTop && corner == best);
+            const unsigned leftRun = i + 1 - (32 - __clz(lowerLeft)) + unsigned(!lowerLeft && corner == best);
+            const unsigned limit = min(i + 1, j + 1);
+            const unsigned diagonal = min(limit, max(topRun, leftRun) - 1);
+            if (lane < diagonal) path[length + lane] = 'B';
+            length += diagonal;
+            r -= diagonal;
+            c -= diagonal;
+            if (diagonal < limit) {
+                const bool takeX = topRun > diagonal;
+                const unsigned count = (takeX ? i : j) + 1 - diagonal;
+                if (lane < count) path[length + lane] = takeX ? 'X' : 'Y';
+                length += count;
+                if (takeX) r -= count;
+                else c -= count;
+            }
+            continue;
+        }
         while (r > tileRow * 32 && c > tileCol * 32) {
             const unsigned i = (r - 1) & 31, j = (c - 1) & 31;
-            char step;
-            if (empty) {
-                const float top = __uint_as_float(unsigned(word));
-                const float left = __uint_as_float(unsigned(word >> 32));
-                const float above = __shfl_sync(0xffffffff, top, j);
-                const float before = __shfl_sync(0xffffffff, left, i);
-                const float topPrev = j ? __shfl_sync(0xffffffff, top, j - 1) : corner;
-                const float leftPrev = i ? __shfl_sync(0xffffffff, left, i - 1) : corner;
-                const float best = fmaxf(above, before);
-                step = fmaxf(topPrev, leftPrev) == best ? 'B' :
-                    fmaxf(above, leftPrev) == best ? 'X' : 'Y';
-            } else {
-                const unsigned half = i < 16 ? unsigned(word) : unsigned(word >> 32);
-                const unsigned code = (__shfl_sync(0xffffffff, half, j) >> (2 * (i & 15))) & 3;
-                step = code == 0 ? 'B' : code == 1 ? 'X' : 'Y';
-            }
+            const unsigned half = i < 16 ? unsigned(word) : unsigned(word >> 32);
+            const unsigned code = (__shfl_sync(0xffffffff, half, j) >> (2 * (i & 15))) & 3;
+            const char step = code == 0 ? 'B' : code == 1 ? 'X' : 'Y';
             if (lane == 0) path[length] = step;
             ++length;
             if (step != 'Y') --r;
@@ -264,11 +281,18 @@ __global__ void stripedProfileRows(const float *post, unsigned lx, unsigned ly,
                     float via = diag, best = up;
                     if (mask & (1u<<r)) {
                         via = __fadd_rn(diag,tilePost[r][lane]);
-                        best = fmaxf(via,up);
+                        // The previous row is already a prefix maximum.
+                        // A single improving diagonal needs one broadcast.
+                        const unsigned rises = __ballot_sync(0xffffffff, via > up);
+                        if (rises && !(rises & (rises - 1))) {
+                            const unsigned firstRise = __ffs(rises) - 1;
+                            const float peak = __shfl_sync(0xffffffff, via, firstRise);
+                            if (lane >= firstRise) best = fmaxf(up, peak);
+                        } else if (rises) {
+                            best = fmaxf(via, up);
 #pragma unroll
-                        for (int offset=1; offset<32; offset*=2) {
-                            const float lower = __shfl_up_sync(0xffffffff,best,offset);
-                            if (lane >= unsigned(offset)) best = fmaxf(best,lower);
+                            for (int offset = 1; offset < 32; offset *= 2)
+                                best = fmaxf(best, __shfl_up_sync(0xffffffff, best, offset));
                         }
                     }
                     best = fmaxf(best,left);
@@ -472,12 +496,19 @@ void launchWavefrontAlnFlat(
         return;
     }
     static const unsigned configuredWarps = [] {
-        constexpr unsigned bytes = 32u * 32u * 33u * sizeof(float);
-        if (cudaFuncSetAttribute(wavefrontAlnFlatKernel,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess)
-            return 32u;
-        cudaGetLastError();
-        return 8u;
+        const auto &hw = GetCudaDeviceProfile().hardware;
+        constexpr size_t perWarp = 32u * 33u * sizeof(float);
+        unsigned warps = 1;
+        const auto available = std::max(hw.sharedMemPerBlock, hw.sharedMemPerBlockOptin);
+        while (2 * warps * perWarp <= available && 2 * warps * 32 <= unsigned(hw.maxThreadsPerBlock))
+            warps *= 2;
+        if (warps * perWarp > hw.sharedMemPerBlock &&
+            cudaFuncSetAttribute(wavefrontAlnFlatKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                int(warps * perWarp)) != cudaSuccess) {
+            cudaGetLastError();
+            while (warps * perWarp > hw.sharedMemPerBlock) warps /= 2;
+        }
+        return warps;
     }();
     const unsigned tileRows = (lx + 31u) / 32u;
     const unsigned tileCols = (ly + 31u) / 32u;

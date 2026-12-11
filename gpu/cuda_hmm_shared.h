@@ -256,7 +256,7 @@ bool CudaPopulateBuildPostFromRetained(MPCFlat &m, const RetainedPosteriors &ret
 const float *CudaGetCachedBuildPostDevicePtr();
 
 struct NoopBatchStart {
-    void operator()() const {}
+    void operator()(size_t &) const {}
 };
 
 template<class Store, class OnStart = NoopBatchStart>
@@ -283,7 +283,7 @@ void runPairHmmBatch(
     work.reserve(pairs.size());
     std::size_t letters = 0;
     std::vector<unsigned> usedSequences;
-    std::uint64_t workCells = 0;
+    std::uint64_t workCells = 0, paddedCells = 0;
     for (unsigned k = 0; k < pairs.size(); ++k) {
         const IdPair ids = pairs[k];
         const unsigned nx = seqs[ids.a].len, ny = seqs[ids.b].len;
@@ -302,6 +302,8 @@ void runPairHmmBatch(
         const unsigned radius = firstBandRadius(nx, ny, mode);
         work.push_back({k, {offA, offB, int(nx), int(ny), 0, 0, 0, radius, 0}, !fused && !fastDiag});
         workCells += std::uint64_t(nx + 1u) * (ny + 1u);
+        paddedCells += std::uint64_t(gpu_pairs::tiles(nx)) * gpu_pairs::tiles(ny) *
+            gpu_pairs::Tile * gpu_pairs::Tile;
     }
 
     CudaRuntimeStats &allStats = CudaStats();
@@ -315,8 +317,6 @@ void runPairHmmBatch(
         if (workCells < minCells)
             return;
     }
-
-    onStart();
 
     const bool trace = getenv("MUSCLE_CUDA_TIMING") != nullptr;
     const double start = trace ? CudaClockSeconds() : 0.0;
@@ -352,22 +352,41 @@ void runPairHmmBatch(
         const byte *dSeq = resident ? resident->inputLetters.ptr : ws.seq.ptr;
         const gpu_pairs::Edge *dEdges = resident ? resident->inputEdges.ptr : ws.edges.ptr;
         done.assign(pairs.size(), 0);
+        ws.hResults.reserve(std::min<size_t>(work.size(), 8192), true,
+            work.size() * sizeof(gpu_pairs::Result));
+        // The retention and matrix checks can share this live reading, taken
+        // after input uploads and before either workspace starts to grow.
+        size_t liveFree = std::numeric_limits<size_t>::max();
+        onStart(liveFree);
         const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
         bool skipHostSparse = needSparse && !verify && keep && keep->model != nullptr && keep->skipHostDownload;
         if (skipHostSparse)
             keep->hostSkipped = true;
 
         // Group several CTA waves per launch while bounding the DP scratch in VRAM.
-        const std::uint64_t cellsForGrid = (workCells/work.size())*3072;
-        unsigned maxCells = unsigned(std::max<std::uint64_t>(128u<<20,
-            std::min<std::uint64_t>(cellsForGrid,768u<<20)));
-        std::size_t freeBytes = 0, totalBytes = 0;
-        if (work.size() >= 4096 && cudaMemGetInfo(&freeBytes,&totalBytes) == cudaSuccess)
-            maxCells = unsigned(std::min<std::size_t>(maxCells,
-                std::max<std::size_t>(128u<<20, freeBytes/(3*sizeof(float)))));
+        const auto &profile = GetCudaDeviceProfile();
+        const size_t total = profile.budgetBytes;
+        const size_t minCells = ClampCudaSize(total / (64 * sizeof(float)), 32u << 20, 128u << 20);
+        const size_t gridJobs = size_t(profile.hardware.multiProcessorCount) *
+            profile.hardware.maxThreadsPerMultiProcessor / 64;
+        const size_t cellsForGrid = (workCells / work.size()) * gridJobs;
+        size_t maxCells = ClampCudaSize(cellsForGrid, minCells, 768u << 20);
+        if (CudaResidentWorker())
+            maxCells = std::min(maxCells, profile.workerScratchBytes() / sizeof(float));
+        const size_t demand = std::min<std::uint64_t>(paddedCells, maxCells);
+        const size_t unchecked = CudaAdmittedClusterBytes() ? profile.workerScratchBytes() / sizeof(float) : minCells;
+        if (demand > ws.matrix.capacity &&
+            (total <= (16ULL << 30) || work.size() >= 4096 || demand > unchecked)) {
+            if (liveFree == std::numeric_limits<size_t>::max()) {
+                size_t totalBytes;
+                checkCuda(CudaMemoryInfo(liveFree, totalBytes));
+            }
+            // reserve releases the old matrix on this stream before growing it.
+            maxCells = std::min(maxCells, ws.matrix.capacity + liveFree / (4 * sizeof(float)));
+        }
         if (skipHostSparse && work.size() >= 4096 && workCells >= maxCells)
-            ws.matrix.reserve(maxCells);
-        const unsigned maxBoundaryFloats = 256u * 1024 * 1024;
+            ws.matrix.reserve(maxCells, maxCells);
+        const size_t maxBoundaryFloats = ClampCudaSize(total / (32 * sizeof(float)), 32u << 20, 256u << 20);
         std::size_t begin = 0;
         unsigned attempts = 0, retries = 0;
         while (begin < work.size()) {
@@ -406,20 +425,47 @@ void runPairHmmBatch(
                 maxY = std::max(maxY, j.ny);
             }
             const unsigned count = unsigned(jobs.size());
+            // A single long alignment may exceed either soft batch target.
+            // Admit its actual padded allocations before making an exception.
+            if ((cells > maxCells || boundary > maxBoundaryFloats) &&
+                (cells > ws.matrix.capacity || boundary > ws.boundary.capacity)) {
+                size_t freeBytes, totalBytes;
+                checkCuda(CudaMemoryInfo(freeBytes, totalBytes));
+                const size_t growth = cells - std::min<size_t>(cells, ws.matrix.capacity) +
+                    boundary - std::min<size_t>(boundary, ws.boundary.capacity);
+                if (growth > freeBytes / (2 * sizeof(float))) {
+                    begin += count;
+                    continue;
+                }
+            }
             ws.jobs.upload(jobs.data(), count);
             ws.results.reserve(count);
-            ws.matrix.reserve(cells);
+            ws.matrix.reserve(cells, std::max<size_t>(cells, maxCells));
             if (rolling && band) checkCuda(cudaMemset(ws.matrix.ptr, 0, size_t(cells)*sizeof(float)));
-            ws.boundary.reserve(std::max(1u, boundary));
+            ws.boundary.reserve(std::max(1u, boundary), std::max<size_t>(boundary, maxBoundaryFloats));
+            // HMM row counts can go straight to an existing retained slab.
+            // The entry count becomes known when the HMM results return.
+            SavedCsr *rowSlab = nullptr;
+            if (skipHostSparse && work.size() >= 4096 && !keep->chunks.empty()) {
+                auto &last = *keep->chunks.back();
+                if (rows <= last.rows.capacity - last.rowsUsed)
+                    rowSlab = &last;
+            }
+            unsigned *jobRows = nullptr;
             if (needSparse) {
-                ws.rows.reserve(rows);
+                if (rowSlab)
+                    jobRows = rowSlab->rows.ptr + rowSlab->rowsUsed;
+                else {
+                    ws.rows.reserve(rows);
+                    jobRows = ws.rows.ptr;
+                }
                 ws.used.reserve(1);
                 checkCuda(cudaMemsetAsync(ws.used.ptr, 0, sizeof(unsigned)));
             }
             if (needPath)
                 ws.paths.reserve(std::max(1u, pathBytes));
             gpu_pairs::DeviceBatch b{ws.model.ptr, dSeq, dEdges, ws.expTable.ptr, ws.jobs.ptr,
-                ws.matrix.ptr, needSparse ? ws.rows.ptr : nullptr, needSparse ? ws.used.ptr : nullptr,
+                ws.matrix.ptr, jobRows, needSparse ? ws.used.ptr : nullptr,
                 ws.results.ptr, nullptr, ws.boundary.ptr, needPath ? ws.paths.ptr : nullptr};
             const bool batchTrace = needPath && !fused && count >= 64;
             if (batchTrace) b.paths = nullptr;
@@ -447,18 +493,13 @@ void runPairHmmBatch(
             // same posterior tape. The kernel bounds every write to its suffix.
             SavedCsr *slab = nullptr;
             unsigned packCapacity = 0;
-            if (skipHostSparse && work.size() >= 4096 && !keep->chunks.empty()) {
-                auto &last = *keep->chunks.back();
-                if (rows <= last.rows.capacity-last.rowsUsed &&
-                    rows <= last.entries.capacity-last.entriesUsed) {
-                    slab = &last;
-                    packCapacity = unsigned(last.entries.capacity-last.entriesUsed);
-                    b.entries = last.entries.ptr+last.entriesUsed;
-                    gpu_pairs::launchPack(b,count,packCapacity);
-                    checkCuda(cudaGetLastError());
-                }
+            if (rowSlab && rows <= rowSlab->entries.capacity - rowSlab->entriesUsed) {
+                slab = rowSlab;
+                packCapacity = unsigned(slab->entries.capacity - slab->entriesUsed);
+                b.entries = slab->entries.ptr + slab->entriesUsed;
+                gpu_pairs::launchPack(b, count, packCapacity);
+                checkCuda(cudaGetLastError());
             }
-            ws.hResults.reserve(count);
             ws.results.download(ws.hResults.ptr, count);
             const double after = trace ? CudaClockSeconds() : 0.0;
 
@@ -494,6 +535,13 @@ void runPairHmmBatch(
                 }
                 if (nnz > packCapacity) slab = nullptr;
                 if (skipHostSparse && (keep->nnz + nnz > keep->edgeLimit || retry)) {
+                    // Keep this batch's offsets alive when releasing the previous slabs.
+                    if (rowSlab) {
+                        ws.rows.reserve(rows);
+                        checkCuda(cudaMemcpyAsync(ws.rows.ptr, b.rows, size_t(rows) * sizeof(unsigned),
+                            cudaMemcpyDeviceToDevice));
+                        b.rows = ws.rows.ptr;
+                    }
                     materializeRetainedToHost(*const_cast<MPCFlat *>(keep->model), *keep);
                     keep->clear();
                     skipHostSparse = false;
@@ -503,8 +551,10 @@ void runPairHmmBatch(
                 if (skipHostSparse && work.size() >= 4096) {
                     if (!slab) slab = &reserveRetainedCsr(*keep, rows, nnz, count, work.size()-begin);
                     b.entries = slab->entries.ptr + slab->entriesUsed;
-                    checkCuda(cudaMemcpyAsync(slab->rows.ptr+slab->rowsUsed,ws.rows.ptr,
-                        size_t(rows)*sizeof(unsigned),cudaMemcpyDeviceToDevice));
+                    unsigned *dstRows = slab->rows.ptr + slab->rowsUsed;
+                    if (dstRows != b.rows)
+                        checkCuda(cudaMemcpyAsync(dstRows, b.rows, size_t(rows) * sizeof(unsigned),
+                            cudaMemcpyDeviceToDevice));
                 } else {
                     ws.entries.reserve(std::max(1u,nnz));
                     b.entries = ws.entries.ptr;

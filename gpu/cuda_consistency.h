@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 namespace gpu_pairs {
+constexpr unsigned Bridges = 24;
 struct Link {unsigned x,y;};
 struct Neighbor {unsigned residue,edge;};
 struct Entry;
@@ -34,10 +35,11 @@ void scatterCsrRows(Graph, const CsrPair *, unsigned count, const unsigned *rows
     const Entry *, const unsigned *offsets, float *prob);
 void groupTerms(Graph,const float *,const unsigned *termStarts,const unsigned *bySequence);
 void updateTile(Graph,const float *,float *,unsigned row0,unsigned rows,unsigned edge0,unsigned edges,
-    const unsigned *bySequence, bool hasBlocked, bool hasPooled);
+    const unsigned *bySequence, bool hasBlocked, bool hasPooled, std::size_t l2Budget);
 void gatherExactTerms(Graph, const float *p, unsigned neighbors);
+void clearConsistencyTile(Graph g, unsigned row0, unsigned rows, bool exact);
 void updateExactTile(Graph, const float *p, float *out, unsigned seqLo, unsigned seqHi,
-    unsigned row0, unsigned rows, const unsigned *bySequence);
+    unsigned row0, unsigned rows, const unsigned *bySequence, std::size_t l2Budget);
 void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsigned *offsets,
     const float *prob,float *updated,float *dense,unsigned residues,unsigned edges,float invN);
 void runClusterIteration(Graph graph, const float *invSize, const float *prob, float *updated,

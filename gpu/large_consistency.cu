@@ -1,16 +1,11 @@
 #include "large_consistency.h"
+#include "cuda_core.h"
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <stdexcept>
 
 namespace gpu_pairs {
 namespace {
-
-inline void checkCuda(cudaError_t status)
-{
-    if (status != cudaSuccess)
-        throw std::runtime_error(cudaGetErrorString(status));
-}
 
 __global__ void expandKernel(const RowOffset * __restrict__ rows,
     const BridgeValue * __restrict__ values,
@@ -72,7 +67,7 @@ __global__ void ryRowStartsKernel(
 // list j = rows[ry]..rows[ry+1]-1, broadcasting values[j] and coalescing
 // reads across the row dense[v.residue * batchCols + ...], while preserving
 // the exact per-edge IEEE-754 __fmaf_rn accumulation sequence of ConsPair.
-__global__ __launch_bounds__(128, 8)
+__global__ MUSCLE_LAUNCH_BOUNDS_128
 void updateByTargetResidueKernel(
     const RowOffset * __restrict__ rows,
     const BridgeValue * __restrict__ values,

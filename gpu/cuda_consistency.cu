@@ -44,7 +44,6 @@ void runDirectIteration(const Link *links,const Neighbor *neighbors,const unsign
 
 namespace gpu_pairs {
 namespace {
-constexpr unsigned Bridges=24;
 __global__ void indexChunk(Graph g,const CsrPair *pairs,const unsigned *rows,const Entry *v,
     float *p,unsigned *keys,unsigned *ids)
 {
@@ -141,13 +140,13 @@ struct PanelRow {
         return data[Tiled ? size_t(z&~31u)*stride+(z&31u) : z];
     }
 };
-template<bool Tiled>
+template<bool Tiled, bool Clear = false>
 __global__ void expand(Graph g,const float *p,unsigned row0)
 {
     const unsigned row=row0+blockIdx.x;
     const PanelRow<Tiled> dst(g,blockIdx.x);
     for (unsigned k=g.offsets[row]+threadIdx.x;k<g.offsets[row+1];k+=blockDim.x) {
-        const Neighbor e=g.neighbors[k];dst[e.residue]=p[e.edge];
+        const Neighbor e=g.neighbors[k];dst[e.residue]=Clear ? 0.f : p[e.edge];
     }
 }
 template<bool Tiled>
@@ -254,26 +253,29 @@ __global__ void gatherTerms(Graph g, const float *prob, unsigned size)
     const unsigned k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < size) {
         const Neighbor v = g.neighbors[k];
-        g.terms[k] = {v.residue, prob[v.edge]};
+        // All tiles use this pitch, so the inner FMA loop can reuse the
+        // lookup offset for every left edge and both full and partial tiles.
+        g.terms[k] = {v.residue * g.panelRows, prob[v.edge]};
     }
 }
 
-__global__ void expandByBridge(Graph g, const float *prob, unsigned row0, unsigned pitch)
+template<bool Clear>
+__global__ void expandByBridge(Graph g, const float *prob, unsigned row0)
 {
     const unsigned row = row0 + blockIdx.x;
     for (unsigned j = g.offsets[row] + threadIdx.x; j < g.offsets[row + 1]; j += blockDim.x) {
         const Neighbor v = g.neighbors[j];
-        g.dense[size_t(v.residue) * pitch + blockIdx.x] = prob[v.edge];
+        g.dense[size_t(v.residue) * g.panelRows + blockIdx.x] = Clear ? 0.f : prob[v.edge];
     }
 }
 
 // Keep the dense left panel for a bridge slice in L2 while all targets
 // visit it. Slices carry the FP32 accumulator to the next launch unchanged.
 __global__ void exactByTarget(Graph g, const float *prob, float *updated, unsigned seqLo,
-    unsigned seqHi, unsigned row0, unsigned pitch, const unsigned *bySequence,
+    unsigned seqHi, unsigned row0, const unsigned *bySequence,
     unsigned bridgeLo, unsigned bridgeHi, float inv)
 {
-    const unsigned y = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned y = row0 + (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (y >= g.residues || g.owner[y] <= seqLo) return;
     const unsigned *offsets = bySequence + size_t(y) * g.n;
     const unsigned end = offsets[min(seqHi, g.owner[y])];
@@ -288,7 +290,7 @@ __global__ void exactByTarget(Graph g, const float *prob, float *updated, unsign
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) {
                 const Term t = g.terms[j+i];
-                value[i] = col[size_t(t.residue)*pitch];
+                value[i] = col[t.residue];
                 weight[i] = t.probability;
             }
 #pragma unroll
@@ -297,7 +299,7 @@ __global__ void exactByTarget(Graph g, const float *prob, float *updated, unsign
         }
         for (; j < last; ++j) {
             const Term t = g.terms[j];
-            sum = __fmaf_rn(col[size_t(t.residue)*pitch], t.probability, sum);
+            sum = __fmaf_rn(col[t.residue], t.probability, sum);
         }
         updated[x.edge] = bridgeHi == g.n ? __fmul_rn(sum,inv) : sum;
     }
@@ -415,15 +417,21 @@ void gatherExactTerms(Graph g, const float *p, unsigned neighbors)
 {
     gatherTerms<<<(size_t(neighbors) + 255) / 256, 256>>>(g, p, neighbors);
 }
-void updateExactTile(Graph g, const float *p, float *out, unsigned seqLo, unsigned seqHi,
-    unsigned row0, unsigned rows, const unsigned *bySequence)
+void clearConsistencyTile(Graph g, unsigned row0, unsigned rows, bool exact)
 {
-    expandByBridge<<<rows,128>>>(g, p, row0, rows);
-    // The A100 has 40 MiB L2. Leave room for the right rows and partial sums.
-    const unsigned slice = std::max(1u, unsigned((32ULL << 20) * g.n /
+    if (exact) expandByBridge<true><<<rows,128>>>(g, nullptr, row0);
+    else if (g.panelRows) expand<true,true><<<rows,128>>>(g, nullptr, row0);
+    else expand<false,true><<<rows,128>>>(g, nullptr, row0);
+}
+void updateExactTile(Graph g, const float *p, float *out, unsigned seqLo, unsigned seqHi,
+    unsigned row0, unsigned rows, const unsigned *bySequence, std::size_t l2Budget)
+{
+    expandByBridge<false><<<rows,128>>>(g, p, row0);
+    // Leave room in L2 for the right rows and partial sums.
+    const unsigned slice = std::max(1u, unsigned(l2Budget * g.n /
         (sizeof(float) * size_t(rows) * g.residues)));
     for (unsigned z = 0; z < g.n; z += slice)
-        exactByTarget<<<(g.residues+3)/4,128>>>(g,p,out,seqLo,seqHi,row0,rows,
+        exactByTarget<<<(g.residues-row0+3)/4,128>>>(g,p,out,seqLo,seqHi,row0,
             bySequence,z,std::min(z+slice,g.n),1.f/g.n);
 }
 void runClusterIteration(Graph g, const float *invSize, const float *p, float *out, unsigned edges)
@@ -484,13 +492,13 @@ void groupTerms(Graph g,const float *p,const unsigned *termStarts,const unsigned
 }
 template<bool Tiled>
 void updatePanel(Graph g, const float *p, float *out, unsigned row0, unsigned rows,
-    unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled)
+    unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled, std::size_t l2Budget)
 {
     expand<Tiled><<<rows,128>>>(g,p,row0);
     if (hasBlocked) {
         const unsigned blocks = (g.activeCount+Bridges-1)/Bridges;
-        const unsigned slice = g.n < 256 ? blocks : std::max(2u,unsigned((32ULL << 20)*g.n /
-            (sizeof(float)*size_t(rows)*g.residues*Bridges)));
+        const unsigned slice = g.n < 256 ? blocks : std::max(1u,unsigned(l2Budget*g.n /
+            (sizeof(float)*size_t(Tiled ? g.panelRows : rows)*g.residues*Bridges)));
         for (unsigned b = 0; b < blocks; b += slice)
             blockedEdges<Tiled><<<(edges+15)/16,128>>>(g,p,out,row0,edge0,edges,1.f/g.n,
                 bySequence,b,std::min(b+slice,blocks));
@@ -507,11 +515,11 @@ void updatePanel(Graph g, const float *p, float *out, unsigned row0, unsigned ro
     }
 }
 void updateTile(Graph g, const float *p, float *out, unsigned row0, unsigned rows,
-    unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled)
+    unsigned edge0, unsigned edges, const unsigned *bySequence, bool hasBlocked, bool hasPooled, std::size_t l2Budget)
 {
     if (bySequence && g.n >= 256)
-        updatePanel<true>(g,p,out,row0,rows,edge0,edges,bySequence,hasBlocked,hasPooled);
+        updatePanel<true>(g,p,out,row0,rows,edge0,edges,bySequence,hasBlocked,hasPooled,l2Budget);
     else
-        updatePanel<false>(g,p,out,row0,rows,edge0,edges,bySequence,hasBlocked,hasPooled);
+        updatePanel<false>(g,p,out,row0,rows,edge0,edges,bySequence,hasBlocked,hasPooled,l2Budget);
 }
 }

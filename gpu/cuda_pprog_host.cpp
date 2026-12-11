@@ -189,9 +189,16 @@ bool CudaAlignMSAsFlat(PProg &pp, const std::string &progress,
     if (!CudaDeviceEligible() || !pairCount) return false;
     const unsigned cols1 = msa1.GetColCount(), cols2 = msa2.GetColCount();
     const std::size_t postCells = std::size_t(cols1)*cols2;
-    if (!postCells || postCells > 200ULL*1024*1024 || (cols1+7ULL)/8 > 65535) return false;
+    if (!postCells || (cols1+7ULL)/8 > 65535) return false;
     if (!CudaForceGpuKernels() && (pairCount < 8 || postCells < 65536)) return false;
     try {
+        size_t maxPostCells = 32u << 20;
+        if (postCells > maxPostCells) {
+            size_t freeBytes, totalBytes;
+            checkCuda(CudaMemoryInfo(freeBytes, totalBytes));
+            maxPostCells = ClampCudaSize(freeBytes / (6 * sizeof(float)), maxPostCells, 256u << 20);
+            if (postCells > maxPostCells) return false;
+        }
         auto &pws = pprogWorkspace();
         std::vector<int> map1(msa1.GetSeqCount(), -1), map2(msa2.GetSeqCount(), -1);
         std::vector<unsigned> u1ToS1, u2ToS2;
@@ -256,7 +263,7 @@ bool CudaAlignMSAsFlat(PProg &pp, const std::string &progress,
         pws.pos2ToCol2.reserve(size_t(maxLen2)*u2Count);
         launchProfileMaps(pws.masks.ptr,u1Count,u2Count,cols1,cols2,maxLen2,pws.col1ToPos1.ptr,pws.pos2ToCol2.ptr);
         pws.pairDescs.upload(hostPairDescs.data(), hostPairDescs.size());
-        pws.post.reserve(postCells);
+        pws.post.reserve(postCells, maxPostCells);
 
         launchAccumPosteriorFlat3(
             cols1, cols2, u1Count, maxLen2, pairCount,

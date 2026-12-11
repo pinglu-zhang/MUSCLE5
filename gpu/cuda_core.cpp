@@ -8,7 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <future>
+#include <unistd.h>
 #include <mutex>
 #include <system_error>
 #include <unordered_set>
@@ -117,6 +119,43 @@ void EnsureCudaDeviceSelected()
     g_CudaContextStarted.store(true, std::memory_order_relaxed);
 }
 
+const CudaDeviceProfile &GetCudaDeviceProfile()
+{
+    // ConfigureCudaBackend is entered after ActivateCudaRuntime and selects
+    // one device for the command, including all subsequent worker threads.
+    static const CudaDeviceProfile profile = [] {
+        CudaDeviceProfile p;
+        checkCuda(cudaGetDeviceProperties(&p.hardware, GetCudaDeviceId()));
+        p.budgetBytes = p.hardware.totalGlobalMem;
+        const char *cap = std::getenv("MUSCLE_CUDA_VRAM_CAP_MIB");
+        if (cap && *cap && cap[std::strspn(cap, "0123456789")] == '\0') {
+            const auto mib = std::strtoull(cap, nullptr, 10);
+            if (mib && mib <= (p.budgetBytes >> 20))
+                p.budgetBytes = std::size_t(mib) << 20;
+        }
+        return p;
+    }();
+    return profile;
+}
+
+cudaError_t CudaMemoryInfo(std::size_t &freeBytes, std::size_t &totalBytes)
+{
+    EnsureCudaDeviceSelected();
+    const cudaError_t status = cudaMemGetInfo(&freeBytes, &totalBytes);
+    if (status == cudaSuccess) {
+        const std::size_t used = totalBytes - std::min(freeBytes, totalBytes);
+        totalBytes = std::min(totalBytes, GetCudaDeviceProfile().budgetBytes);
+        freeBytes = totalBytes - std::min(totalBytes, used);
+    }
+    return status;
+}
+
+std::size_t CudaHostPageSize()
+{
+    static const long bytes = sysconf(_SC_PAGESIZE);
+    return bytes > 0 ? size_t(bytes) : 4096u;
+}
+
 bool CudaHasStreamOrderedAllocator()
 {
 #if CUDART_VERSION >= 11020
@@ -130,13 +169,12 @@ bool CudaHasStreamOrderedAllocator()
         // Traceback synchronizes between joins. Keep enough pool backing for
         // the next HMM batch, scaled to the selected device's capacity.
         cudaMemPool_t pool;
-        std::uint64_t threshold = 0;
+        size_t freeBytes = 0, totalBytes = 0;
         if (cudaDeviceGetDefaultMemPool(&pool, GetCudaDeviceId()) == cudaSuccess &&
-            cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) == cudaSuccess) {
-            size_t freeBytes = 0, totalBytes = 0;
-            if (cudaMemGetInfo(&freeBytes,&totalBytes) != cudaSuccess) freeBytes = 0;
-            const auto retained = std::min<std::uint64_t>(24ULL << 30, freeBytes/3);
-            threshold = std::max(threshold, retained);
+            CudaMemoryInfo(freeBytes, totalBytes) == cudaSuccess) {
+            std::uint64_t threshold = totalBytes <= (16ULL << 30)
+                ? std::min<std::uint64_t>(2ULL << 30, freeBytes / 4)
+                : std::min<std::uint64_t>(36ULL << 30, freeBytes / 3);
             if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
                 cudaGetLastError();
         }
@@ -194,7 +232,7 @@ bool CudaDeviceEligible()
     return CudaProfileEnabled() && g_CudaDeviceEligible;
 }
 
-bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligible)
+bool ConfigureCudaBackend(int deviceId, bool explicitDevice)
 {
     SetCudaDeviceId(deviceId);
     if (!opt(gpu) || (!optset_align && !optset_super5)) {
@@ -202,41 +240,34 @@ bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligib
         return false;
     }
 
-    if (explicitDevice || workloadEligible) {
-        int devCount = 0;
-        const cudaError_t st = cudaGetDeviceCount(&devCount);
-        if (st != cudaSuccess) {
-            if (explicitDevice)
-                Die("CUDA device query failed: %s", cudaGetErrorString(st));
-            g_CudaDeviceEligible = false;
-            ReportCudaFallback("device initialization", cudaGetErrorString(st));
-            return false;
-        }
-        if (deviceId < 0 || deviceId >= devCount) {
-            if (explicitDevice)
-                Die("Invalid -gpu_device %d (available CUDA devices: %d)", deviceId, devCount);
-            g_CudaDeviceEligible = false;
-            ReportCudaFallback("device initialization", "no CUDA devices available");
-            return false;
-        }
-        g_CudaDeviceValidated.store(true, std::memory_order_relaxed);
-        if (workloadEligible) {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, deviceId) == cudaSuccess) {
-                const double gib = double(prop.totalGlobalMem) / double(1ULL << 30);
-                ProgressLog("GPU: CUDA device %d (%s, %.1f GiB)\n", deviceId, prop.name, gib);
-            } else {
-                cudaGetLastError();
-                ProgressLog("GPU: CUDA device %d enabled\n", deviceId);
-            }
-        }
+    int devCount = 0;
+    const cudaError_t st = cudaGetDeviceCount(&devCount);
+    if (st != cudaSuccess) {
+        if (explicitDevice)
+            Die("CUDA device query failed: %s", cudaGetErrorString(st));
+        ReportCudaFallback("device initialization", cudaGetErrorString(st));
+        return false;
     }
-
-    g_CudaDeviceEligible = workloadEligible;
+    if (deviceId < 0 || deviceId >= devCount) {
+        if (explicitDevice)
+            Die("Invalid -gpu_device %d (available CUDA devices: %d)", deviceId, devCount);
+        ReportCudaFallback("device initialization", "no CUDA devices available");
+        return false;
+    }
+    g_CudaDeviceValidated.store(true, std::memory_order_relaxed);
+    try {
+        const auto &prop = GetCudaDeviceProfile().hardware;
+        const double gib = double(prop.totalGlobalMem) / double(1ULL << 30);
+        ProgressLog("GPU: CUDA device %d (%s, %.1f GiB)\n", deviceId, prop.name, gib);
+    } catch (const std::runtime_error &e) {
+        cudaGetLastError();
+        ReportCudaFallback("device properties", e.what());
+        return false;
+    }
+    g_CudaDeviceEligible = true;
     // Dereplication and pair enumeration can overlap primary context creation.
-    if (workloadEligible)
-        startCudaContextWarmup();
-    return g_CudaDeviceEligible;
+    startCudaContextWarmup();
+    return true;
 }
 
 CudaRuntimeStats &CudaStats()

@@ -8,15 +8,21 @@ thread_local CudaClusterPosts *g_CudaClusterPosts = nullptr;
 
 namespace {
 thread_local bool residentWorker = false;
+thread_local size_t admittedClusterBytes = 0;
+}
+size_t CudaAdmittedClusterBytes()
+{
+    return admittedClusterBytes;
 }
 bool CudaResidentWorker()
 {
     return residentWorker;
 }
-CudaClusterWorkerScope::CudaClusterWorkerScope(bool enabled) : active(enabled && !residentWorker)
+CudaClusterWorkerScope::CudaClusterWorkerScope(bool enabled, size_t admittedBytes) : active(enabled && !residentWorker)
 {
     if (active) {
         EnsureCudaDeviceSelected();
+        admittedClusterBytes = admittedBytes;
         residentWorker = true;
     }
 }
@@ -27,54 +33,62 @@ CudaClusterWorkerScope::~CudaClusterWorkerScope()
     ReleasePProgWorkspace();
     ReleasePairHmmWorkspace();
     residentWorker = false;
+    admittedClusterBytes = 0;
 }
 
 unsigned CudaScoreWorkerLimit()
 {
     // Budget independent score, traceback and posterior scratch for each stream.
-    EnsureCudaDeviceSelected();
     size_t freeBytes = 0, totalBytes = 0;
-    if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) return 0;
-    return std::min(8u, unsigned(freeBytes / (6ULL << 30)));
+    if (CudaMemoryInfo(freeBytes, totalBytes) != cudaSuccess) return 0;
+    const size_t slot = AdaptiveVramReserveBytes(totalBytes, 16, 1536, 5120);
+    return unsigned(std::min<size_t>(GetCudaDeviceProfile().workerCap(true), freeBytes / slot));
 }
 
 // Retained buffers follow the high-water mark on each worker. Assign whole
 // clusters to streams so the sum of these maxima fits the free-memory budget.
 void CudaPlanClusterWorkers(Super4 &owner, const vector<uint> &order, const vector<uint64> &pairCounts,
-    unsigned threads, vector<vector<uint>> &queues)
+    unsigned threads, vector<CudaClusterQueue> &queues)
 {
     if (!CudaDeviceEligible() || threads < 2 || omp_get_dynamic() || order.size() < 2) return;
     size_t freeBytes = 0, totalBytes = 0;
-    if (cudaMemGetInfo(&freeBytes,&totalBytes) != cudaSuccess) return;
+    if (CudaMemoryInfo(freeBytes, totalBytes) != cudaSuccess) return;
     const uint64 budget = freeBytes-freeBytes/4;
+    const uint64 base = GetCudaDeviceProfile().workerScratchBytes();
     struct Job { uint cluster; uint64 bytes, cost; };
     std::vector<Job> jobs;
     for (uint c : order) {
         const unsigned len = owner.m_ClusterMFAs[c]->GetMaxSeqLength();
+        if (len > 1024 || pairCounts[c] > budget / 256 / (len+1ULL)) return;
         const uint64 rows = pairCounts[c]*(len+1ULL);
-        if (rows > budget/256 || len > 1024) return;
-        jobs.push_back({c,(2ULL<<30)+rows*256,rows*(len+1)});
+        jobs.push_back({c,base+rows*256,rows*(len+1)});
     }
     std::stable_sort(jobs.begin(),jobs.end(),[](const Job &a,const Job &b) { return a.bytes > b.bytes; });
     if (jobs.front().bytes >= budget) return;
     const uint64 floor = jobs.back().bytes;
-    const unsigned workers = std::min<uint64>({8,threads,jobs.size(),1+(budget-jobs.front().bytes)/floor});
+    // Short queues benefit from another stream for their last few clusters.
+    // Sustained teams leave more SMs per stream for the HMM and lookup kernels.
+    const auto &profile = GetCudaDeviceProfile();
+    const bool sustained = jobs.size() > 2 * profile.workerCap();
+    const unsigned workers = std::min<uint64>({profile.workerCap(sustained),
+        threads, jobs.size(), 1+(budget-jobs.front().bytes)/floor});
     if (workers < 2) return;
     queues.resize(workers);
-    std::vector<uint64> capacity(workers,floor), load(workers,0);
+    for (auto &queue : queues) queue.admittedBytes = floor;
+    std::vector<uint64> load(workers,0);
     uint64 remaining = budget-workers*floor;
     for (const Job &job : jobs) {
         unsigned best = 0;
         for (unsigned w = 1; w < workers; ++w)
-            if (load[w] < load[best] && job.bytes <= capacity[w]+remaining) best = w;
+            if (load[w] < load[best] && job.bytes <= queues[w].admittedBytes+remaining) best = w;
         // The first worker already holds the largest cluster after the first assignment.
-        const uint64 extra = std::max(job.bytes,capacity[best])-capacity[best];
+        const uint64 extra = std::max<uint64>(job.bytes,queues[best].admittedBytes)-queues[best].admittedBytes;
         remaining -= extra;
-        capacity[best] += extra;
+        queues[best].admittedBytes += extra;
         load[best] += job.cost;
-        queues[best].push_back(job.cluster);
+        queues[best].clusters.push_back(job.cluster);
     }
-    queues.erase(std::remove_if(queues.begin(),queues.end(),[](const auto &q) { return q.empty(); }),queues.end());
+    queues.erase(std::remove_if(queues.begin(),queues.end(),[](const auto &q) { return q.clusters.empty(); }),queues.end());
 }
 
 bool CudaHostClusterWorker()

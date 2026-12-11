@@ -1,4 +1,5 @@
 #include "large_buildpost.h"
+#include "cuda_core.h"
 #include "cuda_pair_types.h"
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
@@ -56,6 +57,7 @@ __global__ void populateBuildPostChunkKernel(
 // into rows of u in shared memory. Columns within each source row rv are strictly
 // increasing, so every active lane in a warp step increments a distinct counts[ru],
 // and each transposed row receives rv in strictly ascending order.
+template<bool SharedCounts>
 __global__ void transposePairsKernel(
     const BpTransJob * __restrict__ jobs,
     const std::uint32_t * __restrict__ residentRowOffsets,
@@ -67,7 +69,9 @@ __global__ void transposePairsKernel(
 {
     const BpTransJob job = jobs[blockIdx.x];
     const unsigned lane = threadIdx.x;
-    extern __shared__ unsigned counts[];
+    extern __shared__ unsigned scratch[];
+    auto *dstRows = transRowOffsets + job.dstRowBase;
+    unsigned *counts = SharedCounts ? scratch : dstRows;
 
     for (unsigned u = lane; u <= job.lu; u += 32)
         counts[u] = 0;
@@ -82,18 +86,21 @@ __global__ void transposePairsKernel(
         atomicAdd(&counts[srcCols[k] + 1], 1u);
     __syncwarp();
 
-    if (lane == 0) {
-        unsigned sum = 0;
-        for (unsigned u = 0; u <= job.lu; ++u) {
-            sum += counts[u];
-            counts[u] = sum;
+    unsigned carry = 0;
+    for (unsigned first = 0; first <= job.lu; first += 32) {
+        const unsigned u = first + lane;
+        unsigned sum = u <= job.lu ? counts[u] : 0;
+#pragma unroll
+        for (unsigned d = 1; d < 32; d *= 2) {
+            const unsigned prev = __shfl_up_sync(0xffffffff, sum, d);
+            if (lane >= d) sum += prev;
         }
+        if (u <= job.lu) {
+            counts[u] = carry + sum;
+            if (SharedCounts) dstRows[u] = carry + sum;
+        }
+        carry += __shfl_sync(0xffffffff, sum, 31);
     }
-    __syncwarp();
-
-    std::uint32_t * __restrict__ dstRows = transRowOffsets + job.dstRowBase;
-    for (unsigned u = lane; u <= job.lu; u += 32)
-        dstRows[u] = counts[u];
     __syncwarp();
 
     std::uint16_t * __restrict__ dstCols = transCols + job.dstValBase;
@@ -114,13 +121,18 @@ __global__ void transposePairsKernel(
             __syncwarp();
         }
     }
+    // With global cursors each row now holds its end. Restore its start.
+    if (!SharedCounts && !lane) {
+        for (unsigned u = job.lu; u > 0; --u) dstRows[u] = dstRows[u-1];
+        dstRows[0] = 0;
+    }
 }
 
 // 2D-tiled row/column accumulation: each warp owns one (c1, [tileLo, tileHi))
 // slice in 1 KiB of shared memory. All 32 lanes prefetch 32 s2 endpoints in
 // parallel (32-way MLP) and prune non-overlapping column tiles before accumulating
 // overlapping pairs in exact (s1, s2) order, matching CPU BuildPost bit-for-bit.
-__global__ __launch_bounds__(128, 8)
+__global__ MUSCLE_LAUNCH_BOUNDS_128
 void accumulateBuildPostKernel(
     unsigned cols1, unsigned cols2,
     unsigned s1Start, unsigned batchN1, unsigned totalN1, unsigned n2,
@@ -229,7 +241,7 @@ void accumulateBuildPostKernel(
 
 // Zero-host-pair-loop, zero-per-join-transpose accumulation kernel:
 // Both orientations (u < v and v < u) are permanently resident in VRAM.
-__global__ __launch_bounds__(128, 8)
+__global__ MUSCLE_LAUNCH_BOUNDS_128
 void accumulateBuildPostFullKernel(
     unsigned seqCount,
     unsigned cols1, unsigned cols2,
@@ -372,14 +384,23 @@ void launchBuildPostTranspose(
     float *transProbs)
 {
     if (jobCount) {
-        const unsigned shmemBytes = (maxSeqLen + 2u) * sizeof(unsigned);
-        if (shmemBytes > 48u * 1024u) {
-            checkBpCuda(cudaFuncSetAttribute(
-                transposePairsKernel,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                int(shmemBytes)));
+        const auto &hw = GetCudaDeviceProfile().hardware;
+        const size_t bytes = (maxSeqLen + 1u) * sizeof(unsigned);
+        bool shared = bytes <= hw.sharedMemPerBlock;
+        if (!shared && bytes <= hw.sharedMemPerBlockOptin) {
+            static const size_t optin = [] {
+                const size_t limit = std::min<size_t>(
+                    GetCudaDeviceProfile().hardware.sharedMemPerBlockOptin, 16385 * sizeof(unsigned));
+                if (cudaFuncSetAttribute(transposePairsKernel<true>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize, int(limit)) == cudaSuccess)
+                    return limit;
+                cudaGetLastError();
+                return size_t(0);
+            }();
+            shared = bytes <= optin;
         }
-        transposePairsKernel<<<jobCount, 32, shmemBytes>>>(
+        auto kernel = shared ? transposePairsKernel<true> : transposePairsKernel<false>;
+        kernel<<<jobCount, 32, shared ? bytes : 0>>>(
             jobs, residentRowOffsets, residentCols, residentProbs,
             transRowOffsets, transCols, transProbs);
         checkBpCuda(cudaGetLastError());

@@ -12,7 +12,7 @@ endif
 
 CUDA_HOME ?= $(DEFAULT_CUDA_HOME)
 NVCC ?= $(CUDA_HOME)/bin/nvcc
-CUDA_ARCH ?= 80
+PORTABLE ?= 0
 CPU_ONLY ?= 0
 GIT ?= git
 INSTALL ?= install
@@ -42,6 +42,23 @@ ifneq ($(CPU_ONLY),1)
 ifeq ($(wildcard $(NVCC)),)
 $(error CUDA compiler not found at '$(NVCC)'. Set CUDA_HOME=/path/to/cuda to build the unified CPU+GPU binary, or run 'make CPU_ONLY=1' for a pure CPU build)
 endif
+SUPPORTED_SMS := $(patsubst sm_%,%,$(shell "$(NVCC)" --list-gpu-code))
+ifneq ($(strip $(CUDA_ARCHS)),)
+BUILD_SMS := $(filter $(SUPPORTED_SMS),$(CUDA_ARCHS))
+else ifneq ($(strip $(CUDA_ARCH)),)
+BUILD_SMS := $(filter $(SUPPORTED_SMS),$(CUDA_ARCH))
+else ifeq ($(PORTABLE),1)
+BUILD_SMS := $(filter $(SUPPORTED_SMS),75 80 86 89 90 100 120)
+else
+LOCAL_SM := $(or $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sed -n '1{s/^ *\([0-9][0-9]*\)\.\([0-9]\) *$$/\1\2/p;}'),80)
+# If the installed compiler predates the GPU, its newest compatible PTX can JIT.
+BUILD_SMS := $(shell printf '%s\n' $(SUPPORTED_SMS) | awk '/^[0-9]+$$/ && $$1 <= $(LOCAL_SM)' | sort -n | tail -1)
+endif
+ifeq ($(strip $(BUILD_SMS)),)
+$(error No requested SM target is supported by $(NVCC) (supported: $(SUPPORTED_SMS)))
+endif
+BUILD_SMS := $(shell printf '%s\n' $(BUILD_SMS) | sort -nu)
+PTX_SM := $(lastword $(BUILD_SMS))
 endif
 endif
 
@@ -54,7 +71,7 @@ GPU_OBJECTS := $(GPU_HOST_OBJECTS) $(GPU_KERNEL_OBJECTS)
 PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o usage.o)
 
 CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
-NVFLAGS := -O3 -lineinfo -std=c++14 -I$(GPU_DIR) -diag-suppress 186,815 -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH) -gencode arch=compute_$(CUDA_ARCH),code=compute_$(CUDA_ARCH)
+NVFLAGS := -O3 -lineinfo -std=c++14 -I$(GPU_DIR) -diag-suppress 186,815 $(foreach sm,$(BUILD_SMS),-gencode arch=compute_$(sm),code=sm_$(sm)) -gencode arch=compute_$(PTX_SM),code=compute_$(PTX_SM)
 
 .PHONY: all clean install help FORCE
 .DELETE_ON_ERROR:
@@ -114,6 +131,10 @@ $(CLI)/%.o: $(GPU_DIR)/%.cpp | $(CLI)
 
 # Initializers from every object in this directory are opt-in via on_demand.ld.
 $(GPU_OBJECTS): $(GPU_DIR)/Makefile
+$(GPU_KERNEL_OBJECTS): $(OBJ)/cuda-archs.txt
+$(OBJ)/cuda-archs.txt: FORCE | $(OBJ)
+	@printf '%s\n' "$(BUILD_SMS)" > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
 $(DEVICE)/%.o: private CPPFLAGS += -I$(CUDA_HOME)/include -DCUDA_API_PER_THREAD_DEFAULT_STREAM
 $(DEVICE)/%.o: $(GPU_DIR)/%.cpp | $(DEVICE)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
@@ -147,7 +168,9 @@ help:
 	@echo ""
 	@echo "Variables:"
 	@echo "  CUDA_HOME=/path/to/cuda  CUDA Toolkit root (current: $(CUDA_HOME))"
-	@echo "  CUDA_ARCH=80             Target SM architecture (current: $(CUDA_ARCH))"
+	@echo "  CUDA_ARCH=80             Override local GPU detection (headless default: 80)"
+	@echo "  CUDA_ARCHS='75 80 89'    Build supported targets plus PTX for the highest"
+	@echo "  PORTABLE=1               Build all supported mainstream targets (75 through 120)"
 	@echo "  CPU_ONLY=1               Build pure CPU executable without CUDA Toolkit"
 	@echo "  PREFIX=/usr/local        Installation prefix"
 	@echo "  DESTDIR=                 Optional staging root for packaging"

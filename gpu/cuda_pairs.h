@@ -12,7 +12,7 @@ bool CudaForceGpuKernels();
 int GetCudaDeviceId();
 void SetCudaDeviceId(int deviceId);
 void NoteCudaContextActive();
-bool ConfigureCudaBackend(int deviceId, bool explicitDevice, bool workloadEligible);
+bool ConfigureCudaBackend(int deviceId, bool explicitDevice);
 void ReportCudaPairs();
 
 void CalcCudaReferencePost(const byte *x, unsigned lx, const byte *y, unsigned ly,

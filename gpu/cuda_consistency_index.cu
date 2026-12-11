@@ -20,9 +20,10 @@ __global__ void countRows(Graph graph, const CsrPair *pairs, const unsigned *row
     for (unsigned x = threadIdx.x; x < pair.nx; x += blockDim.x) {
         const unsigned begin = rows[pair.row + x], end = rows[pair.row + x + 1];
         offsets[size_t(pair.x + x) * graph.n + seqY] = end - begin;
-        for (unsigned k = begin; k < end; ++k)
-            atomicAdd(&byColumn[entries[pair.entries + k].col], 1u);
     }
+    const unsigned nnz = rows[pair.row + pair.nx];
+    for (unsigned k = threadIdx.x; k < nnz; k += blockDim.x)
+        atomicAdd(&byColumn[entries[pair.entries + k].col], 1u);
     __syncthreads();
     for (unsigned y = threadIdx.x; y < pair.ny; y += blockDim.x)
         offsets[size_t(pair.y + y) * graph.n + seqX] = byColumn[y];
