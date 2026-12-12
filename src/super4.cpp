@@ -19,6 +19,8 @@ constexpr uint kCoalesceMaxShardSeqs = 16;
 constexpr float kCoalesceMinEA = 0.55f;
 constexpr uint kCoalesceMaxPairTrials = 24;
 constexpr uint kCoalesceRequireKmerHitMinClusters = 32;
+constexpr uint kMaxStarSize = 16;
+constexpr uint kMillionScaleTreeMinClusters = 1024;
 
 enum class BucketSplitMode { Interleaved, BalancedContiguous, FixedChunks };
 
@@ -435,7 +437,7 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 	AssertSameSeqsVec(BigMFA, SplitMFAs);
 	}
 
-void Super4::ClusterInput()
+void Super4::ClusterTwoPass()
 	{
 	m_EC.m_LargeScale = m_LargeScale;
 	m_EC.m_DomainPolicy = m_DomainPolicy;
@@ -474,9 +476,22 @@ void Super4::ClusterInput()
 		CoalesceVecMFAs(m_ClusterMFAs, kCoalesceMaxShardSeqs, 0.50f, 64);
 	ClusterCount = SIZE(m_ClusterMFAs);
 	ProgressLog("%u clusters pass 2\n", ClusterCount);
+	}
 
+void Super4::ClusterInput()
+	{
+	// Keep small inputs unchanged even with a lowered scale threshold. The
+	// star size bound guarantees enough leaves for the sparse guide tree.
+	if (m_MillionScale && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
+	  GetInputSeqCount() >= kMaxStarSize * kMillionScaleTreeMinClusters &&
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_calnout &&
+	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2)
+		ClusterSparseStars();
+	else
+		ClusterTwoPass();
 	AssertSameSeqsVec(*m_InputSeqs, m_ClusterMFAs);
 
+	const uint ClusterCount = SIZE(m_ClusterMFAs);
 	m_ClusterLabels.clear();
 	for (uint ClusterIndex = 0; ClusterIndex < ClusterCount; ++ClusterIndex)
 		{
@@ -729,55 +744,36 @@ void Super4::CalcConsensusSeqsDistMx()
 	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, Policy);
 	}
 
-static void GetSparseConsensusEdges(const MultiSequence &Seqs, const DomainLengthPolicy &Policy,
-  vector<SparseDistEdge> &Edges)
+// Both stages use the same normalized search and undirected edge ordering.
+// Each stage selects its own neighbors while the ranking is in worker scratch.
+template<class SelectNeighbors>
+static vector<SparseDistEdge> GetSparseEdges(const MultiSequence &Seqs,
+  uint CandidateLimit, SelectNeighbors Select)
 	{
 	const uint K = Seqs.GetSeqCount();
 	asserta(K >= 2 && K <= UINT_MAX/2);
-	vector<uint> Length(K), Order(K), Anchors;
+	vector<uint> Length(K);
 	USorter US;
 	US.Init();
 	for (uint i = 0; i < K; ++i)
 		{
-		Order[i] = i;
 		const Sequence &seq = *Seqs.GetSequence(i);
 		Length[i] = seq.GetLength();
 		US.AddSeq(seq.GetBytePtr(), Length[i], i);
 		}
-	std::sort(Order.begin(), Order.end(), [&](uint a, uint b)
-	  { return Length[a] == Length[b] ? a < b : Length[a] < Length[b]; });
-	const uint AnchorCount = min(32u, K);
-	for (uint a = 0; a < AnchorCount; ++a)
-		Anchors.push_back(Order[uint64(a)*(K-1)/(AnchorCount-1)]);
 
-	constexpr uint CandidateLimit = 256, NeighborLimit = 128;
 	vector<vector<uint>> Rows(K);
-	for (auto &row : Rows)
-		row.reserve(min(NeighborLimit, K-1) + AnchorCount);
 	const uint Threads = min(K, GetRequestedThreadCount()), ParentMxcsr = CaptureMxcsr();
 #pragma omp parallel num_threads(Threads)
 		{
 		SyncMxcsr(ParentMxcsr);
 		USorter::NormalizedSearchScratch Scratch(US);
-		uint SameDomain[CandidateLimit], CrossDomain[CandidateLimit];
 #pragma omp for schedule(dynamic, 1)
 		for (int i = 0; i < int(K); ++i)
 			{
 			const auto &Ranked = US.SearchSeqTopKNormalizedExcludeSelf(
 			  Seqs.GetSequence(i)->GetBytePtr(), uint(i), Length, CandidateLimit, Scratch);
-			auto &row = Rows[i];
-			if (Ranked.size() > NeighborLimit)
-				{
-				// Stable domain priority using the worker's buffers.
-				const auto Ends = std::partition_copy(Ranked.begin(), Ranked.end(), SameDomain, CrossDomain,
-				  [&](uint j) { return !Policy.IsCrossDomainPair(Length[i], Length[j]); });
-				const uint SameCount = min(NeighborLimit, uint(Ends.first - SameDomain));
-				row.assign(SameDomain, SameDomain + SameCount);
-				row.insert(row.end(), CrossDomain, CrossDomain + (NeighborLimit - SameCount));
-				}
-			else
-				row.assign(Ranked.begin(), Ranked.end());
-			for (uint a : Anchors) if (a != uint(i)) row.push_back(a);
+			Select(i, Length, Ranked, Rows[i]);
 			}
 		}
 	// Move backward edges to the earlier row, then sort and deduplicate locally.
@@ -794,21 +790,21 @@ static void GetSparseConsensusEdges(const MultiSequence &Seqs, const DomainLengt
 		row.erase(std::unique(row.begin(), row.end()), row.end());
 		count += row.size();
 		}
-	Edges.clear();
+	vector<SparseDistEdge> Edges;
 	Edges.reserve(count);
 	for (uint i = 0; i < K; ++i)
 		for (uint j : Rows[i]) Edges.push_back({i, j, 1.0f});
+	return Edges;
 	}
 
-void Super4::MakeSparseGuideTree()
+// Score both graphs with the domain policy computed on Super5's core sequences.
+// The unified build's patch matches the names at the batch call site.
+static void ScoreSparseEdges(const MultiSequence &m_ConsensusSeqs,
+  const DomainLengthPolicy &m_DomainPolicy, vector<SparseDistEdge> &Edges)
 	{
-	m_DistMx.clear();
-	vector<SparseDistEdge> Edges;
-	GetSparseConsensusEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
-	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), m_ConsensusSeqs.GetSeqCount());
 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
 #if MUSCLE_HMM_SIMD && defined(__AVX2__)
-	if (BatchHmmEnabled(m_LargeScale))
+	if (BatchHmmEnabled(m_DomainPolicy.m_LargeScale))
 		{
 		vector<BatchHmmTask> tasks;
 		tasks.reserve(Edges.size());
@@ -844,7 +840,7 @@ void Super4::MakeSparseGuideTree()
 			const uint LX = X.GetLength(), LY = Y.GetLength();
 			if (LX == 0 || LY == 0) continue;
 			AlnSpanStats Span;
-			AlnSpanStats *SpanOut = m_LargeScale ? &Span : nullptr;
+			AlnSpanStats *SpanOut = m_DomainPolicy.m_LargeScale ? &Span : nullptr;
 			float EA = CalcClusteringEA(X, Y, ClusteringGuardedHmmPolicy(LX, LY), scratch, SpanOut);
 			EA = m_DomainPolicy.RescalePairEAWithSpan(EA, LX, LY, SpanOut);
 			edge.Dist = max(0.0f, min(1.0f, 1.0f - EA));
@@ -853,6 +849,117 @@ void Super4::MakeSparseGuideTree()
 #endif
 			}
 		}
+	}
+
+void Super4::ClusterSparseStars()
+	{
+	const uint n = GetInputSeqCount();
+	ProgressLog("Sparse clustering: indexing %u centroids\n", n);
+	auto edges = GetSparseEdges(*m_InputSeqs, 64,
+	  [&](uint i, const vector<uint> &Length, const vector<uint> &Ranked, vector<uint> &row)
+		{
+		// Leave partial overlaps for the subsequent profile guide tree.
+		constexpr uint NeighborLimit = 24;
+		row.reserve(min(NeighborLimit, SIZE(Ranked)));
+		for (uint j : Ranked)
+			if (DomainLengthPolicy::AllowSubfamilyCoalesce(Length[i], Length[j]) &&
+			  !m_DomainPolicy.IsCrossDomainPair(Length[i], Length[j]))
+				{
+				row.push_back(j);
+				if (row.size() == NeighborLimit) break;
+				}
+		});
+	ProgressLog("Sparse clustering: scoring %zu candidate pairs\n", edges.size());
+	ScoreSparseEdges(*m_InputSeqs, m_DomainPolicy, edges);
+
+	// Only direct, high-EA neighbors may join a center. No transitive bridges.
+	using Neighbor = pair<float, uint>;
+	vector<vector<Neighbor>> adj(n);
+	for (const auto &e : edges)
+		if (e.Dist < 1.0f - m_MinEAPass1)
+			{
+			adj[e.Lo].emplace_back(e.Dist, e.Hi);
+			adj[e.Hi].emplace_back(e.Dist, e.Lo);
+			}
+	const uint cap = min(kMaxStarSize, m_MaxClusterSize);
+	vector<uint> order(n);
+	vector<double> support(n, 0);
+	for (uint i = 0; i < n; ++i)
+		{
+		order[i] = i;
+		auto &row = adj[i];
+		std::sort(row.begin(), row.end());
+		// Bound hub influence to the number of neighbors that can actually fit.
+		for (uint j = 0; j < min(cap-1, SIZE(row)); ++j)
+			support[i] += 1.0 - m_MinEAPass1 - row[j].first;
+		}
+	std::sort(order.begin(), order.end(), [&](uint a, uint b)
+		{ return support[a] == support[b] ? a < b : support[a] > support[b]; });
+	vector<byte> taken(n, 0);
+	m_ClusterMFAs.clear();
+	uint singletons = 0;
+	for (uint i : order)
+		{
+		if (taken[i]) continue;
+		MultiSequence *star = new MultiSequence;
+		star->AddSequence(m_InputSeqs->GetSequence(i), false);
+		taken[i] = 1;
+		for (const auto &neighbor : adj[i])
+			{
+			if (star->GetSeqCount() >= cap) break;
+			const uint j = neighbor.second;
+			if (taken[j]) continue;
+			star->AddSequence(m_InputSeqs->GetSequence(j), false);
+			taken[j] = 1;
+			}
+		if (star->GetSeqCount() == 1) ++singletons;
+		m_ClusterMFAs.push_back(star);
+		}
+	ProgressLog("Sparse clustering: %u stars (%u singletons), min EA %.2f, cap %u\n",
+	  SIZE(m_ClusterMFAs), singletons, m_MinEAPass1, cap);
+	}
+
+static vector<uint> GetGuideAnchors(const MultiSequence &Seqs)
+	{
+	const uint K = Seqs.GetSeqCount();
+	asserta(K >= 2);
+	vector<pair<uint, uint>> Order;
+	Order.reserve(K);
+	for (uint i = 0; i < K; ++i)
+		Order.emplace_back(Seqs.GetSeqLength(i), i);
+	std::sort(Order.begin(), Order.end());
+	const uint AnchorCount = min(32u, K);
+	vector<uint> Anchors(AnchorCount);
+	for (uint a = 0; a < AnchorCount; ++a)
+		Anchors[a] = Order[uint64(a)*(K-1)/(AnchorCount-1)].second;
+	return Anchors;
+	}
+
+void Super4::MakeSparseGuideTree()
+	{
+	m_DistMx.clear();
+	const uint K = m_ConsensusSeqs.GetSeqCount();
+	const auto Anchors = GetGuideAnchors(m_ConsensusSeqs);
+	constexpr uint CandidateLimit = 256, NeighborLimit = 128;
+	auto Edges = GetSparseEdges(m_ConsensusSeqs, CandidateLimit,
+	  [&](uint i, const vector<uint> &Length, const vector<uint> &Ranked, vector<uint> &row)
+		{
+		row.reserve(min(NeighborLimit, K-1) + Anchors.size());
+		if (Ranked.size() > NeighborLimit)
+			{
+			uint SameDomain[CandidateLimit], CrossDomain[CandidateLimit];
+			const auto Ends = std::partition_copy(Ranked.begin(), Ranked.end(), SameDomain, CrossDomain,
+			  [&](uint j) { return !m_DomainPolicy.IsCrossDomainPair(Length[i], Length[j]); });
+			const uint SameCount = min(NeighborLimit, uint(Ends.first - SameDomain));
+			row.assign(SameDomain, SameDomain + SameCount);
+			row.insert(row.end(), CrossDomain, CrossDomain + (NeighborLimit - SameCount));
+			}
+		else
+			row.assign(Ranked.begin(), Ranked.end());
+		for (uint a : Anchors) if (a != i) row.push_back(a);
+		});
+	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
+	ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
 	RunSparseBiasedUPGMA(m_ClusterLabels, Edges, m_GuideTree_None);
 	}
 
@@ -866,7 +973,7 @@ void Super4::CoarseAlign()
 	GetConsensusSeqs();
 	const uint ConsCount = m_ConsensusSeqs.GetSeqCount();
 	const bool UseSparseGuideTree = !optset_calnout &&
-	  ((m_MillionScale && ConsCount >= 1024) || (m_LargeScale && ConsCount >= 4096));
+	  ((m_MillionScale && ConsCount >= kMillionScaleTreeMinClusters) || (m_LargeScale && ConsCount >= 4096));
 	if (UseSparseGuideTree)
 		MakeSparseGuideTree();
 	else

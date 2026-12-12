@@ -85,14 +85,12 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	SetDupeVecs();
 
 	const uint UniqueCount = m_UniqueSeqs->GetSeqCount();
-	const uint LargeScaleMinSeqs = optset_largescale_min_seqs ? opt(largescale_min_seqs) : 25000u;
-	const bool LargeScaleMode = UniqueCount >= LargeScaleMinSeqs;
-	const uint MillionScaleMinSeqs = optset_millionscale_min_seqs ? opt(millionscale_min_seqs) : 100000u;
-	const bool MillionScaleMode = LargeScaleMode && UniqueCount >= MillionScaleMinSeqs;
-	m_S4.m_LargeScale = LargeScaleMode;
-	m_S4.m_MillionScale = MillionScaleMode;
-	m_U.m_MillionScale = MillionScaleMode;
-	if (LargeScaleMode)
+	const uint MillionScaleMinSeqs = optd(millionscale_min_seqs, DEFAULT_MILLION_SCALE_MIN_SEQS);
+	m_S4.m_UniqueSeqCount = UniqueCount;
+	m_S4.m_LargeScale = UniqueCount >= optd(largescale_min_seqs, 25000u);
+	m_S4.m_MillionScale = m_S4.m_LargeScale && UniqueCount >= MillionScaleMinSeqs;
+	m_U.m_MillionScale = m_S4.m_MillionScale;
+	if (m_S4.m_LargeScale)
 		ClusterLargeScale();
 	else
 		{

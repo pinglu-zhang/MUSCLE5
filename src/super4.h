@@ -9,6 +9,7 @@
 
 static const float DEFAULT_MIN_EA_SUPER4_PASS1 = 0.7f;
 static const float DEFAULT_MIN_EA_SUPER4_PASS2 = 0.9f;
+static const uint DEFAULT_MILLION_SCALE_MIN_SEQS = 100000;
 
 class Super4
 	{
@@ -20,6 +21,7 @@ public:
 	bool m_SuperfamMode = false;
 	bool m_LargeScale = false;
 	bool m_MillionScale = false;
+	uint m_UniqueSeqCount = 0; // Super5 input after dereplication, before UClust
 	DomainLengthPolicy m_DomainPolicy;
 
 	MultiSequence *m_InputSeqs = 0;
@@ -74,4 +76,8 @@ public:
 	void MakeGuideTree();
 	void MakeSparseGuideTree();
 	void DeleteClusterMSAs();
+
+private:
+	void ClusterTwoPass();
+	void ClusterSparseStars();
 	};
