@@ -134,7 +134,11 @@ static float AlignPost(MPCFlat &M, const MultiSequence &MSA1, const MultiSequenc
 	const size_t cells = size_t(GetPostSize(ColCount1,ColCount2));
 	float *DPRows = AlnBuffer(M.m_AlnDPRows,size_t(ColCount2)+1);
 	char *TB = AlnBuffer(M.m_AlnTB,size_t(GetTBSize(ColCount1,ColCount2)));
-	if (!UseRowPosts && !OldPath && cells > 256u*256u)
+	// For many sequence pairs, a contiguous posterior avoids repeated
+	// sparse scans and bucket writes. Bound its extra storage at 4 MiB.
+	const uint64 Pairs = uint64(MSA1.GetSeqCount())*MSA2.GetSeqCount();
+	const size_t DenseLimit = Pairs >= 32 ? 1024u*1024u : 256u*256u;
+	if (!UseRowPosts && !OldPath && cells > DenseLimit)
 		{
 		if (std::all_of(M.m_Weights.begin(),M.m_Weights.end(),[](float w) { return w == 1.0f; }))
 			return AlignPostRows(M,MSA1,MSA2,M.m_AlnBuckets,DPRows,TB,Path);

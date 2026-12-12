@@ -26,6 +26,7 @@ float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
 	const uint SeqCount1 = MSA1.GetSeqCount();
 	const uint SeqCount2 = MSA2.GetSeqCount();
 	const uint PairCount = SIZE(SeqIndexes1);
+	const bool SoftenMatches = UseSmallProteinModel();
 	asserta(SIZE(SeqIndexes2) == PairCount);
 	asserta(SparsePosts.empty());
 
@@ -101,6 +102,17 @@ float PProg::GetPostPairsAlignedFlat(const string &aProgressStr,
 				}
 			SparsePost->m_Offsets[SparsePost->m_LX] = out;
 			SparsePost->m_VecSize = out;
+			}
+		// Profile pairs do not get the intra-cluster consistency passes.
+		// Use p^(3/4) for decoding, leaving the pair's original EA intact.
+		if (SoftenMatches && SparsePost->m_Offsets)
+			{
+			const uint Entries = SparsePost->m_Offsets[SparsePost->m_LX];
+			for (uint k = 0; k < Entries; ++k)
+				{
+				const float p = SparsePost->GetProb_Offset(k);
+				SparsePost->SetProb_Offset(k, sqrtf(p*sqrtf(p)));
+				}
 			}
 		SparsePosts[PairIndex] = SparsePost;
 		}

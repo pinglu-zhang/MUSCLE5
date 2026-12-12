@@ -42,6 +42,10 @@ void EACluster::Clear()
 
 namespace
 {
+// The search can stop after a high-scoring trial. Keep the logical rank
+// partitions independent of the OpenMP team, including cached prefixes.
+constexpr uint kCentroidSearchWidth = 8;
+
 void FilterEACentroids(const EACluster &EC, uint L, float MinEA, vector<uint> &TopSeqIndexes)
 	{
 	if ((EC.m_DomainPolicy.IsActive() || EC.m_LargeScale) &&
@@ -153,7 +157,8 @@ class EAClusterQueryBatch
 		// The batch already supplies query-level parallelism. Bound speculative
 		// work per prefix even when a large server requests hundreds of threads.
 		const bool batchHmm = BatchHmmEnabled(EC.m_LargeScale);
-		const uint trialLimit = batchHmm ? 8u : (EC.m_LargeScale ? min(8u, ThreadCount) : ThreadCount);
+		const uint trialLimit = batchHmm || !EC.m_LargeScale ?
+		  kCentroidSearchWidth : min(kCentroidSearchWidth, ThreadCount);
 		vector<Task> Tasks;
 		for (uint i = SeqIndex; i < End; ++i)
 			{
@@ -161,7 +166,7 @@ class EAClusterQueryBatch
 			if (!EC.m_LargeScale)
 				{
 				RankEACentroids(EC,i,MinEA,Q.Ranked);
-				if (Q.Ranked.size() > ThreadCount) continue;
+				if (Q.Ranked.size() > kCentroidSearchWidth) continue;
 				}
 			const uint trials = min(SIZE(Q.Ranked), trialLimit);
 			for (uint rank = 0; rank < trials; ++rank)
@@ -333,8 +338,8 @@ uint EACluster::BestRankedCentroid(uint SeqIndex, float MinEA, float &BestEA,
 	if (TopCount == 0)
 		return UINT_MAX;
 
-	const uint ThreadCount = GetRequestedThreadCount();
-	const uint Workers = min(ThreadCount, TopCount);
+	const uint Workers = min(kCentroidSearchWidth, TopCount);
+	const uint ThreadCount = min(GetRequestedThreadCount(), Workers);
 	const string &Label = m_InputSeqs->GetLabelStr(SeqIndex);
 	BestEA = 0;
 	uint BestCentroidIndex = UINT_MAX;

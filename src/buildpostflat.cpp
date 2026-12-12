@@ -114,8 +114,10 @@ bool MPCFlat::PrepareRefinementPosts()
 	// Amortize the transpose over repeated, large profile comparisons.
 	// Consistency has finished, so its inactive value arrays can be reused.
 	if (m_RefineIterCount < 8 || m_ConsistencyIterCount == 0 ||
-	  (m_AllowFastConvergence ? GetSeqCount() < 8 : (GetSeqCount() < 32 || GetRequestedThreadCount() < 2)))
+	  GetSeqCount() < (m_AllowFastConvergence ? 8u : 32u))
 		return false;
+	// Refine() also uses this decision for early stopping. Keep eligibility
+	// independent of the OpenMP team size.
 	for (float Weight : m_Weights)
 		if (Weight != 1.0f)
 			return false;
@@ -160,15 +162,17 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 	for (uint j = 0; j < N2; ++j)
 		{
 		const Sequence *s = MSA2.GetSequence(j);
-		s->GetPosToCol(Map2[j]);
 		Id2[j] = GetMyInputSeqIndex(s->m_Label);
+		Map2[j].reserve(GetSeqLength(Id2[j]));
+		s->GetPosToCol(Map2[j]);
 		}
 	vector<const MySparseMx *> Matrices(size_t(N1)*N2);
 	for (uint i = 0; i < N1; ++i)
 		{
 		const Sequence *s = MSA1.GetSequence(i);
-		s->GetPosToCol(Map1[i]);
 		const uint Id1 = GetMyInputSeqIndex(s->m_Label);
+		Map1[i].reserve(GetSeqLength(Id1));
+		s->GetPosToCol(Map1[i]);
 		for (uint j = 0; j < N2; ++j)
 			{
 			const uint Other = Id2[j];
@@ -215,6 +219,8 @@ void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence
 			const auto First = std::lower_bound(Columns.begin(), Columns.end(), Lo);
 			const uint Begin = uint(First-Columns.begin());
 			const uint End = uint(std::lower_bound(First, Columns.end(), Hi)-Columns.begin());
+			if (Begin == End)
+				continue;
 			for (uint j = 0; j < N2; ++j)
 				{
 				const MySparseMx &Mx = *Matrices[size_t(i)*N2+j];

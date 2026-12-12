@@ -339,7 +339,7 @@ void MPCFlat::Run_Super4(MultiSequence *ConsensusSeqs)
 	}
 
 // Use the original input size so shards of a large run keep their budget.
-static bool UseSmallProteinModel()
+bool UseSmallProteinModel()
 	{
 	return (optset_align || optset_super5) && GetGlobalMSSeqCount() <= DEFAULT_MAX_COARSE_SEQS &&
 	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_hmmin && !optset_consiters;
@@ -376,8 +376,9 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBi
 		return;
 		}
 	unordered_map<string, vector<string> > RepSeqLabelToDupeLabels;
-	m_D.GetRepLabelToDupeLabels(RepSeqLabelToDupeLabels);
-	const uint DupeCount = SIZE(RepSeqLabelToDupeLabels);
+	const uint DupeCount = OriginalInputSeqs->GetSeqCount() - SeqCount;
+	if (DupeCount > 0 && !opt_input_order)
+		m_D.GetRepLabelToDupeLabels(RepSeqLabelToDupeLabels);
 
 	const uint PairCount = (SeqCount*(SeqCount-1))/2;
 	AllocPairCount(PairCount);
@@ -388,17 +389,8 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBi
 	CalcPosteriors();
 	CalcGuideTree();
 
-	m_CW.Run(*m_MyInputSeqs, m_GuideTree, m_Weights);
-	asserta(SIZE(m_Weights) == SeqCount);
-	double Sum = 0;
-	for (uint i = 0; i < SeqCount; ++i)
-		{
-		float w = m_Weights[i]*SeqCount;
-		m_Weights[i] = w;
-		Sum += w;
-		m_Weights[i] = 1.0f;//@@@@@@@@@ TODO
-		}
-	asserta(feq(Sum, SeqCount));
+	// Flat posterior scoring uses uniform sequence weights.
+	m_Weights.assign(SeqCount, 1.0f);
 
 	Consistency();
 
@@ -406,13 +398,17 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBi
 	// last consistency pass. A square root gives moderate matches more
 	// weight relative to near-certain ones without adding sparse entries.
 	if (UseSmallProteinModel())
-		for (uint p = 0; p < PairCount; ++p)
+		{
+		const uint Threads = omp_in_parallel() ? 1u : GetRequestedThreadCount();
+#pragma omp parallel for num_threads(Threads) if(Threads > 1 && PairCount >= 256) schedule(static)
+		for (int64_t p = 0; p < PairCount; ++p)
 			{
-			MySparseMx &Mx = GetSparsePost(p);
+			MySparseMx &Mx = GetSparsePost(uint(p));
 			const uint Entries = Mx.m_Offsets[Mx.m_LX];
 			for (uint k = 0; k < Entries; ++k)
 				Mx.SetProb_Offset(k, sqrtf(Mx.GetProb_Offset(k)));
 			}
+		}
 	CalcJoinOrder();
 	ProgressiveAlign();
 	Refine();
@@ -510,6 +506,27 @@ void MPCFlat::InsertDupes(
 	{
 	MultiSequence *UpdatedMSA = new MultiSequence;
 	const uint SeqCount = m_MSA->GetSeqCount();
+	if (opt_input_order)
+		{
+		// Representatives are already in first-occurrence order. Expand a
+		// duplicate at its original position, using the earlier aligned row.
+		uint NextRep = 0;
+		for (uint i = 0; i < SIZE(m_D.m_SeqIndexToRepSeqIndex); ++i)
+			{
+			const uint Rep = m_D.m_SeqIndexToRepSeqIndex[i];
+			asserta(Rep <= i);
+			const Sequence *Src = Rep == i ? m_MSA->GetSequence(NextRep++) :
+			  UpdatedMSA->GetSequence(Rep);
+			Sequence *Row = Src->Clone();
+			if (Rep != i)
+				Row->OverwriteLabel(m_D.m_InputSeqs->GetLabelStr(i));
+			UpdatedMSA->AddSequence(Row, true);
+			}
+		asserta(NextRep == SeqCount);
+		delete m_MSA;
+		m_MSA = UpdatedMSA;
+		return;
+		}
 	for (uint SeqIndex = 0; SeqIndex < SeqCount; ++SeqIndex)
 		{
 		const Sequence *OldSeq = m_MSA->GetSequence(SeqIndex);

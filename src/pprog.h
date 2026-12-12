@@ -7,6 +7,7 @@ class ClusteringHmmScratch;
 
 static const uint DEFAULT_TARGET_PAIR_COUNT = 2000;
 static const uint DEFAULT_MAX_COARSE_SEQS = 500;
+bool UseSmallProteinModel();
 
 class PProg
 	{
