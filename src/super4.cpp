@@ -750,26 +750,33 @@ static void GetSparseConsensusEdges(const MultiSequence &Seqs, const DomainLengt
 	for (uint a = 0; a < AnchorCount; ++a)
 		Anchors.push_back(Order[uint64(a)*(K-1)/(AnchorCount-1)]);
 
+	constexpr uint CandidateLimit = 256, NeighborLimit = 128;
 	vector<vector<uint>> Rows(K);
+	for (auto &row : Rows)
+		row.reserve(min(NeighborLimit, K-1) + AnchorCount);
 	const uint Threads = min(K, GetRequestedThreadCount()), ParentMxcsr = CaptureMxcsr();
 #pragma omp parallel num_threads(Threads)
 		{
 		SyncMxcsr(ParentMxcsr);
-		vector<uint> Ranked, Counts;
+		USorter::NormalizedSearchScratch Scratch(US);
+		uint SameDomain[CandidateLimit], CrossDomain[CandidateLimit];
 #pragma omp for schedule(dynamic, 1)
 		for (int i = 0; i < int(K); ++i)
 			{
-			US.SearchSeq(Seqs.GetSequence(i)->GetBytePtr(), Length[i], Ranked, Counts, 256);
-			Ranked.erase(std::remove(Ranked.begin(), Ranked.end(), uint(i)), Ranked.end());
-			if (Ranked.size() > 128)
-				{
-				std::stable_partition(Ranked.begin(), Ranked.end(),
-				  [&](uint j) { return !Policy.IsCrossDomainPair(Length[i], Length[j]); });
-				Ranked.resize(128);
-				}
+			const auto &Ranked = US.SearchSeqTopKNormalizedExcludeSelf(
+			  Seqs.GetSequence(i)->GetBytePtr(), uint(i), Length, CandidateLimit, Scratch);
 			auto &row = Rows[i];
-			row.reserve(Ranked.size() + Anchors.size());
-			row.assign(Ranked.begin(), Ranked.end());
+			if (Ranked.size() > NeighborLimit)
+				{
+				// Stable domain priority using the worker's buffers.
+				const auto Ends = std::partition_copy(Ranked.begin(), Ranked.end(), SameDomain, CrossDomain,
+				  [&](uint j) { return !Policy.IsCrossDomainPair(Length[i], Length[j]); });
+				const uint SameCount = min(NeighborLimit, uint(Ends.first - SameDomain));
+				row.assign(SameDomain, SameDomain + SameCount);
+				row.insert(row.end(), CrossDomain, CrossDomain + (NeighborLimit - SameCount));
+				}
+			else
+				row.assign(Ranked.begin(), Ranked.end());
 			for (uint a : Anchors) if (a != uint(i)) row.push_back(a);
 			}
 		}
@@ -857,7 +864,10 @@ void Super4::CoarseAlign()
 	if (SIZE(m_ClusterMSAs) <= 1)
 		return;
 	GetConsensusSeqs();
-	if (m_MillionScale && !optset_calnout && m_ConsensusSeqs.GetSeqCount() >= 1024)
+	const uint ConsCount = m_ConsensusSeqs.GetSeqCount();
+	const bool UseSparseGuideTree = !optset_calnout &&
+	  ((m_MillionScale && ConsCount >= 1024) || (m_LargeScale && ConsCount >= 4096));
+	if (UseSparseGuideTree)
 		MakeSparseGuideTree();
 	else
 		{

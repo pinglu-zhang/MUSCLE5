@@ -1,6 +1,7 @@
 #include "muscle.h"
 #include "usorter.h"
 #include "sort.h"
+#include <cmath>
 
 void USorter::Init()
 	{
@@ -307,6 +308,77 @@ void USorter::AppendRankedHits(const vector<uint> &U, const uint *Order, uint Co
 		TopSeqIndexes.push_back(SeqIndex);
 		if (TopWordCounts) TopWordCounts->push_back(WordCount);
 		}
+	}
+
+USorter::NormalizedSearchScratch::NormalizedSearchScratch(const USorter &US)
+  : Targets(US.m_IndexSeqIndexes.size()), QueryCounts(US.m_DictSize, 0)
+	{
+	Order.reserve(Targets.size());
+	QueryWords.reserve(US.m_DictSize);
+	}
+
+const vector<uint> &USorter::SearchSeqTopKNormalizedExcludeSelf(const byte *Seq, uint SelfSeqIndex,
+  const vector<uint> &SeqLengths, uint Limit, NormalizedSearchScratch &Scratch) const
+	{
+	auto &Order = Scratch.Order;
+	Order.clear();
+	asserta(SelfSeqIndex < SeqLengths.size());
+	const uint L = SeqLengths[SelfSeqIndex];
+	if (!Limit || L < m_WordLength || m_IndexSeqIndexes.empty()) return Order;
+	asserta(Scratch.Targets.size() == m_IndexSeqIndexes.size() && Scratch.QueryCounts.size() == m_DictSize);
+	if (++Scratch.Epoch == 0)
+		{
+		for (auto &t : Scratch.Targets) t.Stamp = 0;
+		Scratch.Epoch = 1;
+		}
+
+	// A word contributes query occurrences times target occurrences. Scan its
+	// posting list once, even when it appears many times in the query.
+	Scratch.QueryWords.clear();
+	const uint WordCount = L - m_WordLength + 1;
+	for (uint i = 0; i < WordCount; ++i)
+		{
+		const uint w = CharsToWord(Seq + i);
+		if (w < m_DictSize && Scratch.QueryCounts[w]++ == 0)
+			Scratch.QueryWords.push_back(w);
+		}
+	for (uint w : Scratch.QueryWords)
+		{
+		const uint Occurrences = Scratch.QueryCounts[w];
+		Scratch.QueryCounts[w] = 0;
+		for (uint idx : m_Rows[w])
+			{
+			const uint SeqIndex = m_IndexSeqIndexes[idx];
+			assert(SeqIndex < SeqLengths.size());
+			if (SeqIndex == SelfSeqIndex || SeqLengths[SeqIndex] == 0) continue;
+			auto &t = Scratch.Targets[idx];
+			if (t.Stamp != Scratch.Epoch)
+				{
+				t.Stamp = Scratch.Epoch;
+				t.WordCount = 0;
+				Order.push_back(idx);
+				}
+			t.WordCount += Occurrences;
+			}
+		}
+
+	for (uint idx : Order)
+		{
+		auto &t = Scratch.Targets[idx];
+		const uint TargetLength = SeqLengths[m_IndexSeqIndexes[idx]];
+		t.Score = float(t.WordCount) / std::sqrt(float(L) * float(TargetLength));
+		}
+	const uint Count = min(Limit, SIZE(Order));
+	std::partial_sort(Order.begin(), Order.begin() + Count, Order.end(), [&](uint a, uint b)
+		{
+		const auto &x = Scratch.Targets[a], &y = Scratch.Targets[b];
+		if (x.Score != y.Score) return x.Score > y.Score;
+		if (x.WordCount != y.WordCount) return x.WordCount > y.WordCount;
+		return m_IndexSeqIndexes[a] < m_IndexSeqIndexes[b];
+		});
+	Order.resize(Count);
+	for (uint &idx : Order) idx = m_IndexSeqIndexes[idx];
+	return Order;
 	}
 
 void cmd_usorter()

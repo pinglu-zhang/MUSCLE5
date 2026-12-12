@@ -25,4 +25,18 @@ public:
 	  vector<uint> &TopSeqIndexes, vector<uint> &TopWordCounts);
 	void SearchSeq(const byte *Seq, uint L,
 	  vector<uint> &TopSeqIndexes, vector<uint> &TopWordCounts,uint Limit);
+
+	struct NormalizedSearchScratch
+		{
+		struct Target { uint64 WordCount; float Score; uint32_t Stamp = 0; };
+		vector<Target> Targets;
+		vector<uint> Order, QueryCounts, QueryWords;
+		uint32_t Epoch = 0;
+		explicit NormalizedSearchScratch(const USorter &US);
+		};
+
+	// SeqLengths uses the original sequence IDs. Results live in the worker's
+	// scratch until its next query against the completed index.
+	const vector<uint> &SearchSeqTopKNormalizedExcludeSelf(const byte *Seq, uint SelfSeqIndex,
+	  const vector<uint> &SeqLengths, uint Limit, NormalizedSearchScratch &Scratch) const;
 	};
