@@ -190,6 +190,179 @@ const MultiSequence &PProg::GetFinalMSA() const
 	return *MSA;
 	}
 
+// Estimate a second guide from shared alignment columns, where the two
+// profiles can now be compared in the same coordinate system. Restrict
+// the quadratic table to the ordinary (non-large) protein path.
+static bool BuildRefinementTree(const MultiSequence &MSA, vector<uint> &Left,
+  vector<uint> &Right, vector<uint> &Count)
+	{
+	const uint N = MSA.GetSeqCount(), W = MSA.GetColCount();
+	vector<uint> Occupancy(W);
+	uint64 Residues = 0;
+	for (const Sequence *S : MSA.m_Seqs)
+		for (uint j = 0; j < W; ++j)
+			if (!isgap(S->GetChar(j)))
+				++Occupancy[j];
+	vector<uint> Core;
+	for (uint j = 0; j < W; ++j)
+		{
+		Residues += Occupancy[j];
+		if (uint64(Occupancy[j])*3 >= N)
+			Core.push_back(j);
+		}
+	// Don't rebuild the guide from a few common columns in a mixture of
+	// unrelated groups. The core must span at least a third of a typical row.
+	const uint D = SIZE(Core);
+	if (!D || uint64(D)*3*N < Residues)
+		return false;
+
+	const uint Threads = GetRequestedThreadCount();
+		{
+		vector<byte> X(size_t(N)*D), Y(X.size());
+		vector<uint> Length(N);
+		for (uint i = 0; i < N; ++i)
+			{
+			const Sequence &S = *MSA.GetSequence(i);
+			for (uint j = 0; j < D; ++j)
+				{
+				const uint a = CharToLetter(S.GetChar(Core[j]));
+				const size_t k = size_t(i)*D+j;
+				X[k] = byte(min(a, 20u));
+				Y[k] = a < 20 ? byte(a) : byte(21);
+				Length[i] += a < 20;
+				}
+			}
+
+		// Dice similarity of aligned letters. Different sentinels ensure that
+		// gaps and unknowns in both rows never count as agreement.
+		vector<float> Sim(size_t(N)*N);
+#pragma omp parallel for num_threads(Threads) schedule(dynamic, 8)
+		for (int i = 0; i < (int) N; ++i)
+			for (uint j = 0; j < uint(i); ++j)
+				{
+				const byte *A = X.data()+size_t(i)*D, *B = Y.data()+size_t(j)*D;
+				uint Matches = 0;
+#pragma omp simd reduction(+:Matches)
+				for (int64_t k = 0; k < int64_t(D); ++k)
+					Matches += A[k] == B[k];
+				const float S = 2.0f*Matches/max(1u, Length[i]+Length[j]);
+				Sim[size_t(i)*N+j] = Sim[size_t(j)*N+i] = S;
+				}
+
+		// Average linkage via reciprocal nearest neighbors. Prefer the previous
+		// element on ties so that a chain cannot cycle on equal similarities.
+		vector<uint> Slot(N), Chain;
+		for (uint i = 0; i < N; ++i) Slot[i] = i;
+		for (uint Node = N; Node < 2*N-1; )
+			{
+			if (Chain.empty())
+				{
+				uint First = 0;
+				while (Slot[First] == UINT_MAX) ++First;
+				Chain.push_back(First);
+				}
+			const uint i = Chain.back();
+			const uint Prev = Chain.size() > 1 ? Chain[Chain.size()-2] : UINT_MAX;
+			uint j = Prev;
+			const float *Scores = Sim.data()+size_t(i)*N;
+			for (uint k = 0; k < N; ++k)
+				if (k != i && Slot[k] != UINT_MAX && (j == UINT_MAX || Scores[k] > Scores[j]))
+					j = k;
+			if (j != Prev)
+				{
+				Chain.push_back(j);
+				continue;
+				}
+			Chain.resize(Chain.size()-2);
+			Left[Node] = Slot[i];
+			Right[Node] = Slot[j];
+			const uint A = Count[Slot[i]], B = Count[Slot[j]];
+			Count[Node] = A+B;
+			for (uint k = 0; k < N; ++k)
+				if (k != i && k != j && Slot[k] != UINT_MAX)
+					{
+					const float S = (Sim[size_t(i)*N+k]*A + Sim[size_t(j)*N+k]*B)/(A+B);
+					Sim[size_t(i)*N+k] = Sim[size_t(k)*N+i] = S;
+					}
+			Slot[i] = Node++;
+			Slot[j] = UINT_MAX;
+			}
+		}
+
+	ProgressLog("Refinement guide from %u shared columns\n", D);
+	return true;
+	}
+
+void PProg::RefineProteinGroups(MultiSequence &MSA)
+	{
+	const uint N = MSA.GetSeqCount(), W = MSA.GetColCount();
+	vector<uint> Left(2*N-1, UINT_MAX), Right(2*N-1, UINT_MAX), Count(2*N-1, 1);
+	if (!BuildRefinementTree(MSA, Left, Right, Count))
+		return;
+
+	// Keep complete subtrees intact. Remove columns empty in each group,
+	// then run the ordinary posterior alignment on the contracted tree.
+	constexpr uint GroupSize = 24;
+	vector<uint> Index(2*N-1, UINT_MAX), I, J;
+	PProg PP;
+	auto &Groups = PP.m_RefinementGroups;
+	vector<const MultiSequence *> Input;
+	vector<string> Labels;
+	vector<byte> Active(W);
+	for (uint Node = N; Node < 2*N-1; ++Node)
+		if (Count[Node] > GroupSize)
+			for (uint Child : {Left[Node], Right[Node]})
+				{
+				if (Count[Child] > GroupSize) continue;
+				Index[Child] = SIZE(Input);
+				vector<uint> Stack(1, Child), Rows;
+				while (!Stack.empty())
+					{
+					const uint k = Stack.back();
+					Stack.pop_back();
+					if (k < N) Rows.push_back(k);
+					else
+						{
+						Stack.push_back(Right[k]);
+						Stack.push_back(Left[k]);
+						}
+					}
+				std::fill(Active.begin(), Active.end(), 0);
+				for (uint i : Rows)
+					{
+					const char *s = MSA.GetCharPtr(i);
+					for (uint j = 0; j < W; ++j) Active[j] |= !isgap(s[j]);
+					}
+				Groups.emplace_back(new MultiSequence);
+				for (uint i : Rows)
+					{
+					const Sequence &S = *MSA.GetSequence(i);
+					Sequence *Copy = NewSequence();
+					Copy->m_Label = S.m_Label;
+					Copy->m_GSI = S.m_GSI;
+					for (uint j = 0; j < W; ++j)
+						if (Active[j]) Copy->AppendChar(S.GetChar(j));
+					Groups.back()->AddSequence(Copy, true);
+					}
+				Input.push_back(Groups.back().get());
+				Labels.push_back(std::to_string(Child));
+				}
+	for (uint Node = N; Node < 2*N-1; ++Node)
+		if (Count[Node] > GroupSize)
+			{
+			Index[Node] = SIZE(Input)+SIZE(I);
+			I.push_back(Index[Left[Node]]);
+			J.push_back(Index[Right[Node]]);
+			}
+	ProgressLog("Refining %u protein groups\n", SIZE(Input));
+	PP.SetMSAs(Input, Labels);
+	// Preserve exhaustive comparisons for two full groups. Limit
+	// repeated sampling higher up the contracted guide.
+	PP.m_TargetPairCount = GroupSize*32;
+	PP.Run2(I, J);
+	PP.TakeFinalMSA(MSA);
+	}
+
 void PProg::TakeFinalMSA(MultiSequence &Dest)
 	{
 	// A non-leaf root is owned by the join. Transfer its rows before the next
@@ -201,6 +374,8 @@ void PProg::TakeFinalMSA(MultiSequence &Dest)
 	Dest.m_Owners.swap(Root->m_Owners);
 	m_MSAs.back() = &Dest;
 	delete Root;
+	if (!m_LargeScale && !m_GuideNeighbors.empty())
+		RefineProteinGroups(Dest);
 	}
 
 void PProg::SetMSAs(const vector<const MultiSequence *> &MSAs,

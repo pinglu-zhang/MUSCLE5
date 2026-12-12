@@ -21,7 +21,7 @@ constexpr float kCoalesceMinEA = 0.55f;
 constexpr uint kCoalesceMaxPairTrials = 24;
 constexpr uint kCoalesceRequireKmerHitMinClusters = 32;
 constexpr uint kMaxStarSize = 16;
-constexpr uint kMillionScaleTreeMinClusters = 1024;
+constexpr uint kSparseTreeMinClusters = 1024;
 
 enum class BucketSplitMode { Interleaved, BalancedContiguous, FixedChunks };
 
@@ -484,7 +484,7 @@ bool Super4::UseSparseStars() const
 	// Keep small inputs unchanged even with a lowered scale threshold. The
 	// star size bound guarantees enough leaves for the sparse guide tree.
 	return m_MillionScale && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
-	  GetInputSeqCount() >= kMaxStarSize * kMillionScaleTreeMinClusters &&
+	  GetInputSeqCount() >= kMaxStarSize * kSparseTreeMinClusters &&
 	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_calnout &&
 	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
 	}
@@ -1169,7 +1169,7 @@ void Super4::MakeSparseGuideTree()
 	m_DistMx.clear();
 	const uint K = m_ConsensusSeqs.GetSeqCount();
 	vector<SparseDistEdge> Edges;
-	if (UseSparseStars())
+	if (!m_LargeScale || UseSparseStars())
 		{
 		ScoreProteinGuideEdges(m_ConsensusSeqs, Edges);
 		auto &neighbors = m_PP.m_GuideNeighbors;
@@ -1200,8 +1200,15 @@ void Super4::CoarseAlign()
 		return;
 	GetConsensusSeqs();
 	const uint ConsCount = m_ConsensusSeqs.GetSeqCount();
+	// High-diversity protein inputs can have almost one consensus per row.
+	// Use local substitution evidence for the guide, while keeping the
+	// original clusters for the first pass. Refine after the first merge.
+	const bool ProteinGuide = optset_super5 && !m_LargeScale && !optset_largescale_min_seqs &&
+	  !optset_savedir && g_Alpha == ALPHA_Amino &&
+	  !Mega::m_Loaded && !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
 	const bool UseSparseGuideTree = !optset_calnout &&
-	  ((m_MillionScale && ConsCount >= kMillionScaleTreeMinClusters) || (m_LargeScale && ConsCount >= 4096));
+	  (((m_MillionScale || ProteinGuide) && ConsCount >= kSparseTreeMinClusters) ||
+	   (m_LargeScale && ConsCount >= 4096));
 	if (UseSparseGuideTree)
 		MakeSparseGuideTree();
 	else

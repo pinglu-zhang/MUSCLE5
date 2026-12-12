@@ -40,6 +40,27 @@ public:
 		{ return Maps[Slots.empty() ? Indexes[p] : Slots[p]]; }
 	};
 
+// A zero posterior ties two independent gaps in the maximum-accuracy DP.
+// Preserve the scored traceback, but do not assert homology for these
+// ties when recombining the projected subalignments.
+template<class HasSupport>
+void SplitUnsupported(string &Path, HasSupport Supported)
+	{
+	string Result;
+	Result.reserve(Path.size());
+	uint x = 0, y = 0;
+	for (char Op : Path)
+		{
+		if (Op == 'B' && !Supported(x, y))
+			Result += "XY";
+		else
+			Result += Op;
+		x += Op != 'Y';
+		y += Op != 'X';
+		}
+	Path.swap(Result);
+	}
+
 class CompressedTraceback
 	{
 	struct Run { uint EndCol; char Op; };
@@ -101,7 +122,7 @@ public:
 
 // Bucket posterior terms by output row. Appending in sampled-pair order
 // preserves the sequence of rounded additions at every alignment column.
-static void AlignSparseRows(const MultiSequence &MSA1, const MultiSequence &MSA2,
+void PProg::AlignSparseRows(const MultiSequence &MSA1, const MultiSequence &MSA2,
   const vector<uint> &Indexes1, const vector<uint> &Indexes2,
   vector<MySparseMx *> &SparseMxs, string &Path)
 	{
@@ -163,6 +184,14 @@ static void AlignSparseRows(const MultiSequence &MSA1, const MultiSequence &MSA2
 		TraceBackFlat(TB,NX,NY,Path);
 		myfree(TB);
 		}
+	if (!m_RefinementGroups.empty())
+		SplitUnsupported(Path, [&](uint x, uint y)
+			{
+			for (size_t k = Offsets[x]; k < Offsets[x+1]; ++k)
+				if (Entries[k].Column == y && Entries[k].Prob > 0)
+					return true;
+			return false;
+			});
 	}
 
 float PProg::AlignMSAsFlat(const string &ProgressStr,
@@ -208,6 +237,9 @@ float PProg::AlignMSAsFlat(const string &ProgressStr,
 	char *TB = AllocTB(ColCount1, ColCount2);
 
 	CalcAlnFlat(Post, ColCount1, ColCount2, DPRows, TB, Path);
+
+	if (!m_RefinementGroups.empty())
+		SplitUnsupported(Path, [&](uint x, uint y) { return Post[size_t(x)*ColCount2+y] > 0; });
 
 	myfree(Post);
 	myfree(DPRows);

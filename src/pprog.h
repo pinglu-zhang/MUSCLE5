@@ -16,6 +16,13 @@ class PProg
 	  const vector<uint> &Counts, vector<SampledPairs> &Pairs) const;
 	std::unique_ptr<ClusteringHmmScratch[]> m_WorkerScratch;
 	void PrepareWorkerScratch();
+	// The second pass owns its projected subalignments. The first pass
+	// borrows its inputs from Super4.
+	vector<std::unique_ptr<MultiSequence>> m_RefinementGroups;
+	static void RefineProteinGroups(MultiSequence &MSA);
+	void AlignSparseRows(const MultiSequence &MSA1, const MultiSequence &MSA2,
+	  const vector<uint> &Indexes1, const vector<uint> &Indexes2,
+	  vector<MySparseMx *> &SparseMxs, string &Path);
 	void RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Indexes2, uint Threads);
 	void Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs);
 	float AlignMSAsFlat(const string &ProgressStr, const MultiSequence &MSA1,
