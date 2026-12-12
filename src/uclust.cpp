@@ -835,6 +835,8 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 		Parent[q] = root;
 		}
 
+	// The core index is for fragment lookup. Keep long representatives in
+	// the guide tree: a good match to a short domain cannot place their flanks.
 	m_US.m_IndexSeqIndexes.clear();
 	m_US.Init();
 	uint indexedCore = 0;
@@ -849,75 +851,6 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 		m_US.m_IndexSeqIndexes.clear();
 		m_US.Init();
 		for (uint root : m_CentroidSeqIndexes) AddSeqToIndex(root);
-		}
-	else if (!optset_super5_minea1 && polyRootsCount() > 1536)
-		{
-		vector<uint> PolyCands;
-		for (uint root : m_CentroidSeqIndexes)
-			if (LengthBand(InputSeqs.GetSeqLength(root), m_DomainPolicy) >= 2 && BandRank[root] >= 256)
-				PolyCands.push_back(root);
-		const int NP = int(PolyCands.size());
-		const uint Team = min(Threads, uint(max(1, NP)));
-#pragma omp parallel num_threads(Team) if(Team > 1)
-			{
-			SyncMxcsr(ParentMxcsr);
-			vector<uint> Ranked, Counts;
-#if MUSCLE_HMM_SIMD
-			ClusteringHmmScratch Work;
-#endif
-#pragma omp for schedule(dynamic, 1)
-			for (int i = 0; i < NP; ++i)
-				{
-				const uint q = PolyCands[i];
-				const Sequence &X = *InputSeqs.GetSequence(q);
-				m_US.SearchSeq(X.GetBytePtr(), X.GetLength(), Ranked, Counts, 8);
-				string Path;
-				for (uint target : Ranked)
-					{
-					const Sequence &Y = *InputSeqs.GetSequence(target);
-					float ea = 0.0f;
-#if MUSCLE_HMM_SIMD
-					if (!Mega::m_Loaded)
-						{
-						const bool guarded = min(X.GetLength(), Y.GetLength()) > 400 &&
-						  ClusteringGuardedHmmPolicy(X.GetLength(), Y.GetLength());
-						ea = Work.Score(X, Y, guarded, 0.65f, &Path, nullptr, true);
-						Work.Trim();
-						if (ea == RetryScore)
-							ea = AlignPairFlat(X.m_Label, Y.m_Label, Path, false);
-						}
-					else
-#endif
-						ea = AlignPairFlat(X.m_Label, Y.m_Label, Path, false);
-					if (ea >= 0.65f)
-						{
-						Parent[q] = target;
-						m_SeqIndexToPath[q].swap(Path);
-						break;
-						}
-					}
-				}
-			}
-		uint graftedPoly = 0;
-		for (uint q : PolyCands) if (Parent[q] != q) ++graftedPoly;
-		if (graftedPoly > 0)
-			{
-			for (uint s = 0; s < InputCount; ++s)
-				{
-				const uint p = Parent[s];
-				if (p == UINT_MAX || s == p) continue;
-				const uint root = Parent[p];
-				if (p == root) continue;
-				asserta(Parent[root] == root);
-				ComposePWPaths(m_SeqIndexToPath[s], m_SeqIndexToPath[p],
-				  InputSeqs.GetSeqLength(s), InputSeqs.GetSeqLength(root), m_SeqIndexToPath[s]);
-				Parent[s] = root;
-				}
-			m_CentroidSeqIndexes.erase(std::remove_if(m_CentroidSeqIndexes.begin(), m_CentroidSeqIndexes.end(),
-			  [&](uint q) { return Parent[q] != q; }), m_CentroidSeqIndexes.end());
-			ProgressLog("Grafted %u of %u polyprotein centroids to core centroids, %u centroids remain\n",
-			  graftedPoly, SIZE(PolyCands), SIZE(m_CentroidSeqIndexes));
-			}
 		}
 	}
 

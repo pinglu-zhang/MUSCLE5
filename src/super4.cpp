@@ -1,5 +1,6 @@
 #include "muscle.h"
 #include "super4.h"
+#include <cmath>
 #include "sequence.h"
 #include "multisequence.h"
 #include "usorter.h"
@@ -478,14 +479,19 @@ void Super4::ClusterTwoPass()
 	ProgressLog("%u clusters pass 2\n", ClusterCount);
 	}
 
-void Super4::ClusterInput()
+bool Super4::UseSparseStars() const
 	{
 	// Keep small inputs unchanged even with a lowered scale threshold. The
 	// star size bound guarantees enough leaves for the sparse guide tree.
-	if (m_MillionScale && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
+	return m_MillionScale && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
 	  GetInputSeqCount() >= kMaxStarSize * kMillionScaleTreeMinClusters &&
 	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_calnout &&
-	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2)
+	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
+	}
+
+void Super4::ClusterInput()
+	{
+	if (UseSparseStars())
 		ClusterSparseStars();
 	else
 		ClusterTwoPass();
@@ -797,7 +803,7 @@ static vector<SparseDistEdge> GetSparseEdges(const MultiSequence &Seqs,
 	return Edges;
 	}
 
-// Score both graphs with the domain policy computed on Super5's core sequences.
+// The EA scorer uses the domain policy computed on Super5's core sequences.
 // The unified build's patch matches the names at the batch call site.
 static void ScoreSparseEdges(const MultiSequence &m_ConsensusSeqs,
   const DomainLengthPolicy &m_DomainPolicy, vector<SparseDistEdge> &Edges)
@@ -935,6 +941,68 @@ static vector<uint> GetGuideAnchors(const MultiSequence &Seqs)
 	return Anchors;
 	}
 
+// A short, confident match can be incidental among thousands of unrelated
+// representatives. Rank these guide edges by accumulated substitution evidence.
+// Use the existing BLOSUM62 log odds in hundredths of a bit and affine gaps.
+static void ScoreProteinGuideEdges(const MultiSequence &Seqs, vector<SparseDistEdge> &Edges)
+	{
+	extern float Blosum62_sij[20][20];
+	constexpr int Open = 550, Extend = 50;
+	int Score[21][21];
+	for (uint a = 0; a <= 20; ++a)
+		for (uint b = 0; b <= 20; ++b)
+			Score[a][b] = a == 20 || b == 20 ? -100 : int(std::lround(100*Blosum62_sij[a][b]));
+
+	vector<vector<byte>> Letters(Seqs.GetSeqCount());
+	for (uint i = 0; i < SIZE(Letters); ++i)
+		{
+		const Sequence &S = *Seqs.GetSequence(i);
+		auto &v = Letters[i];
+		v.resize(S.GetLength());
+		for (uint j = 0; j < SIZE(v); ++j)
+			v[j] = byte(min(20u, uint(CharToLetter(S.GetChar(j)))));
+		}
+	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+#pragma omp parallel num_threads(Threads)
+		{
+		SyncMxcsr(ParentMxcsr);
+		vector<int64_t> H, V;
+#pragma omp for schedule(dynamic, 32)
+		for (int64_t k = 0; k < int64_t(Edges.size()); ++k)
+			{
+			auto &edge = Edges[k];
+			const auto &X = Letters[edge.Lo], &Y = Letters[edge.Hi];
+			H.assign(Y.size() + 1, 0);
+			V.assign(Y.size() + 1, 0);
+			int64_t best = 0;
+			for (byte a : X)
+				{
+				const int *row = Score[a];
+				int64_t diag = 0, gap = 0;
+				for (uint j = 1; j <= SIZE(Y); ++j)
+					{
+					gap = max(gap - Extend, H[j-1] - Open);
+					V[j] = max(V[j] - Extend, H[j] - Open);
+					const int64_t h = max(max(int64_t(0), diag + row[Y[j-1]]), max(V[j], gap));
+					diag = H[j];
+					H[j] = h;
+					best = max(best, h);
+					}
+				}
+			// Longer pairs offer more opportunities for a chance hit. Subtract
+			// log2(search area), smoothing the floor near zero. This is a ranking
+			// heuristic. Squaring the evidence attenuates weak matches.
+			if (best == 0)
+				continue;
+			const float area = float(X.size())*float(Y.size());
+			const float excess = float(best)*0.01f - std::log2(area);
+			const float s = excess > 20 ? excess : std::log2(1.0f + std::exp2(excess));
+			constexpr float HalfWeight = 100.0f;
+			edge.Dist = 1.0f - s*s/(HalfWeight*HalfWeight + s*s);
+			}
+		}
+	}
+
 void Super4::MakeSparseGuideTree()
 	{
 	m_DistMx.clear();
@@ -959,7 +1027,10 @@ void Super4::MakeSparseGuideTree()
 		for (uint a : Anchors) if (a != i) row.push_back(a);
 		});
 	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
-	ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
+	if (UseSparseStars())
+		ScoreProteinGuideEdges(m_ConsensusSeqs, Edges);
+	else
+		ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
 	RunSparseBiasedUPGMA(m_ClusterLabels, Edges, m_GuideTree_None);
 	}
 

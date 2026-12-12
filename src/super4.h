@@ -79,5 +79,6 @@ public:
 
 private:
 	void ClusterTwoPass();
+	bool UseSparseStars() const;
 	void ClusterSparseStars();
 	};
