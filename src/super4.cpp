@@ -489,9 +489,32 @@ bool Super4::UseSparseStars() const
 	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
 	}
 
+// Keep all centroid pairs available to consistency when both the number
+// of pairs and the aggregate pairwise DP work fit a small CPU budget.
+static bool FitsJointAlignment(const MultiSequence &Seqs, uint PairBudget)
+	{
+	const uint64 N = Seqs.GetSeqCount();
+	if (N*(N-1)/2 > PairBudget)
+		return false;
+	uint64 Length = 0, Cells = 0;
+	for (uint i = 0; i < N; ++i)
+		{
+		const uint L = Seqs.GetSeqLength(i);
+		Cells += Length*L;
+		if (Cells > 16*1024*1024)
+			return false;
+		Length += L;
+		}
+	return true;
+	}
+
 void Super4::ClusterInput()
 	{
-	if (UseSparseStars())
+	if (!m_SuperfamMode && !m_LargeScale && g_Alpha == ALPHA_Amino && !Mega::m_Loaded &&
+	  !optset_paircount && !optset_calnout && !optset_super4_minea1 && !optset_super4_minea2 &&
+	  !optset_super5_minea1 && FitsJointAlignment(*m_InputSeqs, m_TargetPairCount))
+		m_ClusterMFAs.assign(1, m_InputSeqs);
+	else if (UseSparseStars())
 		ClusterSparseStars();
 	else
 		ClusterTwoPass();
@@ -726,8 +749,7 @@ void Super4::SetOpts()
 	m_MaxClusterSize = optd(paircount, DEFAULT_MAX_COARSE_SEQS);
 	m_MinEAPass1 = (float) optd(super4_minea1, DEFAULT_MIN_EA_SUPER4_PASS1);
 	m_MinEAPass2 = (float) optd(super4_minea2, DEFAULT_MIN_EA_SUPER4_PASS2);
-	m_MPC.m_ConsistencyIterCount = optd(consiters, 2);
-	m_MPC.m_RefineIterCount = optd(refineiters, 100);
+	m_MPC.SetIterationCounts();
 	}
 
 void Super4::CalcConsensusSeqsDistMx()

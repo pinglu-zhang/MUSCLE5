@@ -1,6 +1,7 @@
 #include <limits>
 #include "muscle.h"
 #include "mpcflat.h"
+#include "pprog.h"
 #include "tree.h"
 #include "locallock.h"
 #include "hmmrolling.h"
@@ -337,6 +338,21 @@ void MPCFlat::Run_Super4(MultiSequence *ConsensusSeqs)
 	CalcGuideTree();
 	}
 
+// Use the original input size so shards of a large run keep their budget.
+static bool UseSmallProteinModel()
+	{
+	return (optset_align || optset_super5) && GetGlobalMSSeqCount() <= DEFAULT_MAX_COARSE_SEQS &&
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_hmmin && !optset_consiters;
+	}
+
+void MPCFlat::SetIterationCounts()
+	{
+	// Set this before preparing any posteriors or starting cluster workers.
+	const uint DefaultIters = DEFAULT_CONSISTENCY_ITERS_FLAT + (UseSmallProteinModel() ? 1 : 0);
+	m_ConsistencyIterCount = optd(consiters, DefaultIters);
+	m_RefineIterCount = optd(refineiters, DEFAULT_REFINE_ITERS_FLAT);
+	}
+
 void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBits)
 	{
 	assert(OriginalInputSeqs != 0);
@@ -385,6 +401,18 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBi
 	asserta(feq(Sum, SeqCount));
 
 	Consistency();
+
+	// Convert posterior probabilities to alignment scores only after the
+	// last consistency pass. A square root gives moderate matches more
+	// weight relative to near-certain ones without adding sparse entries.
+	if (UseSmallProteinModel())
+		for (uint p = 0; p < PairCount; ++p)
+			{
+			MySparseMx &Mx = GetSparsePost(p);
+			const uint Entries = Mx.m_Offsets[Mx.m_LX];
+			for (uint k = 0; k < Entries; ++k)
+				Mx.SetProb_Offset(k, sqrtf(Mx.GetProb_Offset(k)));
+			}
 	CalcJoinOrder();
 	ProgressiveAlign();
 	Refine();

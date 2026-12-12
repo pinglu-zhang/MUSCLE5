@@ -188,7 +188,26 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 			if (UINT_MAX == m_NodeIndex[j])
 				continue;
 
+			// A merge can increase the distance to the old nearest node.
+			// Its cached distance still bounds the row minimum from below.
+			// Only rescan an invalidated row if it could win this round.
 			float d = m_MinDist[j];
+			if (d < dtMinDist && m_NearestNeighbor[j] == UINT_MAX)
+				{
+				d = FLT_MAX;
+				for (uint k = 0; k < m_LeafCount; ++k)
+					{
+					if (k == j || m_NodeIndex[k] == UINT_MAX)
+						continue;
+					const float v = m_Dist[TriangleSubscript(j, k)];
+					if (v < d)
+						{
+						d = v;
+						m_NearestNeighbor[j] = k;
+						}
+					}
+				m_MinDist[j] = d;
+				}
 			if (d < dtMinDist)
 				{
 				dtMinDist = d;
@@ -251,17 +270,13 @@ void UPGMA5::Run(LINKAGE Linkage, Tree &tree)
 				Die("UPGMA5: Invalid LINKAGE_%u", Linkage);
 				}
 
-		// Nasty special case.
-		// If nearest neighbor of j is Lmin or Rmin, then make the new
-		// node (which overwrites the row currently occupied by Lmin)
-		// the nearest neighbor. This situation can occur when there are
-		// equal distances in the matrix. If we don't make this fix,
-		// the nearest neighbor pointer for j would become invalid.
-		// (We don't need to test for == Lmin, because in that case
-		// the net change needed is zero due to the change in row
-		// numbering).
-			if (m_NearestNeighbor[j] == Rmin)
+			if (dtNewDist < m_MinDist[j])
+				{
+				m_MinDist[j] = dtNewDist;
 				m_NearestNeighbor[j] = Lmin;
+				}
+			else if (m_NearestNeighbor[j] == Lmin || m_NearestNeighbor[j] == Rmin)
+				m_NearestNeighbor[j] = dtNewDist == m_MinDist[j] ? Lmin : UINT_MAX;
 
 #if	TRACE
 			Log("New dist to %u = (%u/%.3g + %u/%.3g)/2 = %.3g\n",

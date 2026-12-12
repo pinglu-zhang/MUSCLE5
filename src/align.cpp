@@ -88,10 +88,7 @@ void cmd_align()
 		SetAlpha(ALPHA_Amino);
 
 	MPCFlat M;
-	if (optset_consiters)
-		M.m_ConsistencyIterCount = opt(consiters);
-	if (optset_refineiters)
-		M.m_RefineIterCount = opt(refineiters);
+	M.SetIterationCounts();
 
 	if (opt(stratified) && opt(diversified))
 		Die("Cannot set both -stratified and -diversified");

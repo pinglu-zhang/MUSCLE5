@@ -70,6 +70,7 @@ public:
 		}
 
 	void Clear();
+	void SetIterationCounts();
 	void Run(MultiSequence *InputSeqs, const vector<byte> *RefineBits = nullptr);
 	bool NextRefineGroup()
 		{
