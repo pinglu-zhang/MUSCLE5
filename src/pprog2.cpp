@@ -1,6 +1,7 @@
 #include "muscle.h"
 #include "pprog.h"
 #include "hmmsimd.h"
+#include <tuple>
 
 void ReadStringsFromFile(const string &FileName,
   vector<string> &Strings);
@@ -73,6 +74,80 @@ void PProg::Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs)
 		}
 	}
 
+// A join concatenates its left and right rows. Compute these intervals once,
+// before either child can be consumed by another worker.
+void PProg::SelectGuidePairs(const vector<uint> &Left, const vector<uint> &Right,
+  const vector<uint> &Counts, vector<SampledPairs> &Pairs) const
+	{
+	asserta(m_GuideNeighbors.size() == m_InputMSACount);
+	vector<uint> Start(m_NodeCount), Leaf(Counts.back());
+	for (uint j = m_JoinCount; j-- > 0; )
+		{
+		Start[Left[j]] = Start[m_InputMSACount + j];
+		Start[Right[j]] = Start[Left[j]] + Counts[Left[j]];
+		}
+	for (uint i = 0; i < m_InputMSACount; ++i)
+		Leaf[Start[i]] = i;
+
+	using Link = std::tuple<float, uint, uint>;
+	vector<Link> Links;
+	for (uint j = 0; j < m_JoinCount; ++j)
+		{
+		const uint a = Left[j], b = Right[j];
+		auto &p = Pairs[j];
+		if (p.First.size() == uint64(Counts[a])*Counts[b]) continue;
+		// Scan only the smaller subtree. Each leaf is scanned at most
+		// log2(total rows) times, even on a very unbalanced tree.
+		const uint small = Counts[a] <= Counts[b] ? a : b, other = small == a ? b : a;
+		Links.clear();
+		for (uint row = Start[small]; row < Start[small]+Counts[small]; )
+			{
+			const uint x = Leaf[row];
+			for (const auto &edge : m_GuideNeighbors[x])
+				{
+				const uint y = edge.second;
+				if (Start[y] < Start[other] || Start[y] >= Start[other]+Counts[other]) continue;
+				Links.emplace_back(edge.first, small == a ? x : y, small == a ? y : x);
+				}
+			row += Counts[x];
+			}
+		if (Links.empty()) continue;
+		const uint budget = min(256u, SIZE(p.First)), guided = budget*3/4;
+		const size_t keep = min(size_t(guided), Links.size());
+		std::partial_sort(Links.begin(), Links.begin()+keep, Links.end());
+		Links.resize(keep);
+		// Visit different links before adding more rows from the same stars.
+		// Reserve part of the sample for regions not captured by the guide.
+		set<pair<uint, uint>> selected;
+		for (uint k = 0; selected.size() < guided; ++k)
+			{
+			const size_t before = selected.size();
+			for (const Link &link : Links)
+				{
+				const uint x = std::get<1>(link), y = std::get<2>(link);
+				if (k >= Counts[x]*Counts[y]) continue;
+				selected.emplace(Start[x]-Start[a] + k%Counts[x],
+				  Start[y]-Start[b] + (k%Counts[x]+k/Counts[x])%Counts[y]);
+				if (selected.size() == guided) break;
+				}
+			if (selected.size() == before) break;
+			}
+		const uint n = SIZE(p.First), needed = budget - SIZE(selected);
+		for (uint i = 0; i < needed; ++i)
+			{
+			const uint idx = uint(uint64(i)*n/needed);
+			selected.emplace(p.First[idx], p.Second[idx]);
+			}
+		p.First.clear();
+		p.Second.clear();
+		for (const auto &pair : selected)
+			{
+			p.First.push_back(pair.first);
+			p.Second.push_back(pair.second);
+			}
+		}
+	}
+
 void PProg::RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Indexes2, uint Threads)
 	{
 	vector<uint> SeqCounts(m_NodeCount), Parent(m_NodeCount, UINT_MAX), Pending(m_JoinCount);
@@ -94,11 +169,20 @@ void PProg::RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Index
 		  Pairs[j].First, Pairs[j].Second);
 		Parent[a] = Parent[b] = j;
 		Pending[j] = uint(a >= m_InputMSACount) + uint(b >= m_InputMSACount);
-		if (Pending[j] == 0) makeReady(j);
 		}
+	if (!m_GuideNeighbors.empty())
+		SelectGuidePairs(Indexes1, Indexes2, SeqCounts, Pairs);
+	for (uint j = 0; j < m_JoinCount; ++j)
+		if (Pending[j] == 0) makeReady(j);
 	m_JoinMSAIndexes1.insert(m_JoinMSAIndexes1.end(), Indexes1.begin(), Indexes1.end());
 	m_JoinMSAIndexes2.insert(m_JoinMSAIndexes2.end(), Indexes2.begin(), Indexes2.end());
 	PrepareWorkerScratch();
+	if (Threads == 1)
+		{
+		for (m_JoinIndex = 0; m_JoinIndex < m_JoinCount; ++m_JoinIndex)
+			Join(m_JoinIndex, Indexes1[m_JoinIndex], Indexes2[m_JoinIndex], &Pairs[m_JoinIndex]);
+		return;
+		}
 
 	auto finish = [&](uint j)
 		{
@@ -155,9 +239,10 @@ void PProg::Run2(const vector<uint> &Indexes1,
 	ValidateJoinOrder(Indexes1, Indexes2);
 
 	const uint Threads = GetRequestedThreadCount();
-	if (Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel())
+	const bool Parallel = Threads >= 2 && m_JoinCount >= 16 && !optset_savedir && !Mega::m_Loaded && !omp_in_parallel();
+	if (Parallel || !m_GuideNeighbors.empty())
 		{
-		RunWavefront(Indexes1, Indexes2, Threads);
+		RunWavefront(Indexes1, Indexes2, Parallel ? Threads : 1u);
 		return;
 		}
 

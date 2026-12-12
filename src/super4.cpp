@@ -772,8 +772,9 @@ void Super4::CalcConsensusSeqsDistMx()
 	CalcEADistMx(f, &m_ConsensusSeqs, m_DistMx, 0, Policy);
 	}
 
-// Both stages use the same normalized search and undirected edge ordering.
-// Each stage selects its own neighbors while the ranking is in worker scratch.
+static vector<SparseDistEdge> MakeUndirectedEdges(vector<vector<uint>> &Rows);
+
+// Select neighbors while the normalized word ranking is in worker scratch.
 template<class SelectNeighbors>
 static vector<SparseDistEdge> GetSparseEdges(const MultiSequence &Seqs,
   uint CandidateLimit, SelectNeighbors Select)
@@ -804,6 +805,12 @@ static vector<SparseDistEdge> GetSparseEdges(const MultiSequence &Seqs,
 			Select(i, Length, Ranked, Rows[i]);
 			}
 		}
+	return MakeUndirectedEdges(Rows);
+	}
+
+static vector<SparseDistEdge> MakeUndirectedEdges(vector<vector<uint>> &Rows)
+	{
+	const uint K = SIZE(Rows);
 	// Move backward edges to the earlier row, then sort and deduplicate locally.
 	for (uint i = 0; i < K; ++i)
 		{
@@ -963,6 +970,111 @@ static vector<uint> GetGuideAnchors(const MultiSequence &Seqs)
 	return Anchors;
 	}
 
+// Score a seed and extend its diagonal in both directions, stopping after
+// a drop of seven bits. This cheap filter does not fix the final alignment.
+static int64_t ExtendSeed(const vector<byte> &X, const vector<byte> &Y,
+  uint p, uint q, uint span, const int Score[][21])
+	{
+	int64_t seed = 0, sum = 0, left = 0, right = 0;
+	for (uint k = 0; k < span; ++k)
+		seed += Score[X[p+k]][Y[q+k]];
+	for (uint k = 1; k <= min(p,q); ++k)
+		{
+		sum += Score[X[p-k]][Y[q-k]];
+		left = max(left, sum);
+		if (sum < left - 700) break;
+		}
+	sum = 0;
+	const uint end = min(SIZE(X)-p, SIZE(Y)-q);
+	for (uint k = span; k < end; ++k)
+		{
+		sum += Score[X[p+k]][Y[q+k]];
+		right = max(right, sum);
+		if (sum < right - 700) break;
+		}
+	return seed + left + right;
+	}
+
+static vector<SparseDistEdge> FindProteinGuideEdges(const vector<vector<byte>> &Letters,
+  const int Score[][21], const vector<uint> &Anchors)
+	{
+	// Reduced alphabet: A C DE FYW G H ILMV KR NQ P ST. Unknowns cannot seed.
+	constexpr byte Group[] = {0,1,2,2,3,4,5,6,7,6,6,8,9,8,7,10,10,6,3,3,11};
+	constexpr uint Offsets[2][5] = {{0,1,2,3,4}, {0,1,3,5,6}};
+	constexpr uint Dict = 11*11*11*11*11, MaxHits = 512;
+	struct Hit { uint Seq, Pos; };
+	vector<vector<Hit>> Index(2*Dict);
+	auto visit = [&](const vector<byte> &seq, auto emit)
+		{
+		for (uint s = 0; s < 2; ++s)
+			{
+			const uint span = Offsets[s][4]+1;
+			if (seq.size() < span) continue;
+			for (uint p = 0; p <= SIZE(seq)-span; ++p)
+				{
+				uint word = s;
+				for (uint k : Offsets[s])
+					{
+					const byte a = Group[seq[p+k]];
+					if (a == 11) { word = UINT_MAX; break; }
+					word = word*11 + a;
+					}
+				if (word != UINT_MAX) emit(word, p, span);
+				}
+			}
+		};
+	const uint K = SIZE(Letters);
+	vector<int> Penalty(K);
+	for (uint i = 0; i < K; ++i)
+		{
+		Penalty[i] = int(std::lround(100*std::log2(float(max(1u, SIZE(Letters[i]))))));
+		visit(Letters[i], [&](uint w, uint p, uint)
+			{
+			// Keep one overflow marker. A common word contributes no hits.
+			if (Index[w].size() <= MaxHits) Index[w].push_back({i,p});
+			});
+		}
+	vector<vector<uint>> Rows(K);
+	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+#pragma omp parallel num_threads(Threads)
+		{
+		SyncMxcsr(ParentMxcsr);
+		vector<int64_t> Best(K);
+		vector<pair<int64_t, uint>> Ranked;
+#pragma omp for schedule(dynamic, 4)
+		for (int i = 0; i < int(K); ++i)
+			{
+			Ranked.clear();
+			visit(Letters[i], [&](uint w, uint p, uint span)
+				{
+				if (Index[w].size() > MaxHits) return;
+				for (const Hit &hit : Index[w])
+					{
+					const uint j = hit.Seq;
+					if (j == uint(i)) continue;
+					const int64_t score = ExtendSeed(Letters[i], Letters[j], p, hit.Pos, span, Score);
+					if (score <= Best[j]) continue;
+					if (!Best[j]) Ranked.emplace_back(0, j);
+					Best[j] = score;
+					}
+				});
+			for (auto &entry : Ranked)
+				{
+				const uint j = entry.second;
+				entry.first = Penalty[j] - Best[j];
+				Best[j] = 0;
+				}
+			const uint keep = min(32u, SIZE(Ranked));
+			std::partial_sort(Ranked.begin(), Ranked.begin()+keep, Ranked.end());
+			for (uint k = 0; k < keep; ++k) Rows[i].push_back(Ranked[k].second);
+			// Very short or repetitive representatives may have no usable word.
+			if (!keep)
+				for (uint a : Anchors) if (a != uint(i)) Rows[i].push_back(a);
+			}
+		}
+	return MakeUndirectedEdges(Rows);
+	}
+
 // A short, confident match can be incidental among thousands of unrelated
 // representatives. Rank these guide edges by accumulated substitution evidence.
 // Use the existing BLOSUM62 log odds in hundredths of a bit and affine gaps.
@@ -984,6 +1096,8 @@ static void ScoreProteinGuideEdges(const MultiSequence &Seqs, vector<SparseDistE
 		for (uint j = 0; j < SIZE(v); ++j)
 			v[j] = byte(min(20u, uint(CharToLetter(S.GetChar(j)))));
 		}
+	Edges = FindProteinGuideEdges(Letters, Score, GetGuideAnchors(Seqs));
+	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), SIZE(Letters));
 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
 #pragma omp parallel num_threads(Threads)
 		{
@@ -1025,13 +1139,13 @@ static void ScoreProteinGuideEdges(const MultiSequence &Seqs, vector<SparseDistE
 		}
 	}
 
-void Super4::MakeSparseGuideTree()
+static vector<SparseDistEdge> GetConsensusEdges(const MultiSequence &Seqs,
+  const DomainLengthPolicy &Policy)
 	{
-	m_DistMx.clear();
-	const uint K = m_ConsensusSeqs.GetSeqCount();
-	const auto Anchors = GetGuideAnchors(m_ConsensusSeqs);
+	const uint K = Seqs.GetSeqCount();
+	const auto Anchors = GetGuideAnchors(Seqs);
 	constexpr uint CandidateLimit = 256, NeighborLimit = 128;
-	auto Edges = GetSparseEdges(m_ConsensusSeqs, CandidateLimit,
+	return GetSparseEdges(Seqs, CandidateLimit,
 	  [&](uint i, const vector<uint> &Length, const vector<uint> &Ranked, vector<uint> &row)
 		{
 		row.reserve(min(NeighborLimit, K-1) + Anchors.size());
@@ -1039,7 +1153,7 @@ void Super4::MakeSparseGuideTree()
 			{
 			uint SameDomain[CandidateLimit], CrossDomain[CandidateLimit];
 			const auto Ends = std::partition_copy(Ranked.begin(), Ranked.end(), SameDomain, CrossDomain,
-			  [&](uint j) { return !m_DomainPolicy.IsCrossDomainPair(Length[i], Length[j]); });
+			  [&](uint j) { return !Policy.IsCrossDomainPair(Length[i], Length[j]); });
 			const uint SameCount = min(NeighborLimit, uint(Ends.first - SameDomain));
 			row.assign(SameDomain, SameDomain + SameCount);
 			row.insert(row.end(), CrossDomain, CrossDomain + (NeighborLimit - SameCount));
@@ -1048,16 +1162,37 @@ void Super4::MakeSparseGuideTree()
 			row.assign(Ranked.begin(), Ranked.end());
 		for (uint a : Anchors) if (a != i) row.push_back(a);
 		});
-	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
+	}
+
+void Super4::MakeSparseGuideTree()
+	{
+	m_DistMx.clear();
+	const uint K = m_ConsensusSeqs.GetSeqCount();
+	vector<SparseDistEdge> Edges;
 	if (UseSparseStars())
+		{
 		ScoreProteinGuideEdges(m_ConsensusSeqs, Edges);
+		auto &neighbors = m_PP.m_GuideNeighbors;
+		neighbors.resize(K);
+		for (const auto &edge : Edges)
+			if (edge.Dist < 1.0f)
+				{
+				neighbors[edge.Lo].emplace_back(edge.Dist, edge.Hi);
+				neighbors[edge.Hi].emplace_back(edge.Dist, edge.Lo);
+				}
+		}
 	else
+		{
+		Edges = GetConsensusEdges(m_ConsensusSeqs, m_DomainPolicy);
+		ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
 		ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
+		}
 	RunSparseBiasedUPGMA(m_ClusterLabels, Edges, m_GuideTree_None);
 	}
 
 void Super4::CoarseAlign()
 	{
+	m_PP.m_GuideNeighbors.clear();
 	AssertSameLabels(*m_InputSeqs);
 	ClusterInput();
 	AlignClusters();

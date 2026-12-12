@@ -12,6 +12,8 @@ bool UseSmallProteinModel();
 class PProg
 	{
 	struct SampledPairs { vector<uint> First, Second; };
+	void SelectGuidePairs(const vector<uint> &Left, const vector<uint> &Right,
+	  const vector<uint> &Counts, vector<SampledPairs> &Pairs) const;
 	std::unique_ptr<ClusteringHmmScratch[]> m_WorkerScratch;
 	void PrepareWorkerScratch();
 	void RunWavefront(const vector<uint> &Indexes1, const vector<uint> &Indexes2, uint Threads);
@@ -26,6 +28,8 @@ public:
 	uint m_NodeCount = 0;
 	uint m_TargetPairCount = DEFAULT_TARGET_PAIR_COUNT;
 	bool m_ScaleSpinePairs = false;
+	// Sparse protein guide distances, indexed by input MSA.
+	vector<vector<pair<float, uint>>> m_GuideNeighbors;
 	bool m_LargeScale = false;
 	DomainLengthPolicy m_DomainPolicy;
 	const SampledPairs &AugmentMultiDomainPairs(const MultiSequence &MSA1, const MultiSequence &MSA2,

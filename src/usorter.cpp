@@ -1,7 +1,7 @@
+#include <cmath>
 #include "muscle.h"
 #include "usorter.h"
 #include "sort.h"
-#include <cmath>
 
 void USorter::Init()
 	{
@@ -108,6 +108,14 @@ struct USorterScratch
 		++Counts[idx];
 		}
 
+	static bool DenseEnough(uint width, size_t hits) { return width <= 4ull*hits; }
+
+	void RankDense(size_t first, uint count)
+		{
+		RankPrefixDescendingInPlace(Counts.data(), SIZE(Order), count, Order.data());
+		std::copy_n(Order.begin(), count, Touched.begin()+first);
+		}
+
 	// Mirror the dense Hoare partitions. Equal positive values can exchange
 	// places even in a partition whose pivot is an implicit zero. Keep their
 	// absolute positions until the subproblem is small enough to materialize.
@@ -120,14 +128,12 @@ struct USorterScratch
 			return;
 			}
 		const uint width = uint(right-left)+1;
-		if (width <= 4ull*(end-first))
+		if (DenseEnough(width, end-first))
 			{
 			Order.assign(width, zero);
 			for (size_t k = first; k < end; ++k)
 				Order[Hits[k].Pos-left] = Hits[k].Index;
-			const uint count = uint(min(end-first, limit-first));
-			RankPrefixDescendingInPlace(Counts.data(), width, count, Order.data());
-			std::copy_n(Order.begin(), count, Touched.begin()+first);
+			RankDense(first, uint(min(end-first, limit-first)));
 			return;
 			}
 
@@ -190,6 +196,15 @@ struct USorterScratch
 		  [&](uint idx) { return Counts[idx] == 0; }), Touched.end());
 		const uint Count = min(SIZE(Touched), Limit);
 		if (!Count) return 0;
+		// At the root, every hit is still at its original index. Scatter
+		// directly into the same dense partition, preserving tie order.
+		if (DenseEnough(IndexSize, Touched.size()))
+			{
+			Order.assign(IndexSize, IndexSize);
+			for (uint idx : Touched) Order[idx] = idx;
+			RankDense(0, Count);
+			return Count;
+			}
 		Hits.clear();
 		for (uint idx : Touched) Hits.push_back({int(idx), idx});
 		std::sort(Hits.begin(), Hits.end(), [](const Hit &a, const Hit &b) { return a.Pos < b.Pos; });
