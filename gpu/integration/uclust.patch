@@ -85,7 +85,7 @@
  				D.EA = ScoreCentroid(*Seqs[D.Query],*Seqs[D.Target],
  				  WorkerScratch[omp_get_thread_num()],U.m_MinEA,D.Path);
  				}
-@@ -407,0 +453,33 @@
+@@ -407,0 +453,34 @@
 +	const bool verifyRanks = g_UseCudaBackend && getenv("MUSCLE_CUDA_VERIFY");
 +	vector<vector<uint>> deviceRanks;
 +	if (g_UseCudaBackend && CudaUSorterActive() && FragIndexes.size() >= 64 &&
@@ -97,7 +97,8 @@
 +		vector<USorterGpuCand> hits;
 +		for (size_t k = 0; k < FragIndexes.size(); )
 +			{
-+			const uint count = uint(min<size_t>(256,FragIndexes.size()-k));
++			const size_t rows = CudaRankBatchSize(m_US.m_IndexSeqIndexes.size());
++			const uint count = uint(min(rows,FragIndexes.size()-k));
 +			seqs.resize(count);
 +			lengths.resize(count);
 +			for (uint j = 0; j < count; ++j)
@@ -119,21 +120,25 @@
 +			}
 +		}
 +
-@@ -424,0 +503,13 @@
-+				if (!deviceRanks.empty())
-+					{
-+					ranks[p].swap(deviceRanks[k+p]);
-+					if (verifyRanks)
-+						{
-+						vector<uint> expected;
-+						const bool previous = CudaUSorterSetBypass(true);
-+						m_US.SearchSeq(x.GetBytePtr(),x.GetLength(),expected,WordCounts,FragMaxRejects);
-+						CudaUSorterSetBypass(previous);
-+						if (expected != ranks[p]) Die("CUDA fragment rank mismatch at query %u",FragIndexes[k+p]);
-+						}
-+					continue;
-+					}
-@@ -434,7 +525,7 @@
+@@ -407,0 +487,17 @@
++	if (!deviceRanks.empty())
++		{
++		if (verifyRanks)
++			{
++			vector<uint> expected, counts;
++			const bool previous = CudaUSorterSetBypass(true);
++			for (size_t k = 0; k < FragIndexes.size(); ++k)
++				{
++				const Sequence &x = *m_InputSeqs->GetSequence(FragIndexes[k]);
++				m_US.SearchSeq(x.GetBytePtr(),x.GetLength(),expected,counts,FragMaxRejects);
++				if (expected != deviceRanks[k]) Die("CUDA fragment rank mismatch at query %u",FragIndexes[k]);
++				}
++			CudaUSorterSetBypass(previous);
++			}
++		CudaClusterFragments(*this,FragIndexes,deviceRanks,batchHmm,FragMinEA);
++		}
++	else
+@@ -434,7 +530,7 @@
  					if (!ranks[p].empty())
  						tasks[count++] = {m_InputSeqs->GetSequence(FragIndexes[k+p]),
  						  m_InputSeqs->GetSequence(ranks[p][0]), p};
@@ -142,7 +147,7 @@
  				  [&](size_t p, float ea, uint, uint, const AlnSpanStats &) { firstEA[p] = ea; });
  				}
  #endif
-@@ -532,6 +623,8 @@
+@@ -532,6 +628,8 @@
  	if (!QueryOrder) InputSeqs.GetLengthOrder(LengthOrder);
  	const vector<uint> &Order = QueryOrder ? *QueryOrder : LengthOrder;
  	const uint QueryCount = SIZE(Order);
@@ -151,7 +156,7 @@
  #if MUSCLE_HMM_SIMD
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
  #endif
-@@ -624,10 +717,90 @@
+@@ -624,10 +722,90 @@
    uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
  	{
  	USorter Bands[4];
@@ -175,7 +180,7 @@
 +	struct ShardRank { vector<uint> counts[2]; };
 +	vector<ShardRank> snapshots;
 +	vector<vector<uint>> words, targets;
-+	vector<uint> overlaps, added[4];
++	vector<uint> overlaps, packed, added[4];
 +	constexpr uint GpuLimit = MAX_REJECTS*6;
 +	vector<USorterGpuCand> baseRanks[4], plannedRanks[4];
 +	uint baseSize[4] = {};
@@ -242,7 +247,7 @@
  	for (size_t k = First; k < Queries.size(); k += Stride)
  		{
  		const uint q = Queries[k];
-@@ -642,28 +815,199 @@
+@@ -642,28 +820,202 @@
  			}
  		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
  		const bool Relaxed = MinEA < m_MinEA;
@@ -257,7 +262,10 @@
 +					size += Bands[i+1].m_IndexSeqIndexes.size();
 +				widest = max(widest,size);
 +				}
-+			const size_t window = max(size_t(1),min(size_t(256),(size_t(64)<<20)/sizeof(uint)/widest));
++			// Amortize rank and HMM launches once a band has a useful base.
++			// Longer rows consume quadratic DP scratch on every active stream.
++			const size_t cap = widest < 256 || L > 512 ? 256 : (L > 256 ? 512 : 1024);
++			const size_t window = max(size_t(1),min(cap,(size_t(64)<<20)/sizeof(uint)/widest));
 +			const uint n = uint(min(window,1+(Queries.size()-1-k)/Stride));
 +			batchStart = k;
 +			batchEnd = k+size_t(n)*Stride;
@@ -279,13 +287,14 @@
 +				const Sequence &seq = *m_InputSeqs->GetSequence(id);
 +				const uint band = bands[j] = LengthBand(seq.GetLength(),m_DomainPolicy);
 +				pointers[j] = seq.GetBytePtr();
-+				lengths[j] = seq.GetLength();
++				lengths[j] = band < MinBand ? 0u : seq.GetLength();
 +				targets[j].clear();
 +				words[j].clear();
 +				if (band < MinBand) continue;
 +				thresholds[j] = IsProtectedBandSeq(band,BandRank[id]) ? m_MinEA : RoundMinEA;
 +				Bands[band].EncodeWords(seq.GetBytePtr(),seq.GetLength(),words[j]);
 +				}
++			CudaShardWordOverlaps(words,Bands[0].m_DictSize,overlaps,packed);
 +			for (uint i = 0; i < 4; ++i)
 +				{
 +				baseRanks[i].clear();
@@ -295,7 +304,7 @@
 +				  return b >= MinBand && (b == i || (!MinBand && m_DomainPolicy.IsActive() && b+1 == i));
 +				});
 +				if (needed && baseSize[i] >= 256)
-+					CudaUSorterRankBatch(Bands[i],pointers.data(),lengths.data(),n,GpuLimit,baseRanks[i]);
++					CudaUSorterRankBatch(Bands[i],pointers.data(),lengths.data(),n,GpuLimit,baseRanks[i],&packed);
 +				}
 +#pragma omp parallel for num_threads(workers) if(workers > 1) schedule(static)
 +			for (int j = 0; j < int(n); ++j)
@@ -307,7 +316,6 @@
 +				const uint nr = rank(seq,bands[j],thresholds[j]<m_MinEA,out,cand,counts,Bands,added,j);
 +				targets[j].assign(out,out+nr);
 +				}
-+			CudaShardWordOverlaps(words,Bands[0].m_DictSize,overlaps);
 +			prefetched.clear();
 +			const bool packets = BatchHmmEnabled(m_MillionScale);
 +			CudaPrefetchShard(*m_InputSeqs,queries,targets,thresholds,packets,prefetched);
@@ -459,7 +467,7 @@
  #if MUSCLE_HMM_SIMD
  			if (!Mega::m_Loaded)
  				{
-@@ -686,9 +1030,14 @@
+@@ -686,9 +1038,14 @@
  			else
  				{
  				BatchHmmTask tasks[MAX_REJECTS];
@@ -476,7 +484,7 @@
  				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
  				for (uint r = 1; r < Count; ++r)
  					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)
-@@ -697,7 +1046,11 @@
+@@ -697,7 +1054,11 @@
  			}
  		else
  #endif
@@ -489,7 +497,7 @@
  			{
  			const uint Team = min(ScoreThreads, Count);
  #pragma omp parallel num_threads(Team)
-@@ -722,6 +1075,7 @@
+@@ -722,6 +1083,7 @@
  			{
  			Path.clear();
  			Bands[b].AddSeq(X.GetBytePtr(), L, q);
@@ -497,9 +505,12 @@
  			}
  		}
  	}
-@@ -731,0 +1086 @@
+@@ -731,0 +1094,1 @@
 +	CudaSharedInputScope sharedWords(g_UseCudaBackend && Order.size() > ShardTarget);
-@@ -756,0 +1112 @@
+@@ -756,0 +1120,1 @@
 +			const uint deviceWorkers = CudaBatchDeviceEligible() ? CudaScoreWorkerLimit() : 0;
-@@ -759,0 +1116 @@
+@@ -759,0 +1124,1 @@
 +				CudaClusterWorkerScope shardWorker(uint(omp_get_thread_num()) < deviceWorkers);
+@@ -874,0 +1240,2 @@
++	if (g_UseCudaBackend && CudaProfileEnabled())
++		return CudaRefineMemberPaths(*this, Index, Length);

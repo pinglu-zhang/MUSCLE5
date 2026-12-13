@@ -174,7 +174,7 @@ bool CudaHasStreamOrderedAllocator()
             CudaMemoryInfo(freeBytes, totalBytes) == cudaSuccess) {
             std::uint64_t threshold = totalBytes <= (16ULL << 30)
                 ? std::min<std::uint64_t>(2ULL << 30, freeBytes / 4)
-                : std::min<std::uint64_t>(36ULL << 30, freeBytes / 3);
+                : freeBytes * 2 / 3;
             if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
                 cudaGetLastError();
         }
@@ -323,12 +323,26 @@ void ReportCudaPairs()
     if (st.score.candidates.load())
         Log("CUDA score batch: %zu/%zu pairs on GPU; band attempts=%zu, full retries=%zu\n",
             st.score.gpu.load(), st.score.candidates.load(), st.score.attempts.load(), st.score.retries.load());
-    if (st.post.attempts.load())
+    if (st.post.attempts.load()) {
         Log("CUDA posterior band attempts=%zu, full retries=%zu\n", st.post.attempts.load(), st.post.retries.load());
+        auto stage = [](const char *name, const CudaBandStats &s) {
+            if (s.attempts.load())
+                Log("CUDA %s band attempts=%zu, full retries=%zu, wide accepted=%zu, mixed batches=%zu\n",
+                    name, s.attempts.load(), s.retries.load(), s.wideAccepted.load(), s.mixedBatches.load());
+        };
+        stage("MPC", st.mpcBand);
+        stage("small cluster", st.clusterBand);
+        stage("PProg", st.pprogBand);
+    }
     if (st.buildPostCandidates.load())
         Log("CUDA profile buildpost: %zu/%zu joins on GPU\n", st.buildPostCalls.load(), st.buildPostCandidates.load());
     if (st.pprogJoins.load())
         Log("CUDA progressive profile joins: %zu\n", st.pprogJoins.load());
+    if (st.profileBatches.load())
+        Log("CUDA batched profile joins: %zu in %zu batches\n",
+            st.batchedProfileJoins.load(), st.profileBatches.load());
+    if (st.sparseProfileJoins.load())
+        Log("CUDA sparse profile traces on host: %zu\n", st.sparseProfileJoins.load());
     if (st.eaDistBatches.load())
         Log("CUDA consensus distance batches: %zu\n", st.eaDistBatches.load());
     if (st.transAlnCalls.load())

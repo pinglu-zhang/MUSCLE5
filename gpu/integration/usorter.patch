@@ -1,6 +1,6 @@
 --- src/usorter.cpp
 +++ integration/usorter.cpp
-@@ -1,6 +1,7 @@
+@@ -2,6 +2,7 @@
  #include "muscle.h"
  #include "usorter.h"
  #include "sort.h"
@@ -8,7 +8,7 @@
  
  void USorter::Init()
  	{
-@@ -20,6 +21,7 @@
+@@ -21,6 +22,7 @@
  
  	m_Rows.clear();
  	m_Rows.resize(m_DictSize);
@@ -16,7 +16,7 @@
  	}
  
  uint USorter::CharsToWord(const byte *Chars) const
-@@ -72,6 +74,7 @@
+@@ -73,6 +75,7 @@
  			m_Rows[Word].push_back(Index);
  		}
  	m_IndexSeqIndexes.push_back(SeqIndex);
@@ -24,7 +24,7 @@
  	}
  
  namespace {
-@@ -230,6 +233,8 @@
+@@ -246,6 +249,8 @@
  		if (Count) AppendRankedHits(Scratch.Counts, Scratch.Touched.data(), Count, TopSeqIndexes, &TopWordCounts);
  		return;
  		}
@@ -33,7 +33,7 @@
  	vector<uint> U(IndexSize, 0);
  	for (uint i = 0; i < WordCount; ++i)
  		{
-@@ -280,6 +285,12 @@
+@@ -296,6 +301,12 @@
  	auto &Buffer = ThreadWorkspace<vector<uint>>();
  	Buffer.resize(IndexSize);
  	uint *Order = Buffer.data();

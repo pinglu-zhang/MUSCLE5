@@ -1,10 +1,96 @@
 --- src/pprog2.cpp
 +++ integration/pprog2.cpp
-@@ -40,6 +40,7 @@
- 		if (index < m_InputMSACount || optset_savedir) return nullptr;
- 		return &const_cast<MultiSequence *>(m_MSAs[index])->m_Owners;
- 		};
-+	// A device-computed path has the same ownership-transfer rules as a host path.
- 	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
- 	asserta(MSA12->GetSeqCount() == MSA1.GetSeqCount() + MSA2.GetSeqCount());
- 	if (Verify)
+@@ -3,0 +4,3 @@
++#include "dispatch.h"
++#include "cuda_small_clusters.h"
++#include "cuda_pprog.h"
+@@ -15,0 +19,2 @@
++static void FinishGuideJoin(PProg &pp, uint j, uint Index1, uint Index2, const string &Path);
++
+@@ -19,0 +25,15 @@
++	const string ProgressStr = "Join " + std::to_string(j+1) + " / " + std::to_string(m_JoinCount);
++	string Path;
++	if (Pairs)
++		AlignMSAsFlat(ProgressStr, MSA1, MSA2, *Pairs, Path);
++	else
++		AlignMSAsFlat(ProgressStr, MSA1, MSA2, EffectiveTargetPairs(MSA1.GetSeqCount(), MSA2.GetSeqCount()), Path);
++	FinishGuideJoin(*this, j, Index1, Index2, Path);
++	}
++
++static void FinishGuideJoin(PProg &pp, uint j, uint Index1, uint Index2, const string &Path)
++	{
++	const MultiSequence &MSA1 = pp.GetMSA(Index1);
++	const MultiSequence &MSA2 = pp.GetMSA(Index2);
++	const uint m_InputMSACount = pp.m_InputMSACount;
++	auto &m_MSAs = pp.m_MSAs;
+@@ -23 +43 @@
+-	const bool Verify = j + 1 == m_JoinCount;
++	const bool Verify = j + 1 == pp.m_JoinCount;
+@@ -31,7 +50,0 @@
+-	const string ProgressStr = "Join " + std::to_string(j+1) + " / " + std::to_string(m_JoinCount);
+-	string Path;
+-	if (Pairs)
+-		AlignMSAsFlat(ProgressStr, MSA1, MSA2, *Pairs, Path);
+-	else
+-		AlignMSAsFlat(ProgressStr, MSA1, MSA2, EffectiveTargetPairs(MSA1.GetSeqCount(), MSA2.GetSeqCount()), Path);
+-
+@@ -44 +57,4 @@
+-	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
++	if (g_UseCudaBackend && Path.size() >= 1024)
++		CudaMergeProfiles(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2), Verify);
++	else
++		MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
+@@ -65 +81 @@
+-	SetMSA(NewMSAIndex, *MSA12);
++	pp.SetMSA(NewMSAIndex, *MSA12);
+@@ -193,0 +210,2 @@
++	const uint streams = g_UseCudaBackend && CudaProfileEnabled() ? min(Threads,CudaScoreWorkerLimit()) : 0;
++	CudaSharedInputScope sharedInput(streams > 1);
+@@ -197 +215,2 @@
+-		if (!Heavy.empty() || Light.size() == 1)
++		const bool parallelHeavy = streams > 1 && Heavy.size() >= streams;
++		if (!parallelHeavy && (!Heavy.empty() || Light.size() == 1))
+@@ -209 +228 @@
+-			Batch.swap(Light);
++			Batch.swap(parallelHeavy ? Heavy : Light);
+@@ -212 +231,14 @@
+-			const uint Team = min(Threads, SIZE(Batch));
++			const uint Team = min(parallelHeavy ? streams : Threads, SIZE(Batch));
++			vector<CudaProfileTask> tasks;
++			vector<SampledPairs> augmented(streams ? Batch.size() : 0);
++			if (streams)
++				{
++				tasks.reserve(Batch.size());
++				for (uint j : Batch)
++					{
++					const MultiSequence &a = GetMSA(Indexes1[j]), &b = GetMSA(Indexes2[j]);
++					const auto &p = AugmentMultiDomainPairs(a,b,Pairs[j],augmented[tasks.size()]);
++					tasks.push_back({&a,&b,&p.First,&p.Second,{}});
++					}
++				CudaAlignProfileBatch(*this,tasks,!m_RefinementGroups.empty());
++				}
+@@ -214,2 +246 @@
+-#pragma omp parallel for num_threads(Team) schedule(dynamic, 1)
+-			for (int k = 0; k < int(Batch.size()); ++k)
++#pragma omp parallel num_threads(Team)
+@@ -218,2 +249,18 @@
+-				const uint j = Batch[k];
+-				Join(j, Indexes1[j], Indexes2[j], &Pairs[j]);
++				CudaClusterWorkerScope worker(parallelHeavy);
++#pragma omp for schedule(dynamic, 1)
++				for (int k = 0; k < int(Batch.size()); ++k)
++					{
++					const uint j = Batch[k];
++					if (tasks.empty() || tasks[k].path.empty())
++						Join(j, Indexes1[j], Indexes2[j], &Pairs[j]);
++					else
++						{
++						if (getenv("MUSCLE_CUDA_VERIFY"))
++							{
++							string ref;
++							AlignMSAsFlat("Verify join",*tasks[k].left,*tasks[k].right,Pairs[j],ref);
++							if (ref != tasks[k].path) Die("CUDA batched profile path mismatch at join %u",j);
++							}
++						FinishGuideJoin(*this,j,Indexes1[j],Indexes2[j],tasks[k].path);
++						}
++					}

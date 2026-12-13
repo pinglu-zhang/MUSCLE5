@@ -148,7 +148,7 @@ struct ConsistencyWorkspace {
     StreamBuffer<gpu_pairs::Term> terms;
     StreamBuffer<float> a, b;
     StreamBuffer<unsigned> ds, owner, weight, mate, active, bounds;
-    StreamBuffer<unsigned> termStarts[2], panelStarts;
+    StreamBuffer<unsigned> termStarts[3], panelStarts;
     StreamBuffer<unsigned> offsets, keys, ids, sortKeysOut, sortIdsOut;
     StreamBuffer<byte> blocked, sortScratch;
     StreamBuffer<gpu_pairs::CsrPair> descriptors;
@@ -167,8 +167,7 @@ struct ConsistencyWorkspace {
         active.clear();
         bounds.clear();
         panelStarts.clear();
-        termStarts[0].clear();
-        termStarts[1].clear();
+        for (auto &starts : termStarts) starts.clear();
         offsets.clear();
         keys.clear();
         ids.clear();
@@ -201,6 +200,7 @@ ConsistencyWorkspace &consWorkspace();
 RetainedPosteriors &retainedPosteriors();
 
 void syncPairHmmModel(PairHmmWorkspace &ws);
+const float *pairHmmExpTable(PairHmmWorkspace &ws);
 const PairHmmWorkspace *useResidentInput(PairHmmWorkspace &ws, const std::vector<ResidueSpan> &seqs,
     const std::vector<IdPair> &pairs, std::vector<Prepared> &work);
 
@@ -220,11 +220,16 @@ inline bool fitsRolling(int nx, int ny)
         (std::uint64_t(nx) + 1) * (ny + 1) <= 64ULL * 1024 * 1024;
 }
 
-enum class PairHmmMode { Profile, Clustering, Batch8 };
+enum class PairHmmMode { Profile, SmallCluster, Clustering, Batch8 };
+
+inline bool isProfileHmm(PairHmmMode mode)
+{
+    return mode == PairHmmMode::Profile || mode == PairHmmMode::SmallCluster;
+}
 
 inline unsigned firstBandRadius(unsigned nx, unsigned ny, PairHmmMode mode)
 {
-    const bool guarded = mode == PairHmmMode::Profile ? Super5GuardedHmmPolicy() :
+    const bool guarded = isProfileHmm(mode) ? Super5GuardedHmmPolicy() :
         mode == PairHmmMode::Clustering && ClusteringGuardedHmmPolicy(nx, ny);
     const unsigned hi = std::max(nx, ny), lo = std::min(nx, ny);
     if (!guarded || lo < 160 || 5ULL * lo < 3ULL * hi)
@@ -276,7 +281,7 @@ void runPairHmmBatch(
     float minPathEA = -1.f)
 {
     const bool fused = mode == PairHmmMode::Batch8;
-    if (!(mode == PairHmmMode::Profile ? CudaDeviceEligible() : CudaBatchDeviceEligible()))
+    if (!(isProfileHmm(mode) ? CudaDeviceEligible() : CudaBatchDeviceEligible()))
         return;
     std::vector<int> offsets(seqs.size(), -1);
     std::vector<Prepared> work;
@@ -330,7 +335,7 @@ void runPairHmmBatch(
     try {
         PairHmmWorkspace &ws = pairHmmWorkspace();
         WaitCudaContextWarmup();
-        ws.initExp();
+        const float *expTable = pairHmmExpTable(ws);
         syncPairHmmModel(ws);
         const auto *resident = useResidentInput(ws, seqs, pairs, work);
         if (!resident) {
@@ -352,7 +357,9 @@ void runPairHmmBatch(
         const byte *dSeq = resident ? resident->inputLetters.ptr : ws.seq.ptr;
         const gpu_pairs::Edge *dEdges = resident ? resident->inputEdges.ptr : ws.edges.ptr;
         done.assign(pairs.size(), 0);
-        ws.hResults.reserve(std::min<size_t>(work.size(), 8192), true,
+        const auto &profile = GetCudaDeviceProfile();
+        const size_t maxJobs = std::min<size_t>(profile.pairBatchSize(),65535);
+        ws.hResults.reserve(std::min(work.size(), maxJobs), true,
             work.size() * sizeof(gpu_pairs::Result));
         // The retention and matrix checks can share this live reading, taken
         // after input uploads and before either workspace starts to grow.
@@ -364,13 +371,13 @@ void runPairHmmBatch(
             keep->hostSkipped = true;
 
         // Group several CTA waves per launch while bounding the DP scratch in VRAM.
-        const auto &profile = GetCudaDeviceProfile();
         const size_t total = profile.budgetBytes;
         const size_t minCells = ClampCudaSize(total / (64 * sizeof(float)), 32u << 20, 128u << 20);
         const size_t gridJobs = size_t(profile.hardware.multiProcessorCount) *
             profile.hardware.maxThreadsPerMultiProcessor / 64;
-        const size_t cellsForGrid = (workCells / work.size()) * gridJobs;
-        size_t maxCells = ClampCudaSize(cellsForGrid, minCells, 768u << 20);
+        const size_t waves = ClampCudaSize(total >> 34, 1, 8);
+        const size_t cellsForGrid = (workCells / work.size()) * gridJobs * waves;
+        size_t maxCells = ClampCudaSize(cellsForGrid, minCells, 3ULL << 30);
         if (CudaResidentWorker())
             maxCells = std::min(maxCells, profile.workerScratchBytes() / sizeof(float));
         const size_t demand = std::min<std::uint64_t>(paddedCells, maxCells);
@@ -388,27 +395,28 @@ void runPairHmmBatch(
             ws.matrix.reserve(maxCells, maxCells);
         const size_t maxBoundaryFloats = ClampCudaSize(total / (32 * sizeof(float)), 32u << 20, 256u << 20);
         std::size_t begin = 0;
-        unsigned attempts = 0, retries = 0;
+        unsigned attempts = 0, retries = 0, widened = 0, mixed = 0;
         while (begin < work.size()) {
             std::vector<gpu_pairs::Job> jobs;
-            unsigned cells = 0, rows = 0, boundary = 0, pathBytes = 0;
+            unsigned cells = 0, rows = 0, boundary = 0, pathBytes = 0, guarded = 0;
             int maxX = 0, maxY = 0;
             const unsigned radius = work[begin].job.radius;
-            const bool band = radius != 0;
             const bool rolling = work[begin].rolling;
             while (begin + jobs.size() < work.size()) {
                 const Prepared &cand = work[begin + jobs.size()];
-                if (cand.rolling != rolling || cand.job.radius != radius)
+                // Short pairs share a single upload, launch and CSR packing
+                // pass. Rolling pairs have radius-specific scratch layouts.
+                if (cand.rolling != rolling || (rolling && cand.job.radius != radius))
                     break;
-                if (jobs.size() >= 1024 && (cand.job.ny-1)/64 != (work[begin].job.ny-1)/64)
+                if (jobs.size() >= std::min(gridJobs,size_t(4096)) && (cand.job.ny-1)/64 != (work[begin].job.ny-1)/64)
                     break;
                 gpu_pairs::Job j = cand.job;
                 const std::uint64_t n = std::uint64_t(gpu_pairs::tiles(j.nx)) * gpu_pairs::tiles(j.ny) *
                     gpu_pairs::Tile * gpu_pairs::Tile;
                 const std::uint64_t bNeed = rolling ? rollingScratchFloats(j.nx, j.ny, radius)
-                    : (band ? std::uint64_t(10 * (j.nx + j.ny + 1)) : 0ULL);
+                    : (j.radius ? std::uint64_t(10 * (j.nx + j.ny + 1)) : 0ULL);
                 if (!jobs.empty() && (std::uint64_t(cells) + n > maxCells ||
-                    std::uint64_t(boundary) + bNeed > maxBoundaryFloats || jobs.size() == 8192))
+                    std::uint64_t(boundary) + bNeed > maxBoundaryFloats || jobs.size() == maxJobs))
                     break;
                 j.cells = cells;
                 j.rows = needSparse ? rows : 0;
@@ -417,6 +425,7 @@ void runPairHmmBatch(
                 if (needPath)
                     pathBytes += j.nx + j.ny;
                 boundary += unsigned(bNeed);
+                guarded += j.radius != 0;
                 jobs.push_back(j);
                 cells += unsigned(n);
                 if (needSparse)
@@ -441,7 +450,7 @@ void runPairHmmBatch(
             ws.jobs.upload(jobs.data(), count);
             ws.results.reserve(count);
             ws.matrix.reserve(cells, std::max<size_t>(cells, maxCells));
-            if (rolling && band) checkCuda(cudaMemset(ws.matrix.ptr, 0, size_t(cells)*sizeof(float)));
+            if (rolling && radius) checkCuda(cudaMemset(ws.matrix.ptr, 0, size_t(cells)*sizeof(float)));
             ws.boundary.reserve(std::max(1u, boundary), std::max<size_t>(boundary, maxBoundaryFloats));
             // HMM row counts can go straight to an existing retained slab.
             // The entry count becomes known when the HMM results return.
@@ -464,7 +473,7 @@ void runPairHmmBatch(
             }
             if (needPath)
                 ws.paths.reserve(std::max(1u, pathBytes));
-            gpu_pairs::DeviceBatch b{ws.model.ptr, dSeq, dEdges, ws.expTable.ptr, ws.jobs.ptr,
+            gpu_pairs::DeviceBatch b{ws.model.ptr, dSeq, dEdges, expTable, ws.jobs.ptr,
                 ws.matrix.ptr, jobRows, needSparse ? ws.used.ptr : nullptr,
                 ws.results.ptr, nullptr, ws.boundary.ptr, needPath ? ws.paths.ptr : nullptr};
             const bool batchTrace = needPath && !fused && count >= 64;
@@ -475,7 +484,7 @@ void runPairHmmBatch(
             else if (rolling)
                 gpu_pairs::launchRollingPosterior(b, count, maxY, radius, needPath, needSparse);
             else
-                gpu_pairs::launchPosterior(b, count, 32 * ((maxY + 32) / 32), maxX, band, needPath, needSparse);
+                gpu_pairs::launchPosterior(b, count, 32 * ((maxY + 32) / 32), maxX, guarded, needPath, needSparse);
             checkCuda(cudaGetLastError());
             if (batchTrace) {
                 b.paths = ws.paths.ptr;
@@ -573,10 +582,14 @@ void runPairHmmBatch(
             }
             const double copied = trace ? CudaClockSeconds() : 0.0;
             const gpu_pairs::Result *res = ws.hResults.ptr;
+            attempts += guarded;
+            mixed += guarded && guarded < count;
             for (unsigned k = 0; k < count; ++k) {
-                if (band) {
-                    ++attempts;
-                    retries += res[k].bandRetry != 0;
+                if (jobs[k].radius && res[k].bandRetry) {
+                    // A long pair that accepted the second strip reports its
+                    // first radius. Only escaping the last strip uses dense DP.
+                    if (rolling && radius >= 96 && res[k].bandRetry == radius) ++widened;
+                    else ++retries;
                 }
                 if (res[k].retry)
                     continue;
@@ -641,6 +654,14 @@ void runPairHmmBatch(
         }
         stats.attempts += attempts;
         stats.retries += retries;
+        if (needSparse && attempts) {
+            auto &stage = keep ? allStats.mpcBand :
+                (mode == PairHmmMode::SmallCluster ? allStats.clusterBand : allStats.pprogBand);
+            stage.attempts += attempts;
+            stage.retries += retries;
+            stage.wideAccepted += widened;
+            stage.mixedBatches += mixed;
+        }
     } catch (const std::runtime_error &e) {
         ReportCudaFallback("posterior batch", e.what());
         if (keep && keep->hostSkipped && keep->model)

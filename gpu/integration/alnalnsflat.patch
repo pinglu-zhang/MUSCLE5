@@ -9,7 +9,7 @@
  
  float CalcAlnFlat(const float *Post, uint LX, uint LY,
    float *DPRows, char *TB, string &Path);
-@@ -177,7 +179,13 @@
+@@ -181,7 +183,13 @@
  	if (SIZE(M.m_Weights) != SeqCount)
  		M.m_Weights.assign(SeqCount,1.0f);
  	string Path;

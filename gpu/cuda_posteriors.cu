@@ -249,13 +249,28 @@ __global__ void batchScores(DeviceBatch b)
     if (Span) publishSpan(result, xLo, xHi, xLo == ~0u ? ~0u : unsigned(t), xLo == ~0u ? 0 : unsigned(t));
 }
 
-template<bool Band, bool RetryOnly, bool Trace=false, bool Sparse=true>
+// For L = nx+ny and mid = floor((d*ny + L/2)/L), the interval containing
+// (j+49)*L - 1 - L/2 - d*ny has index j-mid+48 in units of L.  Intervals
+// 0 and 96 are the two guards. This also preserves the CPU's half-up ties.
+struct ShortBand {
+    int length, origin;
+    __device__ bool contains(unsigned offset) const { return offset < 97u*length; }
+    __device__ bool right(unsigned offset) const { return offset >= 96u*length; }
+    __device__ bool edge(unsigned offset) const { return offset < unsigned(length) || right(offset); }
+};
+
+template<bool GuardedBatch, bool RetryOnly, bool Trace, bool Sparse>
 __global__ void posterior(DeviceBatch b)
 {
     const int pair=blockIdx.x, j=threadIdx.x, stride=blockDim.x;
     if (RetryOnly && !b.results[pair].bandRetry) return;
     const Job job=b.jobs[pair];
     const int nx=job.nx, ny=job.ny, tileCols=(ny+31)/32;
+    const bool band=GuardedBatch && job.radius;
+    const ShortBand window{nx+ny,(j+49)*(nx+ny)-1-(nx+ny)/2};
+    // Through diagonal prefix both axes are inside the strip. No interior
+    // guard can fire there, so a failed backward pass never touches its tape.
+    const int prefix=(band || RetryOnly) ? 48*(nx+ny)/max(nx,ny) : 0;
     const Model &p=*b.model;
     const unsigned char *x=b.sequences+job.x;
     const unsigned char *y=b.sequences+job.y;
@@ -269,14 +284,21 @@ __global__ void posterior(DeviceBatch b)
     __shared__ unsigned retry;
     if (j==0) retry=0;
     if (Sparse && !Trace) for (int row=j;row<nx;row+=stride) counts[row]=0;
-    for (int k=0;k<4;++k) prev[k*stride+j]=Zero;
     float m=Zero, ix=Zero, jx=Zero, diag=Zero;
+    if (RetryOnly && j<=prefix) {
+        const float *saved=b.boundary+job.boundary+7*j;
+        prev[j]=m=saved[0]; ix=saved[1]; jx=saved[2];
+        prev[stride+j]=saved[3]; prev[2*stride+j]=saved[4];
+        prev[3*stride+j]=saved[5]; diag=saved[6];
+    } else {
+        for (int k=0;k<4;++k) prev[k*stride+j]=Zero;
+    }
     __syncthreads();
-    for (int d=0;d<=nx+ny;++d) {
+    for (int d=RetryOnly ? prefix+1 : 0;d<=nx+ny;++d) {
         const int i=d-j;
         const float nextDiag=j>0?prev[3*stride+j-1]:Zero;
-        const int mid=Band?(d*ny+(nx+ny)/2)/(nx+ny):0;
-        const bool inBand=!Band || abs(j-mid)<=48;
+        const unsigned offset=unsigned(window.origin-d*ny);
+        const bool inBand=!band || window.contains(offset);
         if (j<=ny && i>=0 && i<=nx && inBand) {
             float iy=Zero,jy=Zero;
             if (i && j) {
@@ -304,8 +326,15 @@ __global__ void posterior(DeviceBatch b)
             s=logAdd(jx+p.jm,s);
             s=logAdd(ix+p.im,s);
             curr[3*stride+j]=logAdd(m+p.mm,s);
-            if (Band && i>0 && j>0 && abs(j-mid)==48) {
-                float *q=b.boundary+job.boundary+10*d+(j>mid?5:0);
+            if (band && d==prefix) {
+                // Unused boundary slots [0,10*(prefix+1)) hold the exact
+                // recurrence state for the next full-width diagonal.
+                float *saved=b.boundary+job.boundary+7*j;
+                saved[0]=m; saved[1]=ix; saved[2]=jx;
+                saved[3]=iy; saved[4]=jy; saved[5]=curr[3*stride+j]; saved[6]=nextDiag;
+            }
+            if (band && i>0 && j>0 && window.edge(offset)) {
+                float *q=b.boundary+job.boundary+10*d+(window.right(offset)?5:0);
                 q[0]=m;q[1]=ix;q[2]=iy;q[3]=jx;q[4]=jy;
             }
             if (i==nx && j==ny) {
@@ -314,7 +343,7 @@ __global__ void posterior(DeviceBatch b)
                 s=logAdd(s,jx+p.sj);
                 total=logAdd(s,jy+p.sj);
             }
-        } else if (Band) {
+        } else if (band) {
             m=ix=jx=Zero;for (int k=0;k<4;++k) curr[k*stride+j]=Zero;
         }
         diag=nextDiag;
@@ -330,8 +359,8 @@ __global__ void posterior(DeviceBatch b)
         const int i=d-j;
         bool hit=false;
         const float nextDiag=j<ny?prev[3*stride+j+1]:Zero;
-        const int mid=Band?(d*ny+(nx+ny)/2)/(nx+ny):0;
-        const bool inBand=!Band || abs(j-mid)<=48;
+        const unsigned offset=unsigned(window.origin-d*ny);
+        const bool inBand=!band || window.contains(offset);
         const bool interior=j>0 && j<=ny && i>0 && i<=nx;
         if (interior && inBand) {
             const unsigned char a=x[i-1];
@@ -358,8 +387,8 @@ __global__ void posterior(DeviceBatch b)
             belowI=ix+p.ins[a]; belowJ=jx+p.ins[a];
             curr[stride+j]=iy+ey; curr[2*stride+j]=jy+ey;
             curr[3*stride+j]=m+p.match[a][aa];
-            if (Band && abs(j-mid)==48) {
-                const float *q=b.boundary+job.boundary+10*d+(j>mid?5:0);
+            if (band && window.edge(offset)) {
+                const float *q=b.boundary+job.boundary+10*d+(window.right(offset)?5:0);
                 const float limit=total-18.f;
                 if (q[0]+m>=limit || q[1]+ix>=limit || q[2]+iy>=limit ||
                     q[3]+jx>=limit || q[4]+jy>=limit) hit=true;
@@ -380,14 +409,14 @@ __global__ void posterior(DeviceBatch b)
             }
             matrix[at]=prob;
             if (Sparse && !Trace && prob>=0.01f) ++counts[i-1];
-        } else if (Band) {
+        } else if (band) {
             belowI=belowJ=Zero;
             for (int k=1;k<4;++k) curr[k*stride+j]=Zero;
             if (interior) matrix[cell(i-1,j-1,tileCols)]=0.f;
         }
         diag=nextDiag;
         float *tmp=prev;prev=curr;curr=tmp;
-        if (Band) {
+        if (band) {
             if (__syncthreads_or(hit)) {
                 if (!j) b.results[pair].bandRetry=1;
                 return;
@@ -877,29 +906,29 @@ __global__ void pack(DeviceBatch b, unsigned capacity)
         }
     }
 }
-}
-void launchPosterior(DeviceBatch b,int jobs,int threads,int maxRows,bool band,bool trace,bool sparse)
+
+template<bool Trace, bool Sparse>
+void launchShortPasses(DeviceBatch b, int jobs, int threads, int maxRows, int guarded)
 {
-    if (!sparse && !trace) {
-        const unsigned shared=8*threads*sizeof(float);
-        if (band) {
-            posterior<true,false,false,false><<<jobs,threads,shared>>>(b);
-            posterior<false,true,false,false><<<jobs,threads,shared>>>(b);
-        } else {
-            posterior<false,false,false,false><<<jobs,threads,shared>>>(b);
-        }
+    const unsigned shared=(8*threads+(Sparse ? maxRows : 0))*sizeof(float);
+    if (!guarded) {
+        posterior<false,false,Trace,Sparse><<<jobs,threads,shared>>>(b);
         return;
     }
-    const unsigned shared=(8*threads+maxRows)*sizeof(float);
-    if (trace) {
-        if (band) {
-            posterior<true,false,true,false><<<jobs,threads,shared>>>(b);
-            posterior<false,true,true,false><<<jobs,threads,shared>>>(b);
-        } else posterior<false,false,true,false><<<jobs,threads,shared>>>(b);
-    } else if (band) {
-        posterior<true,false,false,true><<<jobs,threads,shared>>>(b);
-        posterior<false,true,false,true><<<jobs,threads,shared>>>(b);
-    } else posterior<false,false,false,true><<<jobs,threads,shared>>>(b);
+    // The radius sort places guarded jobs last. Only this suffix needs a
+    // retry launch, and all offsets into tape, CSR and path storage are absolute.
+    posterior<true,false,Trace,Sparse><<<jobs,threads,shared>>>(b);
+    b.jobs+=jobs-guarded;
+    b.results+=jobs-guarded;
+    posterior<false,true,Trace,Sparse><<<guarded,threads,shared>>>(b);
+}
+}
+
+void launchPosterior(DeviceBatch b,int jobs,int threads,int maxRows,int guarded,bool trace,bool sparse)
+{
+    if (trace) launchShortPasses<true,false>(b,jobs,threads,maxRows,guarded);
+    else if (sparse) launchShortPasses<false,true>(b,jobs,threads,maxRows,guarded);
+    else launchShortPasses<false,false>(b,jobs,threads,maxRows,guarded);
 }
 void launchRollingPosterior(DeviceBatch b,int jobs,int maxY,unsigned radius,bool trace,bool sparse)
 {

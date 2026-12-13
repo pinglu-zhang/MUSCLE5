@@ -8,15 +8,6 @@ using namespace gpu_pairs;
 
 namespace {
 
-Model loadHostPairHmmModel()
-{
-#include "hmmscores.h"
-    Model p{tSM, tSI, tSJ, tMM, tMI, tMJ, tIM, tII, tJM, tJJ, MIN_SPARSE_SCORE, {}, {}};
-    std::memcpy(p.ins, InsScore, sizeof(p.ins));
-    std::memcpy(p.match, MatchScore, sizeof(p.match));
-    return p;
-}
-
 std::size_t consistencyTileCells(const CudaDeviceProfile &profile, std::size_t residues, unsigned longest,
     bool indexed, unsigned sequences, size_t edges = 0)
 {
@@ -42,10 +33,15 @@ std::size_t consistencyTileCells(const CudaDeviceProfile &profile, std::size_t r
     return indexed ? std::max(cells, residues * longest) : cells;
 }
 
+bool deviceIterations(unsigned n, unsigned iterations)
+{
+    return iterations == 2 || (iterations == 3 && n <= 1024);
+}
+
 std::size_t consistencyEdgeLimit(MPCFlat &m, size_t &liveFree)
 {
     const unsigned n = m.GetSeqCount();
-    if (m.m_ConsistencyIterCount != 2 || n < 3)
+    if (!deviceIterations(n,m.m_ConsistencyIterCount) || n < 3)
         return 0;
     std::size_t residues = 0;
     unsigned longest = 0;
@@ -192,16 +188,18 @@ bool cudaBlockedConsistency(MPCFlat &m)
     const unsigned n = m.GetSeqCount();
     if (retained.model != &m || retained.pairs != m.m_Pairs.size())
         return false;
-    CudaBridgeSchedule plan[2];
+    const unsigned iterations = m.m_ConsistencyIterCount;
+    CudaBridgeSchedule plan[3];
     const bool exactLarge = n > 1024;
     if (exactLarge && !std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; }))
         return false;
     if (!exactLarge && n >= 48) {
-        if (!BuildCudaBridgeSchedule(m, 0, plan[0]) || !BuildCudaBridgeSchedule(m, 1, plan[1]))
-            return false;
+        for (unsigned iter = 0; iter < iterations; ++iter)
+            if (!BuildCudaBridgeSchedule(m,iter,plan[iter])) return false;
     } else if (!exactLarge) {
         // The CPU's exact pass visits every bridge in sequence order.
-        for (auto &ps : plan) {
+        for (unsigned iter = 0; iter < iterations; ++iter) {
+            auto &ps = plan[iter];
             ps.weight.assign(n, 1);
             ps.mate.assign(n, UINT_MAX);
             ps.blocked.assign(n * n, 0);
@@ -287,7 +285,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
         }
         auto &termStarts = cw.termStarts;
         unsigned termCapacity = 2 * nnz;
-        const unsigned *termBase[2] = {};
+        const unsigned *termBase[3] = {};
         if (indexed) {
             auto &offsets = cw.offsets;
             const std::size_t cells = std::size_t(residues) * n + 1;
@@ -297,12 +295,12 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 const unsigned *rows, const Entry *entries) {
                 countCsrRows(g, d, size, rows, entries, offsets.ptr);
             });
-            // Keep CUB scratch on this worker's stream across the index and both passes.
+            // Keep CUB scratch on this worker's stream across the index and all passes.
             auto &scratch = cw.sortScratch;
             scratch.reserve(std::max(csrScanBytes(unsigned(cells)), csrScanBytes(residues + 1)));
             prefixCsrRows(offsets.ptr, ds.ptr, n, residues, scratch.ptr, scratch.capacity);
             if (!exactLarge) termCapacity = 0;
-            for (unsigned iter = 0; !exactLarge && iter < 2; ++iter) {
+            for (unsigned iter = 0; !exactLarge && iter < iterations; ++iter) {
                 const auto &ids = plan[iter].active;
                 if (ids.size() == n) {
                     termBase[iter] = ds.ptr;
@@ -343,7 +341,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 cw.sortScratch.ptr, cw.sortScratch.capacity, ds.ptr);
         }
 
-        bool keepInVram = !verify;
+        // Three-pass small proteins convert the final probabilities in MPCFlat::Run.
+        // Publish that bank to the host before its single sqrtf pass.
+        bool keepInVram = !verify && iterations == 2;
         // The admission limit for a resident graph already accounts for
         // both probability buffers and two directed terms per retained edge.
         const bool admitted = CudaAdmittedClusterBytes() && profile.budgetBytes > (16ULL << 30);
@@ -367,13 +367,13 @@ bool cudaBlockedConsistency(MPCFlat &m)
             downloadSize = std::max(downloadSize, edgeBase[k+1]-edgeBase[k]);
         std::vector<float> download(keepInVram ? 0 : downloadSize);
         const bool sparsePanel = uint64_t(nnz) * 64 < uint64_t(residues) * residues;
-        for (unsigned iter = 0; iter < 2; ++iter) {
+        for (unsigned iter = 0; iter < iterations; ++iter) {
             const unsigned pairs = unsigned(m.m_Pairs.size());
             if (!verify && !CudaResidentWorker())
-                ProgressStep(0, pairs, "Consistency (%u/%u)", iter + 1, 2u);
+                ProgressStep(0, pairs, "Consistency (%u/%u)", iter + 1, iterations);
             auto &ps = plan[iter];
-            auto &src = iter ? b : a;
-            auto &dst = iter ? a : b;
+            auto &src = iter % 2 ? b : a;
+            auto &dst = iter % 2 ? a : b;
             const unsigned *bySequence = indexed ? cw.offsets.ptr : nullptr;
             if (exactLarge) {
                 gatherExactTerms(g, src.ptr, 2 * nnz);
@@ -425,7 +425,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
             }
             checkCuda(cudaStreamSynchronize(nullptr));
             if (!verify && !CudaResidentWorker())
-                ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, 2u);
+                ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, iterations);
 
             if (keepInVram) {
                 if (iter == 0)
@@ -442,7 +442,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 download.resize(downloadSize);
             }
 
-            if (!verify && !indexed && iter == 0)
+            if (!verify && !indexed && iter+1 < iterations)
                 continue;
             if (verify) {
                 m.ConsIter(iter);
@@ -455,7 +455,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
             }
             dst.download(download.data(), nnz);
             if (!verify) {
-                if (iter == 1) {
+                if (iter+1 == iterations) {
                     std::size_t cur = 0;
                     for (unsigned p = 0; p < m.m_Pairs.size(); ++p) {
                         auto &act = m.GetSparsePost(p);
@@ -486,9 +486,9 @@ bool cudaBlockedConsistency(MPCFlat &m)
                 }
             }
         }
-        (exactLarge ? CudaStats().largeConsPasses : n < 48 ? CudaStats().directConsPasses : CudaStats().blockedConsPasses) += 2u;
-        Log("CUDA %s consistency: %u sequences, %u entries, 2 iterations\n",
-            exactLarge ? "resident exact" : n < 48 ? "direct" : (indexed ? "indexed" : "blocked"), n, nnz);
+        (exactLarge ? CudaStats().largeConsPasses : n < 48 ? CudaStats().directConsPasses : CudaStats().blockedConsPasses) += iterations;
+        Log("CUDA %s consistency: %u sequences, %u entries, %u iterations\n",
+            exactLarge ? "resident exact" : n < 48 ? "direct" : (indexed ? "indexed" : "blocked"), n, nnz, iterations);
         return true;
     } catch (const std::exception &e) {
         if (checked)
@@ -500,7 +500,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
         CudaStats().blockedConsPasses += publishedPasses;
         if (!publishedPasses)
             return false;
-        for (unsigned iter = publishedPasses; iter < 2; ++iter)
+        for (unsigned iter = publishedPasses; iter < iterations; ++iter)
             m.ConsIter(iter);
         return true;
     }
@@ -547,13 +547,24 @@ void ReleasePairHmmWorkspace()
 
 void syncPairHmmModel(PairHmmWorkspace &ws)
 {
-    const Model cur = loadHostPairHmmModel();
-    if (!ws.model.ptr || !ws.hasHostModel || std::memcmp(&ws.hostModel, &cur, sizeof(Model)) != 0) {
-        ws.model.upload(&cur, 1);
-        ws.hostModel = cur;
-        ws.hasHostModel = true;
-        ws.inputEdgesReady = false;
-    }
+    // Compare the source tables in place. Small profile joins normally reuse
+    // the model and need no temporary 256 KiB match matrix.
+#include "hmmscores.h"
+    const float scores[]{tSM, tSI, tSJ, tMM, tMI, tMJ, tIM, tII, tJM, tJJ, MIN_SPARSE_SCORE};
+    static_assert(sizeof(scores) == offsetof(Model, ins), "HMM score layout");
+    Model &cur = ws.hostModel;
+    if (ws.model.ptr && ws.hasHostModel &&
+        !std::memcmp(&cur, scores, sizeof(scores)) &&
+        !std::memcmp(cur.ins, InsScore, sizeof(cur.ins)) &&
+        !std::memcmp(cur.match, MatchScore, sizeof(cur.match)))
+        return;
+    std::memcpy(&cur, scores, sizeof(scores));
+    std::memcpy(cur.ins, InsScore, sizeof(cur.ins));
+    std::memcpy(cur.match, MatchScore, sizeof(cur.match));
+    ws.hasHostModel = false;
+    ws.model.upload(&cur, 1);
+    ws.hasHostModel = true;
+    ws.inputEdgesReady = false;
 }
 
 namespace {
@@ -616,6 +627,7 @@ CudaSharedInputScope::CudaSharedInputScope(bool enable)
         WaitCudaContextWarmup();
         syncPairHmmModel(ws);
         if (!prepareResidentInput(ws)) return;
+        ws.initExp();
         // Finish the upload before workers on independent streams read the table.
         checkCuda(cudaStreamSynchronize(nullptr));
         sharedInput = &ws;
@@ -624,6 +636,14 @@ CudaSharedInputScope::CudaSharedInputScope(bool enable)
         ws.inputEdgesReady = false;
         ReportCudaFallback("shared input",e.what());
     }
+}
+
+// Workers use the same read-only host expf values as the owning stream.
+const float *pairHmmExpTable(PairHmmWorkspace &ws)
+{
+    if (sharedInput) return sharedInput->expTable.ptr;
+    ws.initExp();
+    return ws.expTable.ptr;
 }
 
 CudaSharedInputScope::~CudaSharedInputScope()
@@ -763,7 +783,7 @@ void CudaMpcPosteriors(MPCFlat &m, std::vector<byte> &done, bool showStartProgre
     }
     for (auto p : m.m_Pairs)
         pairs.push_back({p.first, p.second});
-    if (m.m_ConsistencyIterCount == 2 && n >= 3)
+    if (deviceIterations(n,m.m_ConsistencyIterCount) && n >= 3)
         retained.model = &m;
     const unsigned pairCount = unsigned(pairs.size());
     runPairHmmBatch(
@@ -847,7 +867,7 @@ bool CudaDirectConsistency(MPCFlat &m)
         return false;
     }
     const unsigned n = m.GetSeqCount(), iterations = m.m_ConsistencyIterCount;
-    if (iterations != 2) {
+    if (!deviceIterations(n,iterations)) {
         if (retained.hostSkipped && retained.model == &m)
             materializeRetainedToHost(m, retained);
         return false;
@@ -937,7 +957,7 @@ bool CudaDirectConsistency(MPCFlat &m)
                 checkCuda(cudaStreamSynchronize(nullptr));
                 if (!CudaResidentWorker()) ProgressStep(pairs - 1, pairs, "Consistency (%u/%u)", iter + 1, iterations);
             }
-            if (!verify && iter == 0 && iterations == 2)
+            if (!verify && iter+1 < iterations)
                 continue;
             dst.download(prob.data(), nnz);
             if (verify) {
@@ -952,7 +972,7 @@ bool CudaDirectConsistency(MPCFlat &m)
                                 iter, p, j, prob[k], xy.GetProb_Offset(j));
                     }
                 }
-            } else if (iter == 1 && iterations == 2) {
+            } else if (iter+1 == iterations) {
                 std::size_t cur = 0;
                 for (unsigned p = 0; p < m.m_Pairs.size(); ++p) {
                     auto &act = m.GetSparsePost(p);

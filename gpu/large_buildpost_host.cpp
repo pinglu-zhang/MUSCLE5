@@ -601,7 +601,7 @@ bool CudaResidentRefinementPosts(MPCFlat &m, bool &prepared)
     const unsigned n = m.GetSeqCount();
     prepared = m.m_RefineIterCount >= 8 &&
         (m.m_AllowFastConvergence ? n >= 8 :
-            n >= 32 && GetRequestedThreadCount() >= 2 && cache.totalEntries >= 500000) &&
+            n >= 32 && cache.totalEntries >= 500000) &&
         std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; });
     cache.prepareHostTranspose = prepared;
     return true;

@@ -8,17 +8,17 @@
  
  PProg::PProg() = default;
  PProg::~PProg() = default;
-@@ -43,6 +44,9 @@
+@@ -44,6 +45,9 @@
  #endif
  	int PairCounter = 0, LastProgress = -1;
  	float SumEA = 0;
 +	vector<byte> gpuDone;
-+	if (g_UseCudaBackend && ShowProgress && CudaProfileEnabled())
++	if (g_UseCudaBackend && CudaProfileEnabled())
 +		CudaProfilePosteriors(MSA1, MSA2, SeqIndexes1, SeqIndexes2, SparsePosts, EAs, gpuDone);
  #pragma omp parallel for num_threads(ThreadCount) if(ThreadCount > 1) schedule(dynamic, 4)
  	for (int PairIndex = 0; PairIndex < (int) PairCount; ++PairIndex)
  		{
-@@ -67,14 +71,18 @@
+@@ -68,14 +72,18 @@
  		asserta(SeqIndex1 < SeqCount1 && SeqIndex2 < SeqCount2);
  		const Sequence &X = GetGlobalInputSeqByLabel(MSA1.GetLabelStr(SeqIndex1));
  		const Sequence &Y = GetGlobalInputSeqByLabel(MSA2.GetLabelStr(SeqIndex2));

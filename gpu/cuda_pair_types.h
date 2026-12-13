@@ -37,12 +37,13 @@ struct DeviceBatch {
     float *boundary;
     char *paths;
 };
-constexpr int ExpScale = 65536;
+// Short pairs can differ by a single float ULP at a log likelihood of 8.
+constexpr int ExpScale = 1 << 20;
 constexpr int Tile = 32;
 inline unsigned tiles(int n) {return unsigned(n + Tile-1)/Tile;}
 void launchInputEdges(const Model *model, const unsigned char *letters,
     const unsigned *starts, unsigned count, Edge *edges);
-void launchPosterior(DeviceBatch, int jobs, int threads, int maxRows, bool band, bool trace, bool sparse = true);
+void launchPosterior(DeviceBatch, int jobs, int threads, int maxRows, int guarded, bool trace, bool sparse = true);
 void launchRollingPosterior(DeviceBatch, int jobs, int maxY, unsigned radius, bool trace, bool sparse = true);
 void launchBatchScores(DeviceBatch, int jobs, int maxY, bool spans);
 void launchTraceBatchPaths(DeviceBatch, unsigned jobs);

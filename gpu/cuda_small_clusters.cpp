@@ -99,13 +99,14 @@ bool CudaHostClusterWorker()
 size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
     const vector<uint64> &pairCounts, size_t first, vector<CudaClusterPosts> &banks)
 {
+    const size_t maxPairs = GetCudaDeviceProfile().pairBatchSize()/2;
     size_t end = first;
     uint64 pairs = 0, rowBudget = 0;
     do {
         const uint c = order[end];
         const uint64 n = pairCounts[c], len = owner.m_ClusterMFAs[c]->GetMaxSeqLength();
         // Bound the resident host CSR window independently of the number of clusters.
-        if (end > first && (pairs+n > 4096 || rowBudget+n*len > 4*1024*1024)) break;
+        if (end > first && (pairs+n > maxPairs || rowBudget+n*len > maxPairs*512)) break;
         pairs += n;
         rowBudget += n*len;
         ++end;
@@ -148,7 +149,7 @@ size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
     vector<byte> done;
     vector<Result> results(work.size());
     vector<std::unique_ptr<SavedCsr>> chunks;
-    runPairHmmBatch(seqs,work,done,PairHmmMode::Profile,false,true,nullptr,
+    runPairHmmBatch(seqs,work,done,PairHmmMode::SmallCluster,false,true,nullptr,
         [&](unsigned k,const Job &job,const Result &result,
             const unsigned *rows,const Entry *entries,const char *) {
             const auto loc = locations[k];
@@ -169,7 +170,8 @@ size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
             edgeBase[k+1] = unsigned(totalEdges);
         }
         const unsigned edges = edgeBase.back(), residues = residueStart.back();
-        const bool consistent = totalEdges <= INT_MAX/2 && edges && owner.m_MPC.m_ConsistencyIterCount == 2 &&
+        const unsigned iterations = owner.m_MPC.m_ConsistencyIterCount;
+        const bool consistent = totalEdges <= INT_MAX/2 && edges && (iterations == 2 || iterations == 3) &&
             done.size() == work.size() && std::find(done.begin(),done.end(),0) == done.end();
         auto &ws = consWorkspace();
         auto describe = [&](const SavedCsr &chunk) {
@@ -208,8 +210,10 @@ size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
                 ws.sortScratch.ptr,ws.sortScratch.capacity,ws.ds.ptr);
             DeviceBuffer<float> inv;
             inv.upload(invSize.data(),residues);
-            runClusterIteration(g,inv.ptr,ws.a.ptr,ws.b.ptr,edges);
-            runClusterIteration(g,inv.ptr,ws.b.ptr,ws.a.ptr,edges);
+            for (unsigned k = 0; k < iterations; ++k) {
+                runClusterIteration(g,inv.ptr,ws.a.ptr,ws.b.ptr,edges);
+                ws.a.swap(ws.b);
+            }
             checkCuda(cudaGetLastError());
         }
         auto &host = pairHmmWorkspace();
@@ -255,7 +259,7 @@ size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
         if (consistent) {
             for (auto &bank : banks) {
                 bank.consistent = bank.reps.size() >= 3;
-                if (bank.consistent) CudaStats().directConsPasses += 2;
+                if (bank.consistent) CudaStats().directConsPasses += iterations;
             }
         }
     } catch (const std::exception &e) {
@@ -291,7 +295,7 @@ bool CudaTakeClusterConsistency(MPCFlat &m)
     auto &bank = *g_CudaClusterPosts;
     if (!bank.consistent) return false;
     if (!bank.expected.empty()) {
-        for (unsigned iter = 0; iter < 2; ++iter) m.ConsIter(iter);
+        for (unsigned iter = 0; iter < m.m_ConsistencyIterCount; ++iter) m.ConsIter(iter);
         for (unsigned p = 0; p < bank.expected.size(); ++p) {
             const auto &mx = m.GetSparsePost(p);
             const auto &expected = bank.expected[p];

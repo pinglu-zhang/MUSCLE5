@@ -15,6 +15,8 @@ struct CudaClusterResult {
 void CudaClusterScores(const BatchHmmTask *tasks, size_t n, bool batch8, bool spans,
     bool trace, vector<CudaClusterResult> &results, float minPathEA = -1.f, bool waitForDevice = false);
 
+size_t CudaScoreBatchSize();
+
 template<bool WantSpan, class Save>
 void ScoreCudaBatchHmmTasks(BatchHmmTask *tasks, size_t count, uint threads, Save save)
 {
@@ -30,7 +32,7 @@ void ScoreCudaBatchHmmTasks(BatchHmmTask *tasks, size_t count, uint threads, Sav
             return;
         }
     for (size_t first = 0; first < count; ) {
-        const size_t n = std::min(size_t(4096), count-first);
+        const size_t n = std::min(CudaScoreBatchSize(), count-first);
         BatchHmmTask *chunk = tasks+first;
         vector<CudaClusterResult> results;
         CudaClusterScores(chunk, n, true, WantSpan, false, results);
@@ -53,6 +55,10 @@ void ScoreCudaBatchHmmTasks(BatchHmmTask *tasks, size_t count, uint threads, Sav
 
 class UClust;
 class EACluster;
+class USorter;
+void CudaClusterFragments(UClust &u, const std::vector<unsigned> &queries,
+    const std::vector<std::vector<unsigned>> &ranks, bool packets, float minEA);
+void CudaRefineMemberPaths(UClust &u, const USorter &index, const std::vector<unsigned> &length);
 bool CudaRunUClust(UClust &u, const std::vector<unsigned> &order, unsigned maxRejects);
 bool CudaRunEACluster(EACluster &ec, float minEA);
 
@@ -62,7 +68,7 @@ struct CudaShardTrial {
     std::string path;
 };
 void CudaShardWordOverlaps(const std::vector<std::vector<unsigned>> &words, unsigned dictSize,
-    std::vector<unsigned> &overlaps);
+    std::vector<unsigned> &overlaps, std::vector<unsigned> &packed);
 void CudaPrefetchShard(const MultiSequence &input, const std::vector<unsigned> &queries,
     const std::vector<std::vector<unsigned>> &targets, const std::vector<float> &minEA,
     bool batchHmm, std::vector<std::vector<CudaShardTrial>> &out);

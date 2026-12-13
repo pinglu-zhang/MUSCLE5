@@ -27,7 +27,7 @@ struct WordTile {
 };
 
 void launchUSorterCountWordsBatch(const WordTile *tiles, unsigned indexSize, unsigned queryCount,
-    const unsigned *offsets, const std::uint16_t *words, const std::uint16_t *mults, unsigned *counts);
+    const unsigned *queries, unsigned *counts);
 void launchUSorterRank(const unsigned *counts, unsigned indexSize, unsigned queryCount,
     unsigned limit, USorterGpuCand *scratch, USorterGpuCand *ranked, const unsigned *overlaps = nullptr,
     const unsigned *added = nullptr, const unsigned *prefixes = nullptr, unsigned addedCount = 0);
@@ -84,8 +84,51 @@ bool CudaUSorterSearchSingle(
 unsigned CudaRankWordCounts(const unsigned *counts, unsigned size, unsigned limit, unsigned *order);
 
 // Return up to limit qualifying entries per query, in stock partition order.
+std::size_t CudaRankBatchSize(std::size_t targets);
 bool CudaUSorterRankBatch(const USorter &us, const unsigned char *const *queries,
-    const unsigned *lengths, unsigned count, unsigned limit, std::vector<USorterGpuCand> &ranks);
+    const unsigned *lengths, unsigned count, unsigned limit, std::vector<USorterGpuCand> &ranks,
+    const std::vector<unsigned> *packed = nullptr);
+// All prefix revisions for a batch use the same intra-query overlap matrix.
 bool CudaUSorterRankAdded(const USorter &us, unsigned count, unsigned limit,
     const std::vector<unsigned> &overlaps, const std::vector<unsigned> &added,
     const std::vector<unsigned> &prefixes, std::vector<USorterGpuCand> &ranks);
+
+class MultiSequence;
+bool CudaNormalizedRanks(const USorter &index, const MultiSequence &seqs,
+    const std::vector<unsigned> &lengths, const std::vector<unsigned> &queries,
+    unsigned limit, std::vector<std::vector<unsigned>> &ranks);
+
+namespace gpu_pairs {
+struct WordTarget {
+    unsigned id, lengthIndex;
+};
+struct WordQuery {
+    unsigned id, lengthIndex, first, end;
+};
+void launchNormalizedRanks(const std::size_t *offsets, const unsigned *postings,
+    const WordTarget *targets, unsigned n, const float *scales, unsigned stride,
+    const unsigned *words, const WordQuery *queries, unsigned count, unsigned limit,
+    unsigned blocks, unsigned long long *counts, unsigned *touched, unsigned *out);
+}
+
+struct SparseDistEdge;
+bool CudaProteinGuideScores(const std::vector<std::vector<unsigned char>> &letters, const int score[][21],
+    const std::vector<SparseDistEdge> &edges, std::vector<int> &best);
+
+namespace gpu_pairs {
+struct GuidePair { unsigned x, y, index; };
+void launchProteinGuide(const unsigned char *letters, const size_t *offsets,
+    const int *score, const GuidePair *pairs, unsigned count, unsigned columns, int *best);
+}
+
+namespace gpu_pairs {
+struct SeedHit { unsigned Seq, Pos; };
+struct SeedWord { unsigned pos, first, count, span; };
+void launchSeedRanks(const unsigned char *letters, const size_t *offsets, const int *score,
+    const int *penalty, const SeedHit *index, const SeedWord *words, const unsigned *starts,
+    unsigned n, unsigned blocks, unsigned long long *best, unsigned *touched, unsigned *ranks);
+}
+bool CudaProteinGuideRows(const std::vector<std::vector<unsigned char>> &letters,
+    const int score[][21], const std::vector<int> &penalty,
+    const std::vector<std::vector<gpu_pairs::SeedHit>> &index, unsigned maxHits,
+    const std::vector<unsigned> &anchors, std::vector<std::vector<unsigned>> &rows);

@@ -39,6 +39,9 @@ __global__ void expandProfileMaps(const unsigned *masks, unsigned n1, unsigned n
     }
 }
 
+// Wide profiles have enough independent rows to assign one warp per row.
+// Walk each CSR list just once rather than scanning it again for each tile.
+template<bool Wide>
 __global__ void accumPosteriorFlat3Kernel(
     unsigned cols1, unsigned cols2,
     unsigned u1Count, unsigned stridePos2,
@@ -46,22 +49,32 @@ __global__ void accumPosteriorFlat3Kernel(
     const std::int16_t * __restrict__ col1ToPos1,
     const std::uint32_t * __restrict__ pos2ToCol2,
     const PProgPairDesc * __restrict__ pairs,
-    float * __restrict__ d_post)
+    float * __restrict__ d_post, const ProfileJoin *batch)
 {
     __shared__ float sRow[kPostWarpsPerBlock][kPostCol2Tile];
 
+    if (batch) {
+        const ProfileJoin job = batch[blockIdx.x];
+        cols1 = job.lx;
+        cols2 = job.ly;
+        pairs += job.firstPair;
+        pairCount = job.pairCount;
+        d_post += job.post;
+    }
     const unsigned warpId = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned col1 = blockIdx.y * kPostWarpsPerBlock + warpId;
-    const unsigned col2Base = blockIdx.x * kPostCol2Tile;
-    const unsigned col2Limit = (col2Base + kPostCol2Tile < cols2) ? (col2Base + kPostCol2Tile) : cols2;
+    const unsigned col2Base = Wide ? 0 : blockIdx.x * kPostCol2Tile;
+    const unsigned col2Limit = Wide ? cols2 : min(cols2, col2Base+kPostCol2Tile);
     const unsigned tileWidth = (col2Base < cols2) ? (col2Limit - col2Base) : 0u;
 
-    for (unsigned c = lane; c < kPostCol2Tile; c += 32u)
-        sRow[warpId][c] = 0.0f;
+    if (!Wide)
+        for (unsigned c = lane; c < kPostCol2Tile; c += 32u)
+            sRow[warpId][c] = 0.0f;
     __syncwarp();
 
     if (col1 < cols1 && tileWidth > 0) {
+        float *row = Wide ? d_post + size_t(col1)*cols2 : sRow[warpId];
         const std::int16_t *pos1Row = col1ToPos1 + std::size_t(col1) * u1Count;
         for (unsigned p = 0; p < pairCount; ++p) {
             const PProgPairDesc desc = pairs[p];
@@ -77,12 +90,14 @@ __global__ void accumPosteriorFlat3Kernel(
                     const unsigned col2 = map2[e.col];
                     const unsigned rel = col2 - col2Base;
                     if (rel < tileWidth && e.p >= desc.minProb) {
-                        sRow[warpId][rel] = __fadd_rn(sRow[warpId][rel], e.p);
+                        const float p = desc.soften ? __fsqrt_rn(__fmul_rn(e.p,__fsqrt_rn(e.p))) : e.p;
+                        row[rel] = __fadd_rn(row[rel], p);
                     }
                 }
                 __syncwarp();
             }
         }
+        if (Wide) return;
         float *outRow = d_post + std::size_t(col1) * cols2 + col2Base;
         for (unsigned c = lane; c < tileWidth; c += 32u)
             outRow[c] = sRow[warpId][c];
@@ -90,7 +105,7 @@ __global__ void accumPosteriorFlat3Kernel(
 }
 
 __device__ void tracePackedPath(unsigned lx, unsigned ly, unsigned tileCols,
-    const std::uint64_t *tb, char *path, unsigned *pathLen)
+    const std::uint64_t *tb, char *path, unsigned *pathLen, const float *support)
 {
     unsigned r = lx, c = ly, n = 0;
     while (r || c) {
@@ -105,7 +120,7 @@ __device__ void tracePackedPath(unsigned lx, unsigned ly, unsigned tileCols,
         }
         if (step != 'Y') --r;
         if (step != 'X') --c;
-        path[n++] = step;
+        path[n++] = support && step == 'B' && !support[size_t(r)*ly+c] ? 'U' : step;
     }
     *pathLen = n;
 }
@@ -332,9 +347,24 @@ __global__ void wavefrontAlnFlatKernel(
     std::uint64_t * __restrict__ d_tbPacked,
     char * __restrict__ d_revPath,
     unsigned * __restrict__ d_pathLen,
-    float * __restrict__ d_score)
+    float * __restrict__ d_score, const ProfileJoin *batch, bool splitUnsupported)
 {
     extern __shared__ float sPost[];
+    if (batch) {
+        const ProfileJoin job = batch[blockIdx.x];
+        lx = job.lx;
+        ly = job.ly;
+        tileRows = (lx+31)/32;
+        tileCols = (ly+31)/32;
+        d_post += job.post;
+        bottomEdge += job.path;
+        rightEdge += job.path;
+        corners += job.tiles;
+        d_tbPacked += size_t(job.tiles)*32;
+        d_revPath += job.path;
+        d_pathLen += blockIdx.x;
+        d_score += blockIdx.x;
+    }
     const unsigned warpId = threadIdx.x >> 5;
     const unsigned numWarps = blockDim.x >> 5;
     const unsigned lj = threadIdx.x & 31u;
@@ -427,7 +457,7 @@ __global__ void wavefrontAlnFlatKernel(
     }
 
     if (threadIdx.x == 0u)
-        tracePackedPath(lx,ly,tileCols,d_tbPacked,d_revPath,d_pathLen);
+        tracePackedPath(lx,ly,tileCols,d_tbPacked,d_revPath,d_pathLen,splitUnsupported ? d_post : nullptr);
 }
 
 __global__ void computeCrossScoresKernel(
@@ -444,6 +474,25 @@ __global__ void computeCrossScoresKernel(
 }
 
 } // namespace
+
+void launchProfileBatch(const ProfileJoin *jobs, unsigned count, unsigned maxRows,
+    const std::int16_t *left, const std::uint32_t *right, const PProgPairDesc *pairs,
+    float *post, float *bottom, float *edge, float *corners, std::uint64_t *tb,
+    char *output, bool splitUnsupported)
+{
+    // Each warp projects one row. The maps in this layout start at the
+    // absolute offsets in each pair descriptor, with unit column stride.
+    const dim3 grid(count, (maxRows+kPostWarpsPerBlock-1)/kPostWarpsPerBlock);
+    accumPosteriorFlat3Kernel<true><<<grid,kPostWarpsPerBlock*32>>>(
+        0,0,1,1,0,left,right,pairs,post,jobs);
+    checkCuda(cudaGetLastError());
+    constexpr unsigned warps = 4;
+    wavefrontAlnFlatKernel<<<count,warps*32,warps*32*33*sizeof(float)>>>(
+        post,0,0,0,0,bottom,edge,corners,tb,output+8*count,
+        reinterpret_cast<unsigned *>(output),reinterpret_cast<float *>(output+4*count),
+        jobs,splitUnsupported);
+    checkCuda(cudaGetLastError());
+}
 
 void launchProfileMaps(const unsigned *masks, unsigned n1, unsigned n2, unsigned cols1,
     unsigned cols2, unsigned stridePos2, std::int16_t *left, std::uint32_t *right, unsigned *leftInverse)
@@ -464,12 +513,36 @@ void launchAccumPosteriorFlat3(
 {
     const dim3 grid((cols2 + kPostCol2Tile - 1u) / kPostCol2Tile,
                     (cols1 + kPostWarpsPerBlock - 1u) / kPostWarpsPerBlock);
-    accumPosteriorFlat3Kernel<<<grid, kPostWarpsPerBlock * 32u>>>(
+    if (grid.x >= 16 && cols1 >= 2048) {
+        checkCuda(cudaMemsetAsync(d_post,0,size_t(cols1)*cols2*sizeof(float)));
+        accumPosteriorFlat3Kernel<true><<<dim3(1,grid.y), kPostWarpsPerBlock*32>>>(
+            cols1, cols2, u1Count, stridePos2, pairCount, col1ToPos1, pos2ToCol2, pairs, d_post, nullptr);
+    } else accumPosteriorFlat3Kernel<false><<<grid, kPostWarpsPerBlock * 32u>>>(
         cols1, cols2, u1Count, stridePos2, pairCount,
-        col1ToPos1, pos2ToCol2, pairs, d_post);
+        col1ToPos1, pos2ToCol2, pairs, d_post, nullptr);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(err));
+}
+
+// Only the contracted refinement tree splits unsupported diagonal ties.
+// Mark them after traceback, preserving both the DP score and the chosen path.
+__global__ void markUnsupportedKernel(const float *post, unsigned x, unsigned y,
+    char *path, const unsigned *length)
+{
+    const unsigned width = y;
+    for (unsigned k = 0; k < *length; ++k) {
+        const char step = path[k];
+        x -= step != 'Y';
+        y -= step != 'X';
+        if (step == 'B' && post[size_t(x)*width+y] == 0.f) path[k] = 'U';
+    }
+}
+
+void markUnsupported(const float *post, unsigned lx, unsigned ly, char *revPath, const unsigned *length)
+{
+    markUnsupportedKernel<<<1,1>>>(post,lx,ly,revPath,length);
+    checkCuda(cudaGetLastError());
 }
 
 void launchWavefrontAlnFlat(
@@ -520,7 +593,7 @@ void launchWavefrontAlnFlat(
     wavefrontAlnFlatKernel<<<1, warps * 32u, smemBytes>>>(
         d_post, lx, ly, tileRows, tileCols,
         d_bottomEdge, d_rightEdge, d_corners,
-        d_tbPacked, d_revPath, d_pathLen, d_score);
+        d_tbPacked, d_revPath, d_pathLen, d_score, nullptr, false);
     if (oldPath)
         computeCrossScoresKernel<<<1,64>>>(d_post,lx,ly,oldPath,oldLen,d_revPath,d_pathLen,cross);
     const cudaError_t err = cudaGetLastError();

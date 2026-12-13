@@ -32,7 +32,7 @@
  	// Amortize the transpose over repeated, large profile comparisons.
  	// Consistency has finished, so its inactive value arrays can be reused.
  	if (m_RefineIterCount < 8 || m_ConsistencyIterCount == 0 ||
-@@ -153,6 +165,11 @@
+@@ -155,6 +167,11 @@
  void MPCFlat::BuildRefinementPost(const MultiSequence &MSA1, const MultiSequence &MSA2,
    float *Post)
  	{

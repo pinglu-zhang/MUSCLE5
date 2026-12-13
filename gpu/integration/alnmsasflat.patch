@@ -1,21 +1,86 @@
 --- src/alnmsasflat.cpp
 +++ integration/alnmsasflat.cpp
-@@ -1,5 +1,7 @@
- #include "muscle.h"
- #include "pprog.h"
+@@ -2,0 +3,2 @@
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
- #include "alnrowavx2.h"
- 
- namespace
-@@ -187,6 +189,10 @@
- 	const uint PairCount = SIZE(SeqIndexes1);
- 	asserta(SIZE(SeqIndexes2) == PairCount);
- 
+@@ -14,0 +17,8 @@
++		auto mapRow = [&](uint row, vector<uint> &columns)
++			{
++			const Sequence &s = *MSA.GetSequence(row);
++			if (g_UseCudaBackend)
++				gpu_pairs::profileColumns(s.GetCharPtr(), s.GetLength(), columns);
++			else
++				s.GetPosToCol(columns);
++			};
+@@ -26 +36 @@
+-					MSA.GetSequence(row)->GetPosToCol(Maps.back());
++					mapRow(row, Maps.back());
+@@ -35 +45 @@
+-				if (Maps[row].empty()) MSA.GetSequence(row)->GetPosToCol(Maps[row]);
++				if (Maps[row].empty()) mapRow(row, Maps[row]);
+@@ -130 +140 @@
+-	struct Entry { uint Column; float Prob; };
++	using Entry = CudaProfileTerm;
+@@ -162,24 +172,33 @@
+-	const size_t Width = size_t(NY)+1;
+-	vector<float> PostRow(NY), Row(Width);
+-	const bool compressed = (uint64(NX) + 1) * Width > 32ULL * 1024 * 1024;
+-	char *TB = compressed ? nullptr : AllocTB(NX,NY);
+-	vector<char> RowTB(compressed ? Width : 0);
+-	CompressedTraceback trace;
+-	if (TB) std::memset(TB,'Y',Width);
+-	for (uint i = 0; i < NX; ++i)
+-		{
+-		const size_t Begin = Offsets[i], End = Offsets[size_t(i)+1];
+-		for (size_t k = Begin; k < End; ++k)
+-			PostRow[Entries[k].Column] += Entries[k].Prob;
+-		char *steps = compressed ? RowTB.data() : TB + (size_t(i) + 1)*Width;
+-		alnrow::StepRow<true>(PostRow.data(),NY,Row.data(),steps);
+-		if (compressed) trace.Append(RowTB);
+-		for (size_t k = Begin; k < End; ++k)
+-			PostRow[Entries[k].Column] = 0.0f;
+-		}
+-	if (compressed)
+-		trace.Trace(NX,NY,Path);
+-	else
+-		{
+-		TraceBackFlat(TB,NX,NY,Path);
+-		myfree(TB);
++	const bool sparse = g_UseCudaBackend && Entries.size() < uint64(NX)*NY/32;
++	if (sparse)
++		CudaSparseProfileTrace(NX, NY, Offsets, Entries, Path);
++	if (!sparse || getenv("MUSCLE_CUDA_VERIFY"))
++		{
++		string Expected;
++		if (sparse) Expected.swap(Path);
++		const size_t Width = size_t(NY)+1;
++		vector<float> PostRow(NY), Row(Width);
++		const bool compressed = (uint64(NX) + 1) * Width > 32ULL * 1024 * 1024;
++		char *TB = compressed ? nullptr : AllocTB(NX,NY);
++		vector<char> RowTB(compressed ? Width : 0);
++		CompressedTraceback trace;
++		if (TB) std::memset(TB,'Y',Width);
++		for (uint i = 0; i < NX; ++i)
++			{
++			const size_t Begin = Offsets[i], End = Offsets[size_t(i)+1];
++			for (size_t k = Begin; k < End; ++k)
++				PostRow[Entries[k].Column] += Entries[k].Prob;
++			char *steps = compressed ? RowTB.data() : TB + (size_t(i) + 1)*Width;
++			alnrow::StepRow<true>(PostRow.data(),NY,Row.data(),steps);
++			if (compressed) trace.Append(RowTB);
++			for (size_t k = Begin; k < End; ++k)
++				PostRow[Entries[k].Column] = 0.0f;
++			}
++		if (compressed)
++			trace.Trace(NX,NY,Path);
++		else
++			{
++			TraceBackFlat(TB,NX,NY,Path);
++			myfree(TB);
++			}
++		if (sparse && Expected != Path) Die("CUDA sparse profile trace mismatch (%u x %u)", NX, NY);
+@@ -218,0 +238,4 @@
 +	float deviceEA;
 +	if (g_UseCudaBackend && CudaProfileEnabled() &&
-+	  CudaAlignMSAsFlat(*this, ProgressStr, MSA1, MSA2, SeqIndexes1, SeqIndexes2, Path, deviceEA))
++	  CudaAlignMSAsFlat(*this, ProgressStr, MSA1, MSA2, SeqIndexes1, SeqIndexes2, Path, deviceEA, !m_RefinementGroups.empty()))
 +		return deviceEA;
- 	vector<MySparseMx *> SparseMxs;
- 	float AvgEA = GetPostPairsAlignedFlat(ProgressStr, MSA1, MSA2,
- 	  SeqIndexes1, SeqIndexes2, SparseMxs);

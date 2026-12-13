@@ -45,13 +45,19 @@ struct CudaDeviceProfile {
     {
         return AdaptiveVramReserveBytes(std::size_t(hardware.l2CacheSize) * 3, 4, 2, 112);
     }
+    std::size_t pairBatchSize() const
+    {
+        // Keep multiple waves of short jobs ready without increasing the DP
+        // footprint on smaller devices. Individual launches also obey cell limits.
+        return ClampCudaSize(budgetBytes >> 20, 4096, 131072);
+    }
     std::size_t workerScratchBytes() const
     {
-        return AdaptiveVramReserveBytes(budgetBytes, 32, 512, 2048);
+        return AdaptiveVramReserveBytes(budgetBytes, 32, 512, 3072);
     }
     unsigned workerCap(bool sustained = false) const
     {
-        return unsigned(std::max(2, std::min(16, hardware.multiProcessorCount / (sustained ? 13 : 12))));
+        return unsigned(std::max(2, std::min(24, hardware.multiProcessorCount / (sustained ? 10 : 9))));
     }
 };
 
@@ -122,16 +128,25 @@ struct CudaBatchStats {
     std::atomic<std::size_t> retries{0};
 };
 
+struct CudaBandStats {
+    std::atomic<std::size_t> attempts{0}, retries{0};
+    std::atomic<std::size_t> wideAccepted{0}, mixedBatches{0};
+};
+
 struct CudaRuntimeStats {
     CudaBatchStats post;
     CudaBatchStats center;
     CudaBatchStats score;
+    CudaBandStats mpcBand, clusterBand, pprogBand;
     std::atomic<unsigned> directConsPasses{0};
     std::atomic<unsigned> blockedConsPasses{0};
     std::atomic<unsigned> largeConsPasses{0};
     std::atomic<std::size_t> buildPostCalls{0};
     std::atomic<std::size_t> buildPostCandidates{0};
     std::atomic<std::size_t> pprogJoins{0};
+    std::atomic<std::size_t> sparseProfileJoins{0};
+    std::atomic<std::size_t> batchedProfileJoins{0};
+    std::atomic<std::size_t> profileBatches{0};
     std::atomic<std::size_t> eaDistBatches{0};
     std::atomic<std::size_t> usorterBatches{0};
     std::atomic<std::size_t> transAlnCalls{0};

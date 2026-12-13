@@ -36,7 +36,28 @@
  	m_MSA = &MSA;
  	m_ExtendedMSA = nullptr;
  	m_MSAColCount = MSA.GetColCount();
-@@ -663,6 +668,9 @@
+@@ -347,0 +353,20 @@
++	}
++
++void CudaPlaceResidues(const TransAln &ta, uint row, char *wrapped)
++	{
++	auto put = [&](uint col, char letter) { wrapped[size_t(col)+col/80] = letter; };
++	auto backbone = [&](uint col) { return ta.m_InsertStart[col]+ta.m_MSAColToMaxInserts[col]; };
++	if (row < ta.GetMSACount())
++		{
++		const char *seq = ta.GetMSASeq(row).GetCharPtr();
++		for (uint col : ta.m_PosToCol[row]) put(backbone(col),seq[col]);
++		return;
++		}
++	const auto &fresh = ta.m_FreshRows[row-ta.GetMSACount()];
++	const char *seq = fresh.Seq->GetCharPtr();
++	WalkFreshPath(fresh,ta.m_PosToCol[fresh.MSAIndex],ta.m_MSAColCount,
++	  [&](uint col, uint pos) { put(backbone(col),seq[pos]); },
++	  [&](uint col, uint pos, uint count)
++		{
++		for (uint k = 0; k < count; ++k) put(ta.m_InsertStart[col]+k,seq[pos+k]);
++		});
+@@ -663,6 +688,9 @@
  
  void TransAln::MakeExtendedMSA()
  	{

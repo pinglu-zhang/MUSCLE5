@@ -1,9 +1,11 @@
 #include "muscle.h"
 #include "usorter.h"
 #include "sort.h"
+#include "upgma5.h"
 #include "cuda_core.h"
 #include "cuda_usorter.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -80,18 +82,9 @@ struct GpuUSorterInstance {
     std::vector<std::uint16_t> encodeScratch;
     std::vector<std::uint16_t> touchedWords;
 
-    std::uint32_t *d_qOffsets = nullptr;
-    std::size_t d_qOffsetsCap = 0;
-    std::uint16_t *d_qWords = nullptr;
-    std::uint16_t *d_qMults = nullptr;
-    std::size_t d_qTermsCap = 0;
-    std::uint32_t *d_outU = nullptr;
-    std::size_t d_outUCap = 0;
-
-    unsigned *d_maxU = nullptr;
-    unsigned *d_candCounts = nullptr;
-    USorterGpuCand *d_cands = nullptr;
-    std::size_t d_queryMetaCap = 0;
+    StreamBuffer<unsigned> queries, counts, maxU, candCounts;
+    StreamBuffer<USorterGpuCand> cands;
+    bool overlapsUploaded = false;
 
     PinnedHostBuffer<std::uint32_t> h_outU;
     PinnedHostBuffer<unsigned> h_maxU;
@@ -107,11 +100,6 @@ struct GpuUSorterInstance {
         touchedWords.reserve(1024);
     }
 
-    ~GpuUSorterInstance()
-    {
-        freeDevice();
-    }
-
     void freeDevice()
     {
         tiles.clear();
@@ -121,13 +109,11 @@ struct GpuUSorterInstance {
         overlaps.clear();
         added.clear();
         prefixes.clear();
-        if (d_qOffsets) { safeCudaFree(d_qOffsets); d_qOffsets = nullptr; }
-        if (d_qWords) { safeCudaFree(d_qWords); d_qWords = nullptr; }
-        if (d_qMults) { safeCudaFree(d_qMults); d_qMults = nullptr; }
-        if (d_outU) { safeCudaFree(d_outU); d_outU = nullptr; }
-        if (d_maxU) { safeCudaFree(d_maxU); d_maxU = nullptr; }
-        if (d_candCounts) { safeCudaFree(d_candCounts); d_candCounts = nullptr; }
-        if (d_cands) { safeCudaFree(d_cands); d_cands = nullptr; }
+        queries.clear();
+        counts.clear();
+        maxU.clear();
+        candCounts.clear();
+        cands.clear();
         h_outU.clear();
         h_maxU.clear();
         h_candCounts.clear();
@@ -135,10 +121,6 @@ struct GpuUSorterInstance {
         h_outUValid = false;
         lastQueryCount = 0;
         lastIndexSize = 0;
-        d_qOffsetsCap = 0;
-        d_qTermsCap = 0;
-        d_outUCap = 0;
-        d_queryMetaCap = 0;
         syncedTargetCount = 0;
     }
 
@@ -206,105 +188,58 @@ bool runCountAndExtractLocked(
     const unsigned *queryLens,
     unsigned queryCount,
     unsigned baseIndexSize,
-    bool extractCands, unsigned rankLimit = 0)
+    bool extractCands, unsigned rankLimit = 0, const std::vector<unsigned> *packed = nullptr)
 {
-    std::vector<std::uint32_t> qOffsets(queryCount + 1, 0);
-    std::vector<std::uint16_t> qWords;
-    std::vector<std::uint16_t> qMults;
-    qWords.reserve(std::size_t(queryCount) * 320u);
-    qMults.reserve(std::size_t(queryCount) * 320u);
-
-    for (unsigned q = 0; q < queryCount; ++q) {
-        qOffsets[q] = std::uint32_t(qWords.size());
-        const unsigned len = queryLens[q];
-        if (len < inst.wordLen)
-            continue;
-        if (len > 65535u)
-            return false;
-        const unsigned char *s = querySeqs[q];
-        inst.touchedWords.clear();
-        const unsigned wc = len + 1u - inst.wordLen;
-        for (unsigned i = 0; i < wc; ++i) {
-            const unsigned w = encodeUSorterWord(s + i, inst.wordLen);
-            if (w < inst.dictSize) {
-                if (inst.encodeScratch[w]++ == 0)
+    if (*std::max_element(queryLens,queryLens+queryCount) > 65535u) return false;
+    // Offsets address the same buffer as the (multiplicity, word) pairs.
+    // Strided windows already encoded them when building the overlap matrix.
+    std::vector<unsigned> local;
+    if (!packed) {
+        local.reserve(queryCount*size_t(320) + 1);
+        local.resize(queryCount+1);
+        for (unsigned q = 0; q < queryCount; ++q) {
+            local[q] = unsigned(local.size());
+            const unsigned len = queryLens[q];
+            const auto *s = querySeqs[q];
+            inst.touchedWords.clear();
+            for (unsigned i = 0; i+inst.wordLen <= len; ++i) {
+                const unsigned w = encodeUSorterWord(s+i,inst.wordLen);
+                if (w < inst.dictSize && !inst.encodeScratch[w]++)
                     inst.touchedWords.push_back(std::uint16_t(w));
             }
+            for (std::uint16_t w : inst.touchedWords) {
+                local.push_back((unsigned(inst.encodeScratch[w])<<16) | w);
+                inst.encodeScratch[w] = 0;
+            }
         }
-        for (std::uint16_t w : inst.touchedWords) {
-            qWords.push_back(w);
-            qMults.push_back(inst.encodeScratch[w]);
-            inst.encodeScratch[w] = 0;
-        }
+        local[queryCount] = unsigned(local.size());
+        packed = &local;
     }
-    qOffsets[queryCount] = std::uint32_t(qWords.size());
 
     EnsureCudaDeviceSelected();
     inst.syncToDevice();
-
-    if (queryCount + 1 > inst.d_qOffsetsCap) {
-        if (inst.d_qOffsets) { safeCudaFree(inst.d_qOffsets); inst.d_qOffsets = nullptr; }
-        inst.d_qOffsetsCap = std::max<std::size_t>(queryCount + 1, 512);
-        checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_qOffsets),
-            inst.d_qOffsetsCap * sizeof(std::uint32_t)));
-    }
-    const std::size_t offBytes = (queryCount + 1) * sizeof(std::uint32_t);
-    checkCuda(cudaMemcpy(inst.d_qOffsets, qOffsets.data(), offBytes, cudaMemcpyHostToDevice));
-    CudaStats().bytesToDevice += offBytes;
-
-    const std::size_t totalTerms = qWords.size();
-    if (totalTerms > inst.d_qTermsCap) {
-        if (inst.d_qWords) { safeCudaFree(inst.d_qWords); inst.d_qWords = nullptr; }
-        if (inst.d_qMults) { safeCudaFree(inst.d_qMults); inst.d_qMults = nullptr; }
-        inst.d_qTermsCap = std::max<std::size_t>(totalTerms, 65536);
-        checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_qWords),
-            inst.d_qTermsCap * sizeof(std::uint16_t)));
-        checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_qMults),
-            inst.d_qTermsCap * sizeof(std::uint16_t)));
-    }
-    if (totalTerms) {
-        const std::size_t termBytes = totalTerms * sizeof(std::uint16_t);
-        checkCuda(cudaMemcpy(inst.d_qWords, qWords.data(), termBytes, cudaMemcpyHostToDevice));
-        checkCuda(cudaMemcpy(inst.d_qMults, qMults.data(), termBytes, cudaMemcpyHostToDevice));
-        CudaStats().bytesToDevice += 2 * termBytes;
-    }
-
+    inst.queries.upload(packed->data(),packed->size());
+    inst.overlapsUploaded = false;
     const std::size_t totalOut = std::size_t(queryCount) * baseIndexSize;
-    if (totalOut > inst.d_outUCap) {
-        if (inst.d_outU) { safeCudaFree(inst.d_outU); inst.d_outU = nullptr; }
-        inst.d_outUCap = std::max({totalOut, inst.d_outUCap+inst.d_outUCap/2, size_t(256*1024)});
-        checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_outU),
-            inst.d_outUCap * sizeof(std::uint32_t)));
-    }
-
-    gpu_pairs::launchUSorterCountWordsBatch(
-        inst.descriptors.ptr, baseIndexSize, queryCount,
-        inst.d_qOffsets, inst.d_qWords, inst.d_qMults, inst.d_outU);
+    inst.counts.reserve(totalOut);
+    gpu_pairs::launchUSorterCountWordsBatch(inst.descriptors.ptr,baseIndexSize,queryCount,
+        inst.queries.ptr,inst.counts.ptr);
 
     if (rankLimit) {
         const size_t returned = size_t(queryCount)*rankLimit;
         inst.rankScratch.reserve(totalOut);
         inst.ranked.reserve(returned);
-        gpu_pairs::launchUSorterRank(inst.d_outU,baseIndexSize,queryCount,rankLimit,
+        gpu_pairs::launchUSorterRank(inst.counts.ptr,baseIndexSize,queryCount,rankLimit,
             inst.rankScratch.ptr,inst.ranked.ptr);
         inst.h_cands.reserve(returned);
         inst.ranked.download(inst.h_cands.ptr,returned);
     } else if (extractCands) {
-        if (queryCount > inst.d_queryMetaCap) {
-            if (inst.d_maxU) { safeCudaFree(inst.d_maxU); inst.d_maxU = nullptr; }
-            if (inst.d_candCounts) { safeCudaFree(inst.d_candCounts); inst.d_candCounts = nullptr; }
-            if (inst.d_cands) { safeCudaFree(inst.d_cands); inst.d_cands = nullptr; }
-            inst.d_queryMetaCap = std::max<std::size_t>(queryCount, 256);
-            checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_maxU),
-                inst.d_queryMetaCap * sizeof(unsigned)));
-            checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_candCounts),
-                inst.d_queryMetaCap * sizeof(unsigned)));
-            checkCuda(cudaMalloc(reinterpret_cast<void **>(&inst.d_cands),
-                inst.d_queryMetaCap * kMaxUSorterGpuCands * sizeof(USorterGpuCand)));
-        }
+        inst.maxU.reserve(queryCount);
+        inst.candCounts.reserve(queryCount);
+        inst.cands.reserve(size_t(queryCount)*kMaxUSorterGpuCands);
         gpu_pairs::launchUSorterExtractCandidates(
-            inst.d_outU, baseIndexSize, queryCount,
-            inst.d_maxU, inst.d_candCounts, inst.d_cands);
+            inst.counts.ptr, baseIndexSize, queryCount,
+            inst.maxU.ptr, inst.candCounts.ptr, inst.cands.ptr);
 
         inst.h_maxU.reserve( std::max<std::size_t>(queryCount, 4096), false );
         inst.h_candCounts.reserve( std::max<std::size_t>(queryCount, 4096), false );
@@ -313,9 +248,9 @@ bool runCountAndExtractLocked(
 
         const std::size_t metaBytes = queryCount * sizeof(unsigned);
         const std::size_t candBytes = candCountTotal * sizeof(USorterGpuCand);
-        checkCuda(cudaMemcpy(inst.h_maxU.ptr, inst.d_maxU, metaBytes, cudaMemcpyDeviceToHost));
-        checkCuda(cudaMemcpy(inst.h_candCounts.ptr, inst.d_candCounts, metaBytes, cudaMemcpyDeviceToHost));
-        checkCuda(cudaMemcpy(inst.h_cands.ptr, inst.d_cands, candBytes, cudaMemcpyDeviceToHost));
+        checkCuda(cudaMemcpy(inst.h_maxU.ptr, inst.maxU.ptr, metaBytes, cudaMemcpyDeviceToHost));
+        checkCuda(cudaMemcpy(inst.h_candCounts.ptr, inst.candCounts.ptr, metaBytes, cudaMemcpyDeviceToHost));
+        checkCuda(cudaMemcpy(inst.h_cands.ptr, inst.cands.ptr, candBytes, cudaMemcpyDeviceToHost));
         CudaStats().bytesToHost += 2 * metaBytes + candBytes;
     }
 
@@ -326,7 +261,7 @@ bool runCountAndExtractLocked(
     if ((!extractCands && !rankLimit) || verify) {
         inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096));
         const std::size_t outBytes = totalOut * sizeof(std::uint32_t);
-        checkCuda(cudaMemcpy(inst.h_outU.ptr, inst.d_outU, outBytes, cudaMemcpyDeviceToHost));
+        checkCuda(cudaMemcpy(inst.h_outU.ptr, inst.counts.ptr, outBytes, cudaMemcpyDeviceToHost));
         CudaStats().bytesToHost += outBytes;
         inst.h_outUValid = true;
     }
@@ -471,8 +406,15 @@ bool CudaUSorterCountAndExtractBatch(
     }
 }
 
+size_t CudaRankBatchSize(size_t targets)
+{
+    const size_t rowBytes = (sizeof(unsigned)+sizeof(USorterGpuCand))*targets;
+    return ClampCudaSize(GetCudaDeviceProfile().workerScratchBytes()/rowBytes,64,4096);
+}
+
 bool CudaUSorterRankBatch(const USorter &us, const unsigned char *const *queries,
-    const unsigned *lengths, unsigned count, unsigned limit, std::vector<USorterGpuCand> &ranks)
+    const unsigned *lengths, unsigned count, unsigned limit, std::vector<USorterGpuCand> &ranks,
+    const std::vector<unsigned> *packed)
 {
     const size_t size = us.m_IndexSeqIndexes.size();
     if (!CudaUSorterActive() || !count || !limit || limit > kMaxUSorterGpuCands || !size || size >= INT_MAX)
@@ -483,7 +425,7 @@ bool CudaUSorterRankBatch(const USorter &us, const unsigned char *const *queries
         return false;
     auto &inst = *it->second;
     try {
-        if (!runCountAndExtractLocked(&us,inst,queries,lengths,count,unsigned(size),false,limit))
+        if (!runCountAndExtractLocked(&us,inst,queries,lengths,count,unsigned(size),false,limit,packed))
             return false;
         ranks.assign(inst.h_cands.ptr,inst.h_cands.ptr+size_t(count)*limit);
         return true;
@@ -510,13 +452,16 @@ bool CudaUSorterRankAdded(const USorter &us, unsigned count, unsigned limit,
         *std::max_element(added.begin(),added.end()) >= count ||
         *std::max_element(prefixes.begin(),prefixes.end()) > added.size()) return false;
     try {
-        inst.overlaps.upload(overlaps.data(),overlaps.size());
+        if (!inst.overlapsUploaded) {
+            inst.overlaps.upload(overlaps.data(),overlaps.size());
+            inst.overlapsUploaded = true;
+        }
         inst.added.upload(added.data(),added.size());
         inst.prefixes.upload(prefixes.data(),prefixes.size());
         inst.rankScratch.reserve(size_t(count)*(size+added.size()));
         inst.ranked.reserve(size_t(count)*limit);
         inst.h_cands.reserve(size_t(count)*limit,false);
-        gpu_pairs::launchUSorterRank(inst.d_outU,size,count,limit,inst.rankScratch.ptr,
+        gpu_pairs::launchUSorterRank(inst.counts.ptr,size,count,limit,inst.rankScratch.ptr,
             inst.ranked.ptr,inst.overlaps.ptr,inst.added.ptr,inst.prefixes.ptr,unsigned(added.size()));
         inst.ranked.download(inst.h_cands.ptr,size_t(count)*limit);
         ranks.assign(inst.h_cands.ptr,inst.h_cands.ptr+size_t(count)*limit);
@@ -540,14 +485,14 @@ const std::uint32_t *CudaUSorterEnsureHostCounts(
     if (it == map.end() || !it->second->valid)
         return nullptr;
     GpuUSorterInstance &inst = *it->second;
-    if (inst.lastQueryCount != queryCount || inst.lastIndexSize != baseIndexSize || !inst.d_outU)
+    if (inst.lastQueryCount != queryCount || inst.lastIndexSize != baseIndexSize || !inst.counts.ptr)
         return nullptr;
     if (!inst.h_outUValid) {
         try {
             const std::size_t totalOut = std::size_t(queryCount) * baseIndexSize;
             inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096));
             const std::size_t outBytes = totalOut * sizeof(std::uint32_t);
-            checkCuda(cudaMemcpy(inst.h_outU.ptr, inst.d_outU, outBytes, cudaMemcpyDeviceToHost));
+            checkCuda(cudaMemcpy(inst.h_outU.ptr, inst.counts.ptr, outBytes, cudaMemcpyDeviceToHost));
             CudaStats().bytesToHost += outBytes;
             inst.h_outUValid = true;
         } catch (const std::exception &) {
@@ -700,4 +645,241 @@ unsigned CudaRankWordCounts(const unsigned *counts, unsigned size, unsigned limi
     // Rank the original dense array for ties, stopping below the last hit.
     RankPrefixDescending(counts,size,take,order);
     return take;
+}
+
+// Compile the inverse square root on the same host as USorter. In particular,
+// GCC fast-math uses an x86 reciprocal-square-root estimate and a Newton step.
+static __attribute__((noinline)) float wordScale(unsigned x, unsigned y)
+{
+    return 1.f / std::sqrt(float(x)*float(y));
+}
+
+bool CudaNormalizedRanks(const USorter &index, const MultiSequence &seqs,
+    const vector<unsigned> &lengths, const vector<unsigned> &queries,
+    unsigned limit, vector<vector<unsigned>> &ranks)
+{
+    using namespace gpu_pairs;
+    const unsigned n = unsigned(index.m_IndexSeqIndexes.size());
+    if (!n || queries.empty() || !CudaDeviceEligible()) return false;
+    try {
+        const double start = CudaClockSeconds();
+        size_t freeBytes, total;
+        checkCuda(CudaMemoryInfo(freeBytes,total));
+        vector<size_t> offsets(index.m_Rows.size()+1);
+        for (size_t w = 0; w < index.m_Rows.size(); ++w)
+            offsets[w+1] = offsets[w]+index.m_Rows[w].size();
+        vector<unsigned> distinct = lengths;
+        std::sort(distinct.begin(),distinct.end());
+        distinct.erase(std::unique(distinct.begin(),distinct.end()),distinct.end());
+        const size_t stride = distinct.size();
+        const size_t table = stride*stride*sizeof(float);
+        const size_t fixed = table+offsets.back()*sizeof(unsigned)+offsets.size()*sizeof(size_t)+n*sizeof(WordTarget);
+        if (fixed > freeBytes/2) return false;
+        vector<float> scales(stride*stride);
+        for (unsigned i = 0; i < stride; ++i)
+            for (unsigned j = 0; j < stride; ++j)
+                if (distinct[i] && distinct[j])
+                    scales[size_t(i)*stride+j] = wordScale(distinct[i],distinct[j]);
+        auto code = [&](unsigned id) {
+            return unsigned(std::lower_bound(distinct.begin(),distinct.end(),lengths[id])-distinct.begin());
+        };
+        vector<unsigned> postings(offsets.back());
+        for (size_t w = 0; w < index.m_Rows.size(); ++w)
+            std::copy(index.m_Rows[w].begin(),index.m_Rows[w].end(),postings.begin()+offsets[w]);
+        vector<WordTarget> targets;
+        targets.reserve(n);
+        for (unsigned id : index.m_IndexSeqIndexes) targets.push_back({id,code(id)});
+        const unsigned blocks = unsigned(std::min<size_t>({queries.size(),
+            size_t(GetCudaDeviceProfile().hardware.multiProcessorCount)*12,
+            (freeBytes-fixed)/2/(sizeof(unsigned long long)+sizeof(unsigned))/n}));
+        if (!blocks) return false;
+        StreamBuffer<size_t> dOffsets;
+        StreamBuffer<WordTarget> dTargets;
+        StreamBuffer<WordQuery> dQueries;
+        StreamBuffer<unsigned> dPostings, dTouched, dWords, dRanks;
+        StreamBuffer<unsigned long long> dCounts;
+        StreamBuffer<float> dScales;
+        dOffsets.upload(offsets.data(),offsets.size());
+        dPostings.upload(postings.data(),postings.size());
+        dTargets.upload(targets.data(),n);
+        dScales.upload(scales.data(),scales.size());
+        dTouched.reserve(size_t(n)*blocks);
+        dCounts.reserve(size_t(n)*blocks);
+        checkCuda(cudaMemsetAsync(dCounts.ptr,0,size_t(n)*blocks*sizeof(unsigned long long)));
+        ranks.resize(queries.size());
+        vector<unsigned> words, encoded, result;
+        vector<WordQuery> batch;
+        const bool verify = getenv("MUSCLE_CUDA_VERIFY");
+        std::unique_ptr<USorter::NormalizedSearchScratch> scratch;
+        if (verify) scratch.reset(new USorter::NormalizedSearchScratch(index));
+        for (size_t first = 0; first < queries.size(); first += batch.size()) {
+            words.clear();
+            batch.clear();
+            while (first+batch.size() < queries.size() && batch.size() < blocks*32u) {
+                const unsigned id = queries[first+batch.size()];
+                index.EncodeWords(seqs.GetSequence(id)->GetBytePtr(),lengths[id],encoded);
+                if (!batch.empty() && words.size()+encoded.size() > (32u<<20)) break;
+                const unsigned pos = unsigned(words.size());
+                words.insert(words.end(),encoded.begin(),encoded.end());
+                batch.push_back({id,code(id),pos,unsigned(words.size())});
+            }
+            dWords.upload(words.data(),words.size());
+            dQueries.upload(batch.data(),batch.size());
+            result.resize(batch.size()*limit);
+            dRanks.reserve(result.size());
+            launchNormalizedRanks(dOffsets.ptr,dPostings.ptr,dTargets.ptr,n,dScales.ptr,unsigned(stride),
+                dWords.ptr,dQueries.ptr,unsigned(batch.size()),limit,blocks,dCounts.ptr,dTouched.ptr,dRanks.ptr);
+            dRanks.download(result.data(),result.size());
+            ++CudaStats().usorterBatches;
+            for (size_t j = 0; j < batch.size(); ++j) {
+                const auto it = result.begin()+j*limit;
+                auto &row = ranks[first+j];
+                row.assign(it,std::find(it,it+limit,UINT_MAX));
+                if (verify) {
+                    const unsigned id = batch[j].id;
+                    const auto &ref = index.SearchSeqTopKNormalizedExcludeSelf(
+                        seqs.GetSequence(id)->GetBytePtr(),id,lengths,limit,*scratch);
+                    if (ref != row) Die("CUDA normalized %u-mer top %u mismatch at query %u",index.m_WordLength,limit,id);
+                }
+            }
+        }
+        Log("CUDA normalized %u-mer: %zu queries, %u targets, top %u, %.4fs\n",
+            index.m_WordLength,queries.size(),n,limit,CudaClockSeconds()-start);
+        return true;
+    } catch (const std::exception &e) {
+        ReportCudaFallback("normalized word ranking",e.what());
+        ranks.clear();
+        return false;
+    }
+}
+
+
+namespace {
+struct GuideInput {
+    StreamBuffer<byte> dLetters;
+    StreamBuffer<size_t> dOffsets;
+    StreamBuffer<int> dScore;
+
+    GuideInput(const vector<vector<byte>> &letters, const int score[][21])
+    {
+        vector<size_t> offsets(letters.size()+1);
+        vector<byte> flat;
+        for (size_t i = 0; i < letters.size(); ++i) {
+            flat.insert(flat.end(),letters[i].begin(),letters[i].end());
+            offsets[i+1] = flat.size();
+        }
+        dLetters.upload(flat.data(),flat.size());
+        dOffsets.upload(offsets.data(),offsets.size());
+        dScore.upload(&score[0][0],21*21);
+    }
+};
+}
+
+bool CudaProteinGuideRows(const vector<vector<byte>> &letters, const int score[][21],
+    const vector<int> &penalty, const vector<vector<gpu_pairs::SeedHit>> &index,
+    unsigned maxHits, const vector<unsigned> &anchors, vector<vector<unsigned>> &rows)
+{
+    using namespace gpu_pairs;
+    if (!CudaDeviceEligible()) return false;
+    try {
+        const double start = CudaClockSeconds();
+        const unsigned n = unsigned(letters.size());
+        // The same bounded posting list supplies both the query positions and
+        // the target positions. Singletons can only encounter their own row.
+        vector<unsigned> starts(n+1);
+        for (const auto &list : index)
+            if (list.size() > 1 && list.size() <= maxHits)
+                for (auto hit : list) ++starts[hit.Seq+1];
+        for (unsigned i = 0; i < n; ++i) starts[i+1] += starts[i];
+        vector<unsigned> cursor = starts;
+        vector<SeedWord> words(starts.back());
+        vector<SeedHit> hits;
+        hits.reserve(words.size());
+        for (size_t w = 0; w < index.size(); ++w) {
+            const auto &list = index[w];
+            if (list.size() <= 1 || list.size() > maxHits) continue;
+            const unsigned span = w < index.size()/2 ? 5 : 7;
+            for (auto hit : list)
+                words[cursor[hit.Seq]++] = {hit.Pos,unsigned(hits.size()),unsigned(list.size()),span};
+            hits.insert(hits.end(),list.begin(),list.end());
+        }
+        GuideInput input(letters,score);
+        StreamBuffer<SeedHit> dIndex;
+        StreamBuffer<SeedWord> dWords;
+        StreamBuffer<int> dPenalty;
+        StreamBuffer<unsigned> dStarts, dRanks, dTouched;
+        StreamBuffer<unsigned long long> dBest;
+        dIndex.upload(hits.data(),hits.size());
+        dWords.upload(words.data(),words.size());
+        dPenalty.upload(penalty.data(),n);
+        dStarts.upload(starts.data(),starts.size());
+        vector<unsigned> ranks(size_t(n)*32);
+        dRanks.reserve(ranks.size());
+        size_t freeBytes, total;
+        checkCuda(CudaMemoryInfo(freeBytes,total));
+        const unsigned blocks = unsigned(std::min<size_t>({n,
+            size_t(GetCudaDeviceProfile().hardware.multiProcessorCount)*8,
+            freeBytes/2/(sizeof(unsigned long long)+sizeof(unsigned))/n}));
+        if (!blocks) return false;
+        dBest.reserve(size_t(blocks)*n);
+        dTouched.reserve(size_t(blocks)*n);
+        checkCuda(cudaMemsetAsync(dBest.ptr,0,size_t(blocks)*n*sizeof(unsigned long long)));
+        launchSeedRanks(input.dLetters.ptr,input.dOffsets.ptr,input.dScore.ptr,dPenalty.ptr,
+            dIndex.ptr,dWords.ptr,dStarts.ptr,n,blocks,dBest.ptr,dTouched.ptr,dRanks.ptr);
+        dRanks.download(ranks.data(),ranks.size());
+        for (unsigned i = 0; i < n; ++i) {
+            const auto it = ranks.begin()+size_t(i)*32;
+            rows[i].assign(it,std::find(it,it+32,UINT_MAX));
+            if (rows[i].empty())
+                for (unsigned a : anchors) if (a != i) rows[i].push_back(a);
+        }
+        Log("CUDA guide seeds: %u queries, %zu postings, %.4fs\n",n,hits.size(),CudaClockSeconds()-start);
+        return true;
+    } catch (const std::exception &e) {
+        ReportCudaFallback("protein guide seeds",e.what());
+        return false;
+    }
+}
+
+bool CudaProteinGuideScores(const vector<vector<byte>> &letters, const int score[][21],
+    const vector<SparseDistEdge> &edges, vector<int> &best)
+{
+    using namespace gpu_pairs;
+    if (!CudaDeviceEligible() || edges.empty()) return false;
+    const double start = CudaClockSeconds();
+    try {
+        GuideInput input(letters,score);
+        StreamBuffer<int> dBest;
+        StreamBuffer<GuidePair> dPairs;
+        best.resize(edges.size());
+        const size_t batch = GetCudaDeviceProfile().pairBatchSize()*8;
+        vector<GuidePair> jobs[4];
+        size_t completed = 0;
+        for (size_t first = 0; first < edges.size(); first += batch) {
+            const unsigned n = unsigned(min(batch,edges.size()-first));
+            dBest.reserve(n);
+            checkCuda(cudaMemsetAsync(dBest.ptr,0xff,n*sizeof(int)));
+            for (unsigned i = 0; i < n; ++i) {
+                const auto &e = edges[first+i];
+                const size_t y = letters[e.Hi].size();
+                if (y > 1024) continue;
+                jobs[y <= 128 ? 0 : y <= 256 ? 1 : y <= 512 ? 2 : 3].push_back({e.Lo,e.Hi,i});
+            }
+            for (unsigned k = 0; k < 4; ++k) {
+                auto &group = jobs[k];
+                if (group.empty()) continue;
+                dPairs.upload(group.data(),group.size());
+                launchProteinGuide(input.dLetters.ptr,input.dOffsets.ptr,input.dScore.ptr,dPairs.ptr,unsigned(group.size()),
+                    128u << k,dBest.ptr);
+                completed += group.size();
+                group.clear();
+            }
+            dBest.download(best.data()+first,n);
+        }
+        Log("CUDA protein guide: %zu/%zu integer scores, %.4fs\n",completed,edges.size(),CudaClockSeconds()-start);
+        return true;
+    } catch (const std::exception &e) {
+        ReportCudaFallback("protein guide scores",e.what());
+        return false;
+    }
 }

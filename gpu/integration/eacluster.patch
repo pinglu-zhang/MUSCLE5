@@ -10,7 +10,7 @@
  
  void MakeReplicateFileName_N(const string &Pattern, uint N, string &FileName)
  	{
-@@ -88,7 +89,7 @@
+@@ -92,7 +93,7 @@
  	struct Query
  		{
  		vector<uint> Ranked, Words, Counts;
@@ -19,7 +19,7 @@
  		};
  	struct Task { uint SeqIndex, Target; float EA; };
  
-@@ -120,7 +121,7 @@
+@@ -124,7 +125,7 @@
  			for (uint w : addedWords) ++Multiplicity[w];
  			}
  		IndexedCount = indexed;
@@ -28,7 +28,7 @@
  #pragma omp parallel for num_threads(team) if(team > 1) schedule(static)
  		for (int j = 0; j < int(End-first); ++j)
  			{
-@@ -183,7 +184,7 @@
+@@ -188,7 +189,7 @@
  				pairs.push_back({&GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(t.SeqIndex)),
  				  &GetGlobalInputSeqByLabel(EC.m_InputSeqs->GetLabelStr(t.Target)), i});
  				}
@@ -37,7 +37,7 @@
  			  [&](size_t i, float ea, uint lx, uint ly, const AlnSpanStats &span)
  				{ Tasks[i].EA = EC.m_DomainPolicy.RescalePairEAWithSpan(ea, lx, ly, &span); });
  			}
-@@ -191,11 +192,31 @@
+@@ -196,11 +197,31 @@
  #endif
  			{
  			const uint parentMxcsr = CaptureMxcsr();
@@ -70,7 +70,7 @@
  				ClusteringHmmScratch *Scratch = nullptr;
  #if MUSCLE_HMM_SIMD
  				Scratch = &WorkerScratch[omp_get_thread_num()];
-@@ -206,6 +227,44 @@
+@@ -211,6 +232,44 @@
  			}
  		for (const Task &T : Tasks)
  			Queries[T.SeqIndex-First].Scores.emplace(T.Target,T.EA);
@@ -115,7 +115,7 @@
  		}
  
  public:
-@@ -227,11 +286,17 @@
+@@ -232,11 +291,17 @@
  			Queries.clear();
  			Queries.resize(End-First);
  			RefreshFrom(First);
@@ -134,7 +134,7 @@
  		return EC.BestRankedCentroid(SeqIndex,MinEA,BestEA,Q.Ranked,&Q.Scores);
  		}
  	};
-@@ -251,6 +316,8 @@
+@@ -256,6 +321,8 @@
  	asserta(InputSeqCount > 0);
  	m_SeqIndexToCentroidIndex.clear();
  	m_SeqIndexToCentroidIndex.resize(InputSeqCount, UINT_MAX);
@@ -143,7 +143,7 @@
  	const float MinEE = (1 - MinEA);
  	uint ClusterCount = 0;
  	uint MemberCount = 0;
-@@ -351,7 +418,10 @@
+@@ -356,7 +423,10 @@
  		return (BestEA >= MinEA && (BestEA > 0.9 || BestEA - EA > 0.3)) ||
  		  (BestEA < MinEA - 0.3 && Rank > 20);
  		};
@@ -155,7 +155,7 @@
  		{
  		for (uint Rank = 0; Rank < TopCount; ++Rank)
  			Consider(Rank,Cached->at(TopSeqIndexes[Rank]));
-@@ -379,7 +449,8 @@
+@@ -384,7 +454,8 @@
  	vector<float> Scores(Workers);
  	if (TopCount == Workers)
  		{
@@ -165,7 +165,7 @@
  		for (int Rank = 0; Rank < (int) TopCount; ++Rank)
  			Scores[Rank] = Score(Rank);
  		for (uint Rank = 0; Rank < TopCount; ++Rank)
-@@ -427,7 +498,9 @@
+@@ -432,7 +503,9 @@
  		if (!Ready[C.Worker])
  			{
  			const int Count = (int) ToScore.size();
