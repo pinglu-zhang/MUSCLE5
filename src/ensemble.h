@@ -1,6 +1,27 @@
 #pragma once
 
 #include <set>
+#include <unordered_map>
+
+struct EnsembleColDigest
+	{
+	uint64 h1 = 0;
+	uint64 h2 = 0;
+	uint64 h3 = 0;
+
+	bool operator==(const EnsembleColDigest &rhs) const
+		{
+		return h1 == rhs.h1 && h2 == rhs.h2 && h3 == rhs.h3;
+		}
+	};
+
+struct EnsembleColDigestHash
+	{
+	size_t operator()(const EnsembleColDigest &d) const
+		{
+		return size_t(d.h1 ^ (d.h2 * 0x9e3779b97f4a7c15ULL) ^ ((d.h3 << 21) | (d.h3 >> 43)));
+		}
+	};
 
 class Ensemble
 	{
@@ -9,6 +30,7 @@ public:
 	vector<string> m_MSANames;
 	vector<string> m_Labels0;
 	map<string, uint> m_LabelToSeqIndex0;
+	unordered_map<string, uint> m_FastLabelToSeqIndex0;
 	vector<string> m_UngappedSeqs;
 	vector<string> m_ColumnStrings;
 	vector<vector<int> > m_ColumnPositions;
@@ -26,6 +48,9 @@ public:
 	vector<vector<uint> > m_UniqueIxToIxs;
 	vector<uint> m_IxToUniqueIx;
 	map<vector<int>, uint> m_UniqueColMap;
+	vector<uint> m_ColGapCounts;
+	unordered_map<EnsembleColDigest, uint, EnsembleColDigestHash> m_DigestToUniqueIx;
+	mutable bool m_ColumnsReady = false;
 
 public:
 	void Clear()
@@ -36,6 +61,7 @@ public:
 		m_ColumnPositions.clear();
 		m_Labels0.clear();
 		m_LabelToSeqIndex0.clear();
+		m_FastLabelToSeqIndex0.clear();
 		m_ColToPosVec.clear();
 		m_IxToMSAIndex.clear();
 		m_IxToColIndex.clear();
@@ -44,6 +70,9 @@ public:
 		m_IxToUniqueIx.clear();
 		m_UniqueColMap.clear();
 		m_MSAColToIx.clear();
+		m_ColGapCounts.clear();
+		m_DigestToUniqueIx.clear();
+		m_ColumnsReady = false;
 		}
 
 	void FromFile(const string &FileName);
@@ -53,8 +82,10 @@ public:
 	void ToEFA(const string &FileName) const;
 
 	void SetDerived();
+	void EnsureColumns() const;
+	void BuildColumnsFast();
 	uint GetMSACount() const { return SIZE(m_MSAs); }
-	uint GetIxCount() const { return SIZE(m_IxToMSAIndex); }
+	uint GetIxCount() const { EnsureColumns(); return SIZE(m_IxToMSAIndex); }
 	uint GetSeqCount() const;
 	void SetColumns();
 	void GetColumn(uint MSAIndex, uint ColIndex,
