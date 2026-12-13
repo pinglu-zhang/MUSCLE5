@@ -1187,6 +1187,14 @@ void Super4::MakeSparseGuideTree()
 		ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
 		ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
 		}
+	// Sharpen similarities before averaging links in sparse UPGMA.
+	// Keep the original distances for ordering cross-profile samples.
+	if (UseSparseStars())
+		for (auto &Edge : Edges)
+			{
+			const float Similarity = 1.0f - Edge.Dist;
+			Edge.Dist = 1.0f - Similarity*Similarity;
+			}
 	RunSparseBiasedUPGMA(m_ClusterLabels, Edges, m_GuideTree_None);
 	}
 

@@ -26,6 +26,7 @@ public:
 	void Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *QueryOrder = nullptr);
 	void RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint> &Order);
 	void ClusterFragments(const vector<uint> &FragIndexes);
+	void RefineMemberPaths();
 	uint Search(uint SeqIndex, string &Path);
 	void AddSeqToIndex(uint SeqIndex);
 	float AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path);

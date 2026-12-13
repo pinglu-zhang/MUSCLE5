@@ -70,6 +70,8 @@ void Super5::ClusterLargeScale()
 		if (!FragIndexes.empty())
 			m_U.ClusterFragments(FragIndexes);
 		}
+	if (m_U.m_MillionScale && g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
+		m_U.RefineMemberPaths();
 	m_S4.m_DomainPolicy = m_U.m_DomainPolicy;
 	}
 

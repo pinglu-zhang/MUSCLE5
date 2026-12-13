@@ -854,6 +854,76 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 		}
 	}
 
+// Strided passes compose paths through intermediate parents. Once the root
+// set is fixed, compare the member directly with its root and, for weak
+// matches, with alternative roots from the complete index.
+void UClust::RefineMemberPaths()
+	{
+	const uint N = m_InputSeqs->GetSeqCount();
+	if (m_CentroidSeqIndexes.size() == N) return;
+
+	// Longer words keep the posting lists selective across all shards.
+	USorter Index;
+	Index.m_WordLength = 5;
+	Index.m_DictSize = myipow(g_AlphaSize, Index.m_WordLength);
+	Index.m_Rows.resize(Index.m_DictSize);
+	vector<uint> Length(N);
+	for (uint i = 0; i < N; ++i)
+		Length[i] = m_InputSeqs->GetSeqLength(i);
+	for (uint c : m_CentroidSeqIndexes)
+		Index.AddSeq(m_InputSeqs->GetSequence(c)->GetBytePtr(), Length[c], c);
+
+	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+#pragma omp parallel num_threads(Threads)
+		{
+		SyncMxcsr(ParentMxcsr);
+		USorter::NormalizedSearchScratch Scratch(Index);
+		string Direct, Trial;
+#pragma omp for schedule(dynamic, 16)
+		for (int64_t i = 0; i < int64_t(N); ++i)
+			{
+			const uint q = uint(i), L = Length[q];
+			uint &Parent = m_SeqIndexToCentroidSeqIndex[q];
+			// Stay within the same matrix budget as ClusteringHmmScratch.
+			// A composed path is already available for larger pairs.
+			auto fits = [&](uint c)
+				{
+				return Length[c] && (uint64(L)+1) <= (64ULL*1024*1024)/(uint64(Length[c])+1);
+				};
+			if (Parent == q || !L || !fits(Parent)) continue;
+			string &Path = m_SeqIndexToPath[q];
+			auto score = [&](uint c, string &p)
+				{
+				// EA is normalized by the shorter row. Express the expected
+				// matches per query residue and discount excess target flanks.
+				const float EA = AlignSeqPair(q, c, p);
+				return EA * (float(min(L, Length[c]))/L) * sqrtf(float(L)/max(L, Length[c]));
+				};
+
+			float Best = score(Parent, Direct);
+			// At fixed row lengths, a longer path introduces more insertions.
+			if (Direct.size() <= Path.size()) Path.swap(Direct);
+			if (Best >= 0.75f) continue;
+			// Require an improvement over the original root, then rank
+			// competing candidates by the same score with stable ties.
+			Best += 0.05f;
+			const auto &Targets = Index.SearchSeqTopKNormalizedExcludeSelf(
+			  m_InputSeqs->GetSequence(q)->GetBytePtr(), q, Length, 3, Scratch);
+			for (uint c : Targets)
+				{
+				if (c == Parent || !fits(c)) continue;
+				const float Value = score(c, Trial);
+				if (Value > Best && Value >= 0.60f)
+					{
+					Best = Value;
+					Parent = c;
+					Path.swap(Trial);
+					}
+				}
+			}
+		}
+	}
+
 void UClust::GetCentroidSeqs(MultiSequence &CentroidSeqs) const
 	{
 	const uint CentroidCount = SIZE(m_CentroidSeqIndexes);
