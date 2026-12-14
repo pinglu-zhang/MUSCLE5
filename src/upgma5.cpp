@@ -379,7 +379,8 @@ struct RowMinimum
 	};
 }
 
-void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistEdge> &Edges, Tree &tree)
+void RunSparseUPGMA(const vector<string> &Labels, const vector<SparseDistEdge> &Edges,
+  LINKAGE Link, Tree &tree)
 	{
 	const uint K = SIZE(Labels);
 	asserta(K >= 2 && K <= UINT_MAX/2);
@@ -396,6 +397,7 @@ void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistE
 		}
 
 	vector<uint> Node(K), Ids(K), Left, Right;
+	vector<uint> Leaves(K, 1);
 	vector<float> Height(K, 0), LeftLength, RightLength;
 	vector<char *> Names(K);
 	std::priority_queue<RowMinimum, vector<RowMinimum>, std::greater<RowMinimum>> Heap;
@@ -451,7 +453,10 @@ void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistE
 			const float dl = ja == j ? a[i++].second : 1.0f;
 			const float dr = jb == j ? b[k++].second : 1.0f;
 			if (j == l || j == r) continue;
-			const float d = 0.1f*AVG(dl, dr) + 0.9f*min(dl, dr);
+			// Include missing edges at distance one. Round only the final mean.
+			const float d = Link == LINKAGE_Avg ?
+			  float((double(dl)*Leaves[l] + double(dr)*Leaves[r])/(Leaves[l] + Leaves[r])) :
+			  0.1f*AVG(dl, dr) + 0.9f*min(dl, dr);
 			auto &row = Adj[j];
 			if (jb == j)
 				row.erase(std::lower_bound(row.begin(), row.end(), r, byRow));
@@ -465,6 +470,7 @@ void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistE
 			else if (ja == j)
 				row.erase(pos);
 			}
+		Leaves[l] += Leaves[r];
 		Adj[l].swap(merged);
 		vector<Neighbor>().swap(Adj[r]);
 		// The new row represents every changed edge. For each surviving edge,

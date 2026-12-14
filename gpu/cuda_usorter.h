@@ -126,9 +126,9 @@ struct SeedHit { unsigned Seq, Pos; };
 struct SeedWord { unsigned pos, first, count, span; };
 void launchSeedRanks(const unsigned char *letters, const size_t *offsets, const int *score,
     const int *penalty, const SeedHit *index, const SeedWord *words, const unsigned *starts,
-    unsigned n, unsigned blocks, unsigned long long *best, unsigned *touched, unsigned *ranks);
+    unsigned n, unsigned limit, unsigned blocks, unsigned long long *best, unsigned *touched, unsigned *ranks);
 }
 bool CudaProteinGuideRows(const std::vector<std::vector<unsigned char>> &letters,
     const int score[][21], const std::vector<int> &penalty,
-    const std::vector<std::vector<gpu_pairs::SeedHit>> &index, unsigned maxHits,
+    const std::vector<std::vector<gpu_pairs::SeedHit>> &index, unsigned maxHits, unsigned limit,
     const std::vector<unsigned> &anchors, std::vector<std::vector<unsigned>> &rows);

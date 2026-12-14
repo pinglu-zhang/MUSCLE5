@@ -777,7 +777,7 @@ struct GuideInput {
 
 bool CudaProteinGuideRows(const vector<vector<byte>> &letters, const int score[][21],
     const vector<int> &penalty, const vector<vector<gpu_pairs::SeedHit>> &index,
-    unsigned maxHits, const vector<unsigned> &anchors, vector<vector<unsigned>> &rows)
+    unsigned maxHits, unsigned limit, const vector<unsigned> &anchors, vector<vector<unsigned>> &rows)
 {
     using namespace gpu_pairs;
     if (!CudaDeviceEligible()) return false;
@@ -813,7 +813,7 @@ bool CudaProteinGuideRows(const vector<vector<byte>> &letters, const int score[]
         dWords.upload(words.data(),words.size());
         dPenalty.upload(penalty.data(),n);
         dStarts.upload(starts.data(),starts.size());
-        vector<unsigned> ranks(size_t(n)*32);
+        vector<unsigned> ranks(size_t(n)*limit);
         dRanks.reserve(ranks.size());
         size_t freeBytes, total;
         checkCuda(CudaMemoryInfo(freeBytes,total));
@@ -825,11 +825,11 @@ bool CudaProteinGuideRows(const vector<vector<byte>> &letters, const int score[]
         dTouched.reserve(size_t(blocks)*n);
         checkCuda(cudaMemsetAsync(dBest.ptr,0,size_t(blocks)*n*sizeof(unsigned long long)));
         launchSeedRanks(input.dLetters.ptr,input.dOffsets.ptr,input.dScore.ptr,dPenalty.ptr,
-            dIndex.ptr,dWords.ptr,dStarts.ptr,n,blocks,dBest.ptr,dTouched.ptr,dRanks.ptr);
+            dIndex.ptr,dWords.ptr,dStarts.ptr,n,limit,blocks,dBest.ptr,dTouched.ptr,dRanks.ptr);
         dRanks.download(ranks.data(),ranks.size());
         for (unsigned i = 0; i < n; ++i) {
-            const auto it = ranks.begin()+size_t(i)*32;
-            rows[i].assign(it,std::find(it,it+32,UINT_MAX));
+            const auto it = ranks.begin()+size_t(i)*limit;
+            rows[i].assign(it,std::find(it,it+limit,UINT_MAX));
             if (rows[i].empty())
                 for (unsigned a : anchors) if (a != i) rows[i].push_back(a);
         }

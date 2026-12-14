@@ -226,7 +226,7 @@
 @@ -1037,1 +1154,7 @@
 -	vector<vector<uint>> Rows(K);
 +	vector<vector<uint>> Rows(K), device;
-+	if (g_UseCudaBackend && CudaProteinGuideRows(Letters,Score,Penalty,Index,MaxHits,Anchors,Rows))
++	if (g_UseCudaBackend && CudaProteinGuideRows(Letters,Score,Penalty,Index,MaxHits,NeighborLimit,Anchors,Rows))
 +		{
 +		if (!getenv("MUSCLE_CUDA_VERIFY")) return MakeUndirectedEdges(Rows);
 +		device.swap(Rows);

@@ -438,9 +438,9 @@ struct BetterSeed {
 // Sort after all extensions have finished, using the CPU (penalty-best,id) key.
 __global__ void seedRanks(const unsigned char *letters, const size_t *offsets, const int *matrix,
     const int *penalty, const SeedHit *index, const SeedWord *words, const unsigned *starts,
-    unsigned n, unsigned long long *best, unsigned *touched, unsigned *ranks)
+    unsigned n, unsigned limit, unsigned long long *best, unsigned *touched, unsigned *ranks)
 {
-    constexpr unsigned threads = 256, items = 4, limit = 32;
+    constexpr unsigned threads = 256, items = 4;
     using Sort = cub::BlockMergeSort<SeedRank,threads,items>;
     __shared__ typename Sort::TempStorage temp;
     __shared__ int score[21*21];
@@ -501,9 +501,9 @@ __global__ void seedRanks(const unsigned char *letters, const size_t *offsets, c
 
 void launchSeedRanks(const unsigned char *letters, const size_t *offsets, const int *score,
     const int *penalty, const SeedHit *index, const SeedWord *words, const unsigned *starts,
-    unsigned n, unsigned blocks, unsigned long long *best, unsigned *touched, unsigned *ranks)
+    unsigned n, unsigned limit, unsigned blocks, unsigned long long *best, unsigned *touched, unsigned *ranks)
 {
-    seedRanks<<<blocks,256>>>(letters,offsets,score,penalty,index,words,starts,n, best,touched,ranks);
+    seedRanks<<<blocks,256>>>(letters,offsets,score,penalty,index,words,starts,n,limit,best,touched,ranks);
     checkKernel(cudaGetLastError());
 }
 }

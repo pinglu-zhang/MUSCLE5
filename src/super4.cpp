@@ -996,7 +996,7 @@ static int64_t ExtendSeed(const vector<byte> &X, const vector<byte> &Y,
 	}
 
 static vector<SparseDistEdge> FindProteinGuideEdges(const vector<vector<byte>> &Letters,
-  const int Score[][21], const vector<uint> &Anchors)
+  const int Score[][21], const vector<uint> &Anchors, uint NeighborLimit)
 	{
 	// Reduced alphabet: A C DE FYW G H ILMV KR NQ P ST. Unknowns cannot seed.
 	constexpr byte Group[] = {0,1,2,2,3,4,5,6,7,6,6,8,9,8,7,10,10,6,3,3,11};
@@ -1064,7 +1064,7 @@ static vector<SparseDistEdge> FindProteinGuideEdges(const vector<vector<byte>> &
 				entry.first = Penalty[j] - Best[j];
 				Best[j] = 0;
 				}
-			const uint keep = min(32u, SIZE(Ranked));
+			const uint keep = min(NeighborLimit, SIZE(Ranked));
 			std::partial_sort(Ranked.begin(), Ranked.begin()+keep, Ranked.end());
 			for (uint k = 0; k < keep; ++k) Rows[i].push_back(Ranked[k].second);
 			// Very short or repetitive representatives may have no usable word.
@@ -1078,7 +1078,7 @@ static vector<SparseDistEdge> FindProteinGuideEdges(const vector<vector<byte>> &
 // A short, confident match can be incidental among thousands of unrelated
 // representatives. Rank these guide edges by accumulated substitution evidence.
 // Use the existing BLOSUM62 log odds in hundredths of a bit and affine gaps.
-static void ScoreProteinGuideEdges(const MultiSequence &Seqs, vector<SparseDistEdge> &Edges)
+static void ScoreProteinGuideEdges(const MultiSequence &Seqs, uint NeighborLimit, vector<SparseDistEdge> &Edges)
 	{
 	extern float Blosum62_sij[20][20];
 	constexpr int Open = 550, Extend = 50;
@@ -1096,7 +1096,7 @@ static void ScoreProteinGuideEdges(const MultiSequence &Seqs, vector<SparseDistE
 		for (uint j = 0; j < SIZE(v); ++j)
 			v[j] = byte(min(20u, uint(CharToLetter(S.GetChar(j)))));
 		}
-	Edges = FindProteinGuideEdges(Letters, Score, GetGuideAnchors(Seqs));
+	Edges = FindProteinGuideEdges(Letters, Score, GetGuideAnchors(Seqs), NeighborLimit);
 	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), SIZE(Letters));
 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
 #pragma omp parallel num_threads(Threads)
@@ -1140,11 +1140,11 @@ static void ScoreProteinGuideEdges(const MultiSequence &Seqs, vector<SparseDistE
 	}
 
 static vector<SparseDistEdge> GetConsensusEdges(const MultiSequence &Seqs,
-  const DomainLengthPolicy &Policy)
+  const DomainLengthPolicy &Policy, uint NeighborLimit)
 	{
 	const uint K = Seqs.GetSeqCount();
 	const auto Anchors = GetGuideAnchors(Seqs);
-	constexpr uint CandidateLimit = 256, NeighborLimit = 128;
+	constexpr uint CandidateLimit = 256;
 	return GetSparseEdges(Seqs, CandidateLimit,
 	  [&](uint i, const vector<uint> &Length, const vector<uint> &Ranked, vector<uint> &row)
 		{
@@ -1169,9 +1169,28 @@ void Super4::MakeSparseGuideTree()
 	m_DistMx.clear();
 	const uint K = m_ConsensusSeqs.GetSeqCount();
 	vector<SparseDistEdge> Edges;
-	if (!m_LargeScale || UseSparseStars())
+	// Distant proteins can share a high-scoring diagonal without sharing
+	// many exact words. Use the same seed extension for every protein guide.
+	const bool Protein = g_Alpha == ALPHA_Amino && !Mega::m_Loaded;
+	const bool LargeProtein = Protein && m_LargeScale;
+	const bool TwoPassProtein = LargeProtein && !UseSparseStars();
+	// Retain the two-pass consensus neighborhood when changing the scorer.
+	// Small protein and star guides use the shorter list for profile sampling.
+	const bool SampleNeighbors = Protein && !TwoPassProtein;
+	const uint NeighborLimit = SampleNeighbors ? 32u : 128u;
+	if (Protein)
+		ScoreProteinGuideEdges(m_ConsensusSeqs, NeighborLimit, Edges);
+	else
 		{
-		ScoreProteinGuideEdges(m_ConsensusSeqs, Edges);
+		Edges = GetConsensusEdges(m_ConsensusSeqs, m_DomainPolicy, NeighborLimit);
+		ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
+		ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
+		}
+
+	// A guide edge compares representatives. Large two-pass clusters need
+	// the full profile sample across both children, including distant rows.
+	if (SampleNeighbors)
+		{
 		auto &neighbors = m_PP.m_GuideNeighbors;
 		neighbors.resize(K);
 		for (const auto &edge : Edges)
@@ -1181,21 +1200,18 @@ void Super4::MakeSparseGuideTree()
 				neighbors[edge.Hi].emplace_back(edge.Dist, edge.Lo);
 				}
 		}
-	else
-		{
-		Edges = GetConsensusEdges(m_ConsensusSeqs, m_DomainPolicy);
-		ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), K);
-		ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
-		}
-	// Sharpen similarities before averaging links in sparse UPGMA.
+	// Attenuate weak protein hits before pooling sparse links.
 	// Keep the original distances for ordering cross-profile samples.
-	if (UseSparseStars())
+	if (LargeProtein)
 		for (auto &Edge : Edges)
 			{
 			const float Similarity = 1.0f - Edge.Dist;
 			Edge.Dist = 1.0f - Similarity*Similarity;
 			}
-	RunSparseBiasedUPGMA(m_ClusterLabels, Edges, m_GuideTree_None);
+	// Average support across the consensus leaves of two-pass clusters.
+	// A single close pair should not determine a whole profile merge.
+	const LINKAGE Link = TwoPassProtein ? LINKAGE_Avg : LINKAGE_Biased;
+	RunSparseUPGMA(m_ClusterLabels, Edges, Link, m_GuideTree_None);
 	}
 
 void Super4::CoarseAlign()

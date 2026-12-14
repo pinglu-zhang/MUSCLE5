@@ -7,7 +7,8 @@ struct SparseDistEdge
 	};
 
 // Edges are unique, in (Lo, Hi) order with Lo < Hi. Missing distances are one.
-void RunSparseBiasedUPGMA(const vector<string> &Labels, const vector<SparseDistEdge> &Edges, Tree &tree);
+void RunSparseUPGMA(const vector<string> &Labels, const vector<SparseDistEdge> &Edges,
+  LINKAGE Link, Tree &tree);
 
 class UPGMA5
 	{

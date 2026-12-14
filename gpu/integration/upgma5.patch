@@ -1,6 +1,6 @@
 --- src/upgma5.cpp
 +++ integration/upgma5.cpp
-@@ -638,7 +638,9 @@
+@@ -644,7 +644,9 @@
  
  void UPGMA5::FixEADistMx()
  	{
