@@ -9,6 +9,9 @@
 #include <cerrno>
 #include <cctype>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #include <cstdint>
 #include <cstring>
@@ -673,7 +676,16 @@ bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &project
     const int fd = fileno(file);
     struct stat info;
     if (fstat(fd, &info)) return false;
-    const bool regular = S_ISREG(info.st_mode);
+    bool parallelPwrite = S_ISREG(info.st_mode);
+#ifdef __linux__
+    if (parallelPwrite) {
+        struct statfs fs;
+        // FUSE object-storage mounts (e.g. bosfs2/s3fs, FUSE_SUPER_MAGIC) reject
+        // concurrent random-offset pwrite() with EINVAL; use ordered streaming writes.
+        if (fstatfs(fd, &fs) == 0 && static_cast<unsigned long>(fs.f_type) == 0x65735546UL)
+            parallelPwrite = false;
+    }
+#endif
     const unsigned threads = std::min(8u, GetRequestedThreadCount());
     std::vector<size_t> offsets;
     offsets.reserve(order.size()+1);
@@ -708,7 +720,7 @@ bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &project
     };
 
     // Form whole-record batches. Their absolute byte ranges are disjoint.
-    const size_t chunk = regular ? std::max(body, batchBytes/threads) : capacity;
+    const size_t chunk = parallelPwrite ? std::max(body, batchBytes/threads) : capacity;
     std::vector<size_t> ends;
     for (size_t i = 0; i < order.size(); ) {
         const size_t limit = offsets[i]+chunk;
@@ -716,7 +728,7 @@ bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &project
         ends.push_back(i);
     }
     double writeSeconds = 0;
-    if (regular) {
+    if (parallelPwrite) {
         if (bytes > size_t(INT64_MAX) || ftruncate(fd, off_t(bytes))) return false;
         std::atomic<int> error{0};
 #pragma omp parallel num_threads(threads) if(ends.size() > 1)
@@ -772,6 +784,6 @@ bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &project
     }
     ++CudaStats().transAlnCalls;
     Log("CUDA %s FASTA: %zu rows, %u columns, %zu bytes, %.4fs\n",
-        regular ? "file" : "streamed", order.size(), cols, bytes, CudaClockSeconds()-start);
+        parallelPwrite ? "file" : "streamed", order.size(), cols, bytes, CudaClockSeconds()-start);
     return true;
 }
