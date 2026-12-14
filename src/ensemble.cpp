@@ -25,16 +25,24 @@ static char ReadFirstChar(const string &FileName)
 
 static void ReadWholeFileFast(const string &FileName, vector<char> &Buf)
 	{
-	FILE *f = OpenStdioFile(FileName);
+	FILE *f = fopen(FileName.c_str(), "rb");
+	if (f == 0)
+		Die("Cannot open %s, errno=%d %s", FileName.c_str(), errno, strerror(errno));
 	if (fseek(f, 0, SEEK_END) != 0)
+		{
+		fclose(f);
 		Die("fseek failed on %s", FileName.c_str());
+		}
 #if defined(_MSC_VER)
 	int64 Sz = _ftelli64(f);
 #else
 	int64 Sz = ftello(f);
 #endif
 	if (Sz < 0)
+		{
+		fclose(f);
 		Die("ftell failed on %s", FileName.c_str());
+		}
 	rewind(f);
 	Buf.resize(size_t(Sz));
 	size_t Off = 0;
@@ -47,7 +55,7 @@ static void ReadWholeFileFast(const string &FileName, vector<char> &Buf)
 		Off += Got;
 		}
 	Buf.resize(Off);
-	CloseStdioFile(f);
+	fclose(f);
 	}
 
 struct FastaRecordSlice

@@ -41,13 +41,14 @@ static uint64 HashUngappedSeq(const char *Seq, uint ColCount, uint &OutUngappedL
 	}
 
 // Stream a single FASTA alignment file one sequence at a time (O(ColCount) RAM).
-// Invokes on_seq(seq_idx, label, seq_upper, col_count) for every sequence.
+// Uses raw fopen/fclose directly so parallel OpenMP calls never race on myutils FileToFileName.
 template <typename Fn>
 static uint StreamFastaFile(const string &FileName, Fn &&on_seq)
 	{
-	FILE *f = OpenStdioFile(FileName);
-	setvbuf(f, NULL, _IOFBF, 1 << 22);
-	vector<char> LineBuf(1 << 20);
+	FILE *f = fopen(FileName.c_str(), "rb");
+	if (f == 0)
+		Die("Cannot open %s, errno=%d %s", FileName.c_str(), errno, strerror(errno));
+	setvbuf(f, NULL, _IOFBF, 1 << 20);
 	string Label;
 	string Seq;
 	uint SeqCount = 0;
@@ -123,7 +124,7 @@ static uint StreamFastaFile(const string &FileName, Fn &&on_seq)
 			}
 		}
 	FlushRecord();
-	CloseStdioFile(f);
+	fclose(f);
 	if (SeqCount == 0)
 		Die("Empty FASTA (%s)", FileName.c_str());
 	return ExpectedCols;
