@@ -7,7 +7,7 @@
 +	, f);
 +	fputs(
 +	"\n"
-+	"Optional CUDA GPU acceleration (-align and -super5):\n"
++	"SuperMUSCLE - Optional CUDA GPU acceleration (-align and -super5):\n"
 +	"    -gpu\n"
 +	"        Enable bit-identical CUDA GPU acceleration (default: CPU only).\n"
 +	"    -gpu_device N\n"

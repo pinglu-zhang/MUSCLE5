@@ -1,4 +1,4 @@
-# Unified Linux build for MUSCLE5 (default CPU path + opt-in CUDA backend, or CPU_ONLY=1).
+# Unified Linux build for SuperMUSCLE (default CPU path + opt-in CUDA backend, or CPU_ONLY=1).
 GPU_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 ROOT_DIR := $(abspath $(GPU_DIR)/..)
 SRC_DIR := $(ROOT_DIR)/src
@@ -20,8 +20,8 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 
 ifeq ($(origin BUILD),undefined)
-BUILD := $(ROOT_DIR)/obj/muscle
-TARGET ?= $(ROOT_DIR)/bin/muscle
+BUILD := $(ROOT_DIR)/obj/supermuscle
+TARGET ?= $(ROOT_DIR)/bin/supermuscle
 endif
 OBJ := $(abspath $(BUILD))
 HOST := $(OBJ)/host
@@ -29,7 +29,10 @@ HOST_CPU := $(OBJ)/host_cpu
 CLI := $(OBJ)/cli
 DEVICE := $(OBJ)/gpu
 INTEGRATION := $(OBJ)/integration
-TARGET ?= $(OBJ)/muscle
+TARGET ?= $(OBJ)/supermuscle
+ifeq ($(notdir $(TARGET)),supermuscle)
+COMPAT_SYMLINK := $(dir $(TARGET))muscle
+endif
 
 PROJECT_SOURCES := $(shell sed -n 's/.*<ClCompile Include="\([^"]*\.cpp\)".*/\1/p' "$(SRC_DIR)/muscle.vcxproj")
 ifeq ($(strip $(PROJECT_SOURCES)),)
@@ -83,6 +86,7 @@ CPPFLAGS += -I$(SRC_DIR)
 $(TARGET): $(CPU_OBJECTS)
 	@mkdir -p "$(dir $@)"
 	$(CXX) $(CXXFLAGS) $(CPU_OBJECTS) -ldl -lrt -pthread -o $@
+	$(if $(COMPAT_SYMLINK),ln -sf "$(notdir $@)" "$(COMPAT_SYMLINK)")
 
 $(HOST_CPU)/myutils.o: private CPPFLAGS := -I$(OBJ) $(CPPFLAGS)
 $(HOST_CPU)/myutils.o: $(SRC_DIR)/myutils.cpp $(OBJ)/gitver.txt | $(HOST_CPU)
@@ -98,6 +102,7 @@ CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)
 $(TARGET): $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) $(GPU_DIR)/on_demand.ld
 	@mkdir -p "$(dir $@)"
 	$(CXX) $(CXXFLAGS) $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) -Wl,-T,$(GPU_DIR)/on_demand.ld -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib -lcudart_static -ldl -lrt -pthread -o $@
+	$(if $(COMPAT_SYMLINK),ln -sf "$(notdir $@)" "$(COMPAT_SYMLINK)")
 
 # Apply strict zero-fuzz integration patches into private build-tree copies.
 $(INTEGRATION)/%.cpp: $(SRC_DIR)/%.cpp $(GPU_DIR)/integration/%.patch | $(INTEGRATION)
@@ -155,13 +160,14 @@ $(OBJ)/gitver.txt: FORCE | $(OBJ)
 install: $(TARGET)
 	$(INSTALL) -d "$(DESTDIR)$(BINDIR)"
 	$(INSTALL) -m 0755 "$(TARGET)" "$(DESTDIR)$(BINDIR)/$(notdir $(TARGET))"
+	$(if $(COMPAT_SYMLINK),ln -sf "$(notdir $(TARGET))" "$(DESTDIR)$(BINDIR)/muscle")
 
 clean:
-	rm -rf "$(OBJ)" "$(TARGET)"
+	rm -rf "$(OBJ)" "$(TARGET)" $(if $(COMPAT_SYMLINK),"$(COMPAT_SYMLINK)")
 
 help:
-	@echo "Targets:"
-	@echo "  all       Build $(TARGET) (default: unified CPU + CUDA executable)"
+	@echo "SuperMUSCLE build targets:"
+	@echo "  all       Build $(TARGET) (default: unified CPU + CUDA executable$(if $(COMPAT_SYMLINK), + $(COMPAT_SYMLINK) symlink))"
 	@echo "  install   Install executable to \$$(DESTDIR)\$$(BINDIR) (PREFIX=$(PREFIX))"
 	@echo "  clean     Remove build directory ($(OBJ)) and $(TARGET)"
 	@echo "  help      Show this help message"
