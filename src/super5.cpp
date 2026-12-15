@@ -50,19 +50,27 @@ void Super5::ClusterLargeScale()
 			CoreSeqs.AddSequence(m_UniqueSeqs->GetSequence(i), false);
 			}
 		}
-	if (CoreSeqs.GetSeqCount() < 256 || (FragIndexes.empty() && !m_S4.m_MillionScale))
-		{
-		m_U.m_DomainPolicy = DomainLengthPolicy::AnalyzeLargeScale(*m_UniqueSeqs);
+	const bool Whole = CoreSeqs.GetSeqCount() < 256 || (FragIndexes.empty() && !m_S4.m_MillionScale);
+	m_S4.m_DomainPolicy = m_U.m_DomainPolicy =
+	  DomainLengthPolicy::AnalyzeLargeScale(Whole ? *m_UniqueSeqs : CoreSeqs);
+	if (Whole)
 		m_U.Run(*m_UniqueSeqs, m_MinEAPass1);
-		}
 	else
 		{
-		m_U.m_DomainPolicy = DomainLengthPolicy::AnalyzeLargeScale(CoreSeqs);
 		// Rank the core exactly as a standalone UClust run, keeping the word
 		// index and all membership/path arrays in the original unique index space.
 		vector<uint> Order;
 		CoreSeqs.GetLengthOrder(Order);
 		for (uint &i : Order) i = CoreIndexes[i];
+		// A median-scale domain can cover at least half of every longer
+		// row in the central 80% when P90 <= 2*P10. Test actual overlaps
+		// on the unsplit input before choosing the backbone representatives.
+		auto percentile = [&](uint p)
+			{ return m_UniqueSeqs->GetSeqLength(Order[Order.size()-1-Order.size()*p/100]); };
+		m_S4.m_OverlapClusters = m_S4.m_MillionScale && g_Alpha == ALPHA_Amino &&
+		  !Mega::m_Loaded && !optset_super5_minea1 && !ExceedsRatioStrict(percentile(90), percentile(10), 2, 1);
+		if (m_S4.m_OverlapClusters)
+			return m_U.RunOverlaps(*m_UniqueSeqs, m_MinEAPass1, Order, FragIndexes);
 		if (m_S4.m_MillionScale && Order.size() >= 32768)
 			m_U.RunStrided(*m_UniqueSeqs, m_MinEAPass1, Order);
 		else
@@ -72,7 +80,6 @@ void Super5::ClusterLargeScale()
 		}
 	if (m_U.m_MillionScale && g_Alpha == ALPHA_Amino && !Mega::m_Loaded)
 		m_U.RefineMemberPaths();
-	m_S4.m_DomainPolicy = m_U.m_DomainPolicy;
 	}
 
 void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
@@ -89,6 +96,7 @@ void Super5::MakeCentroidSeqs(MultiSequence &InputSeqs)
 	const uint UniqueCount = m_UniqueSeqs->GetSeqCount();
 	const uint MillionScaleMinSeqs = optd(millionscale_min_seqs, DEFAULT_MILLION_SCALE_MIN_SEQS);
 	m_S4.m_UniqueSeqCount = UniqueCount;
+	m_S4.m_OverlapClusters = false;
 	m_S4.m_LargeScale = UniqueCount >= optd(largescale_min_seqs, 25000u);
 	m_S4.m_MillionScale = m_S4.m_LargeScale && UniqueCount >= MillionScaleMinSeqs;
 	m_U.m_MillionScale = m_S4.m_MillionScale;
@@ -424,6 +432,8 @@ void Super5::InitMemberProjection(TransAln &TA) const
 		Rows.push_back({&GetGlobalInputSeqByIndex(GSI), MSAIndex, &m_GSIToMemberCentroidPath[GSI]});
 		}
 	TA.InitProjection(*m_CentroidMSA, std::move(Rows));
+	if (m_S4.m_OverlapClusters)
+		TA.RefineProjection();
 	}
 
 void Super5::AlignMembers()

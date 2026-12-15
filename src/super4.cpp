@@ -472,7 +472,7 @@ void Super4::ClusterTwoPass()
 			}
 		}
 
-	if (m_MillionScale && m_SuperfamMode && !optset_super4_minea1 && !optset_super4_minea2 &&
+	if (m_MillionScale && !m_OverlapClusters && m_SuperfamMode && !optset_super4_minea1 && !optset_super4_minea2 &&
 	  m_ClusterMFAs.size() >= 512)
 		CoalesceVecMFAs(m_ClusterMFAs, kCoalesceMaxShardSeqs, 0.50f, 64);
 	ClusterCount = SIZE(m_ClusterMFAs);
@@ -483,7 +483,7 @@ bool Super4::UseSparseStars() const
 	{
 	// Keep small inputs unchanged even with a lowered scale threshold. The
 	// star size bound guarantees enough leaves for the sparse guide tree.
-	return m_MillionScale && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
+	return m_MillionScale && !m_OverlapClusters && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
 	  GetInputSeqCount() >= kMaxStarSize * kSparseTreeMinClusters &&
 	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_calnout &&
 	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
@@ -737,7 +737,7 @@ void Super4::InitPP()
 		}
 
 	m_PP.m_TargetPairCount = m_TargetPairCount;
-	m_PP.m_ScaleSpinePairs = m_MillionScale && !optset_paircount;
+	m_PP.m_ScaleSpinePairs = m_MillionScale && !m_OverlapClusters && !optset_paircount;
 	m_PP.m_LargeScale = m_LargeScale;
 	m_PP.m_DomainPolicy = m_DomainPolicy;
 	m_PP.SetMSAs(MSAs, m_ClusterLabels);

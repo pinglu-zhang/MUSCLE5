@@ -21,6 +21,7 @@ public:
 	bool m_SuperfamMode = false;
 	bool m_LargeScale = false;
 	bool m_MillionScale = false;
+	bool m_OverlapClusters = false;
 	uint m_UniqueSeqCount = 0; // Super5 input after dereplication, before UClust
 	DomainLengthPolicy m_DomainPolicy;
 

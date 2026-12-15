@@ -710,7 +710,7 @@ bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &project
         dest[label] = '\n';
         dest += label+1;
         std::memcpy(dest, gaps.data(), body);
-        CudaPlaceResidues(projection, rows[rep], dest);
+        projection.PlaceResidues(rows[rep], 0, cols, dest, true);
         if (verify) {
             check.resize(body);
             projection.RenderRow(rows[rep], 0, cols, check.data(), true);

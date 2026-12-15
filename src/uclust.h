@@ -5,6 +5,11 @@
 
 void ComposePWPaths(const string &PathAB, const string &PathBC, uint LA, uint LC, string &PathAC);
 
+// Sortable inverse fixed-point overlap score and row index.
+using OverlapHit = pair<uint, uint>;
+vector<vector<OverlapHit>> GetOverlapNeighbors(const vector<vector<byte>> &Letters,
+  uint K, uint Limit, uint MinPer16, uint MaxHits);
+
 class UClust
 	{
 	static constexpr uint MAX_REJECTS = 8;
@@ -25,7 +30,11 @@ public:
 public:
 	void Run(MultiSequence &InputSeqs, float MinEA, const vector<uint> *QueryOrder = nullptr);
 	void RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint> &Order);
+	void RunOverlaps(MultiSequence &InputSeqs, float MinEA, vector<uint> &Order, vector<uint> &Fragments);
 	void ClusterFragments(const vector<uint> &FragIndexes);
+	// Match the matrix budget of ClusteringHmmScratch for member tracebacks.
+	static bool FitsMemberDP(uint x, uint y)
+		{ return x && y && uint64(x)+1 <= (64ULL*1024*1024)/(uint64(y)+1); }
 	void RefineMemberPaths();
 	uint Search(uint SeqIndex, string &Path);
 	void AddSeqToIndex(uint SeqIndex);

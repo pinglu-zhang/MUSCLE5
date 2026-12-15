@@ -20,6 +20,7 @@ public:
 		};
 	vector<FreshRow> m_FreshRows;
 	vector<vector<uint>> m_PosToCol;
+	vector<vector<uint>> m_Columns; // Refined output column of each ungapped residue.
 	vector<uint> m_MSAColToMaxInserts;
 	vector<uint> m_InsertStart;
 	MultiSequence *m_ExtendedMSA = 0;
@@ -31,8 +32,12 @@ public:
 	  const vector<string> &PWPaths);
 
 	void InitProjection(const MultiSequence &MSA, vector<FreshRow> Rows);
+	void RefineProjection();
+	template<class Put> void WalkProjection(uint Row, Put put) const;
 	// Row indexes start with the backbone, followed by the fresh sequences.
 	// A wrapped slice starts on an 80-column boundary and includes its final LF.
+	// PlaceResidues writes only letters into an already padded slice.
+	void PlaceResidues(uint Row, uint FirstCol, uint ColCount, char *Dest, bool Wrap) const;
 	void RenderRow(uint Row, uint FirstCol, uint ColCount, char *Dest, bool Wrap) const;
 	void LogMe() const;
 	void LogTPath1Aln(uint FreshIndex) const;

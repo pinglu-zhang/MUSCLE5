@@ -884,13 +884,8 @@ void UClust::RefineMemberPaths()
 			{
 			const uint q = uint(i), L = Length[q];
 			uint &Parent = m_SeqIndexToCentroidSeqIndex[q];
-			// Stay within the same matrix budget as ClusteringHmmScratch.
-			// A composed path is already available for larger pairs.
-			auto fits = [&](uint c)
-				{
-				return Length[c] && (uint64(L)+1) <= (64ULL*1024*1024)/(uint64(Length[c])+1);
-				};
-			if (Parent == q || !L || !fits(Parent)) continue;
+			// Only representatives have a root until the forest is expanded.
+			if (Parent == UINT_MAX || Parent == q || !FitsMemberDP(L, Length[Parent])) continue;
 			string &Path = m_SeqIndexToPath[q];
 			auto score = [&](uint c, string &p)
 				{
@@ -911,7 +906,7 @@ void UClust::RefineMemberPaths()
 			  m_InputSeqs->GetSequence(q)->GetBytePtr(), q, Length, 3, Scratch);
 			for (uint c : Targets)
 				{
-				if (c == Parent || !fits(c)) continue;
+				if (c == Parent || !FitsMemberDP(L, Length[c])) continue;
 				const float Value = score(c, Trial);
 				if (Value > Best && Value >= 0.60f)
 					{
@@ -921,6 +916,277 @@ void UClust::RefineMemberPaths()
 					}
 				}
 			}
+		}
+	}
+
+// K-mer support is counted once per sequence, including truncated rows.
+// Index words with bounded posting lists, then keep only the
+// strongest few overlaps per row. All rankings have a total integer order.
+vector<vector<OverlapHit>> GetOverlapNeighbors(const vector<vector<byte>> &Letters,
+  uint K, uint Limit, uint MinPer16, uint MaxHits)
+	{
+	const uint N = SIZE(Letters);
+	uint Dict = 1;
+	for (uint i = 0; i < K; ++i) Dict *= 20;
+	vector<vector<uint>> Words(N);
+	const uint Threads = GetRequestedThreadCount();
+#pragma omp parallel for num_threads(Threads) schedule(static)
+	for (int64_t i = 0; i < N; ++i)
+		{
+		auto &w = Words[i];
+		w.reserve(Letters[i].size());
+		uint code = 0, run = 0;
+		for (byte a : Letters[i])
+			{
+			if (a == 20) { run = code = 0; continue; }
+			code = (code*20 + a)%Dict;
+			if (++run >= K) w.push_back(code);
+			}
+		std::sort(w.begin(), w.end());
+		w.erase(std::unique(w.begin(), w.end()), w.end());
+		}
+
+	vector<size_t> Start(Dict+1);
+	for (const auto &row : Words)
+		for (uint w : row) ++Start[w];
+	size_t total = 0;
+	for (size_t &end : Start)
+		{
+		total += end;
+		end = total;
+		}
+	// Fill backwards so each end becomes the start of the list.
+	vector<uint> Hits(total);
+	for (uint i = 0; i < N; ++i)
+		for (uint w : Words[i])
+			Hits[--Start[w]] = i;
+
+	vector<vector<OverlapHit>> Rows(N);
+#pragma omp parallel num_threads(Threads)
+		{
+		vector<uint> Count(N), Touched;
+		vector<OverlapHit> Ranked;
+#pragma omp for schedule(dynamic, 32)
+		for (int64_t i = 0; i < N; ++i)
+			{
+			Touched.clear();
+			for (uint w : Words[i])
+				{
+				if (Start[w+1]-Start[w] > MaxHits) continue;
+				for (size_t k = Start[w]; k < Start[w+1]; ++k)
+					if (!Count[Hits[k]]++) Touched.push_back(Hits[k]);
+				}
+			Ranked.clear();
+			for (uint j : Touched)
+				{
+				const uint n = Count[j];
+				Count[j] = 0;
+				if (i == j || n < 3 || !UClust::FitsMemberDP(SIZE(Letters[i]), SIZE(Letters[j]))) continue;
+				// Require support on the shorter row, then rank by Dice
+				// similarity so longer overlaps win at equal coverage.
+				const uint a = SIZE(Words[i]), b = SIZE(Words[j]);
+				if (uint64(n)*16 < uint64(min(a,b))*MinPer16) continue;
+				const uint score = uint((uint64(n)<<24)/(a+b));
+				Ranked.push_back({UINT_MAX-score, j});
+				}
+			const uint keep = min(Limit, SIZE(Ranked));
+			std::partial_sort(Ranked.begin(), Ranked.begin()+keep, Ranked.end());
+			Rows[i].assign(Ranked.begin(), Ranked.begin()+keep);
+			}
+		}
+
+	return Rows;
+	}
+
+static vector<vector<uint>> OverlapForest(const vector<vector<byte>> &Letters)
+	{
+	const uint N = SIZE(Letters);
+	const auto Rows = GetOverlapNeighbors(Letters, 6, 4, 1, 512);
+	using Edge = pair<uint, pair<uint, uint>>;
+	// Kruskal in descending similarity order. Bound the number of rows
+	// sharing a single coordinate system to limit transitive gap drift.
+	vector<Edge> Edges;
+	Edges.reserve(4*size_t(N));
+	for (uint i = 0; i < N; ++i)
+		for (const auto &hit : Rows[i]) Edges.push_back({hit.first, {i, hit.second}});
+	std::sort(Edges.begin(), Edges.end());
+	vector<vector<uint>> Adj(N);
+	vector<uint> Parent(N), Size(N, 1);
+	for (uint i = 0; i < N; ++i) Parent[i] = i;
+	auto root = [&](uint i)
+		{
+		while (Parent[i] != i) i = Parent[i] = Parent[Parent[i]];
+		return i;
+		};
+	for (const auto &e : Edges)
+		{
+		const uint i = e.second.first, j = e.second.second;
+		uint a = root(i), b = root(j);
+		if (a == b || Size[a]+Size[b] > 128) continue;
+		if (Size[a] < Size[b]) std::swap(a,b);
+		Parent[b] = a;
+		Size[a] += Size[b];
+		Adj[i].push_back(j);
+		Adj[j].push_back(i);
+		}
+	return Adj;
+	}
+
+// Free terminal gaps distinguish truncation from an internal deletion.
+// Use the guide's BLOSUM62 scores in hundredths of a bit, including its
+// affine indel costs. The traceback requires one byte per cell.
+static string AlignOverlap(const vector<byte> &X, const vector<byte> &Y, const int Score[][21])
+	{
+	const uint m = SIZE(X), n = SIZE(Y);
+	const size_t stride = size_t(n)+1;
+	constexpr int Open = 550, Extend = 50;
+	vector<int> H(stride), V(stride, -Open);
+	vector<byte> Trace((size_t(m)+1)*stride);
+	int best = 0;
+	uint u = 0, v = 0;
+	for (uint i = 1; i <= m; ++i)
+		{
+		const int *row = Score[X[i-1]];
+		int diag = 0, gap = -Open;
+		for (uint j = 1; j <= n; ++j)
+			{
+			const int left = H[j-1]-Open, up = H[j]-Open;
+			gap = max(gap-Extend, left);
+			V[j] = max(V[j]-Extend, up);
+			const int match = diag + row[Y[j-1]];
+			diag = H[j];
+			const int h = H[j] = max(match, max(V[j], gap));
+			Trace[i*stride+j] = byte((h == match ? 0 : h == V[j] ? 1 : 2) |
+			  (V[j] > up ? 4 : 0) | (gap > left ? 8 : 0));
+			if ((i == m || j == n) && h > best) { best = h; u = i; v = j; }
+			}
+		}
+	string path(m-u, 'X');
+	path.append(n-v, 'Y');
+	uint same = 0, paired = 0, state = 0;
+	while (u && v)
+		{
+		const byte t = Trace[u*stride+v];
+		if (!state) state = t & 3;
+		if (state == 1) { path += 'X'; --u; state = (t & 4) ? 1 : 0; }
+		else if (state == 2) { path += 'Y'; --v; state = (t & 8) ? 2 : 0; }
+		else
+			{
+			path += 'B';
+			++paired;
+			--u;
+			--v;
+			if (X[u] == Y[v] && X[u] < 20) ++same;
+			}
+		}
+	if (2*paired < min(m,n) || 2*same < paired) return {};
+	path.append(u, 'X');
+	path.append(v, 'Y');
+	std::reverse(path.begin(), path.end());
+	return path;
+	}
+
+// A truncated intermediate has no coordinates for its missing flanks.
+// Extend from the nearest shared column on either side, instead of
+// turning a reappearing flank into an independent insertion.
+static void ComposeOverlap(const string &Child, const string &Parent, string &Out)
+	{
+	size_t i = 0, j = 0;
+	Out.clear();
+	Out.reserve(max(Child.size(), Parent.size()));
+	while (i < Child.size() || j < Parent.size())
+		{
+		const size_t x = i, y = j;
+		while (i < Child.size() && Child[i] == 'X') ++i;
+		while (j < Parent.size() && Parent[j] == 'Y') ++j;
+		const size_t nx = i-x, ny = j-y;
+		const size_t both = min(nx, ny);
+		if (x || y) Out.append(both, 'B');
+		Out.append(nx-both, 'X');
+		Out.append(ny-both, 'Y');
+		if (!x && !y) Out.append(both, 'B');
+		if (i == Child.size()) { asserta(j == Parent.size()); break; }
+		asserta(j < Parent.size());
+		if (Child[i] == 'B') Out += Parent[j];
+		else if (Parent[j] == 'B') Out += 'Y';
+		++i;
+		++j;
+		}
+	}
+
+static void BuildOverlapPaths(const MultiSequence &Input, const vector<uint> &Order,
+  const vector<uint> &Fragments, vector<uint> &Parent, vector<uint> &Visit, vector<string> &Paths)
+	{
+	const uint N = Input.GetSeqCount(), Threads = GetRequestedThreadCount();
+	vector<vector<byte>> Letters(N);
+	for (uint i = 0; i < N; ++i)
+		{
+		const Sequence &s = *Input.GetSequence(i);
+		auto &v = Letters[i];
+		v.reserve(s.GetLength());
+		for (char c : s.m_CharVec) v.push_back(byte(min(20u, uint(CharToLetter(c)))));
+		}
+	const auto Adj = OverlapForest(Letters);
+	// Start with the longest core row in each component. Visit parents
+	// before children, then process fragment-only components in input order.
+	Parent.assign(N, UINT_MAX);
+	Visit.reserve(N);
+	auto visit = [&](uint a)
+		{
+		if (Parent[a] != UINT_MAX) return;
+		Parent[a] = a;
+		size_t k = Visit.size();
+		Visit.push_back(a);
+		while (k < Visit.size())
+			{
+			const uint p = Visit[k++];
+			for (uint q : Adj[p])
+				if (Parent[q] == UINT_MAX)
+					{
+					Parent[q] = p;
+					Visit.push_back(q);
+					}
+			}
+		};
+	for (uint i : Order) visit(i);
+	for (uint i : Fragments) visit(i);
+	extern float Blosum62_sij[20][20];
+	int Score[21][21];
+	for (uint a = 0; a <= 20; ++a)
+		for (uint b = 0; b <= 20; ++b)
+			Score[a][b] = a == 20 || b == 20 ? -100 : int(std::lround(100*Blosum62_sij[a][b]));
+	Paths.resize(N);
+#pragma omp parallel for num_threads(Threads) schedule(dynamic, 16)
+	for (int64_t i = 0; i < N; ++i)
+		{
+		const uint p = Parent[i];
+		if (p == uint(i)) continue;
+		Paths[i] = AlignOverlap(Letters[i], Letters[p], Score);
+		if (Paths[i].empty()) Parent[i] = uint(i);
+		}
+	}
+
+void UClust::RunOverlaps(MultiSequence &Input, float MinEA, vector<uint> &Order, vector<uint> &Fragments)
+	{
+	vector<uint> Parent, Visit;
+	vector<string> Paths;
+	BuildOverlapPaths(Input, Order, Fragments, Parent, Visit, Paths);
+	auto child = [&](uint i) { return Parent[i] != i; };
+	Order.erase(std::remove_if(Order.begin(), Order.end(), child), Order.end());
+	Fragments.erase(std::remove_if(Fragments.begin(), Fragments.end(), child), Fragments.end());
+	ProgressLog("Overlap forest: %u rows, %u core and %u fragment representatives\n",
+	  Input.GetSeqCount(), SIZE(Order), SIZE(Fragments));
+	RunStrided(Input, MinEA, Order);
+	if (!Fragments.empty()) ClusterFragments(Fragments);
+	RefineMemberPaths();
+	for (uint i : Visit)
+		{
+		const uint p = Parent[i];
+		if (p == i) continue;
+		const uint root = m_SeqIndexToCentroidSeqIndex[p];
+		m_SeqIndexToCentroidSeqIndex[i] = root;
+		if (p == root) m_SeqIndexToPath[i].swap(Paths[i]);
+		else ComposeOverlap(Paths[i], m_SeqIndexToPath[p], m_SeqIndexToPath[i]);
 		}
 	}
 

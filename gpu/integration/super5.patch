@@ -7,7 +7,7 @@
  #include "super4.h"
  #include "sequence.h"
  #include "multisequence.h"
-@@ -569,6 +571,11 @@
+@@ -579,6 +581,11 @@
  
  	FILE *f = CreateStdioFile(FileName);
  	const uint Cols = TA.m_ExtendedMSAColCount;
@@ -19,7 +19,7 @@
  	const size_t BodyBytes = size_t(Cols) + (size_t(Cols)+79)/80;
  	const uint Threads = GetRequestedThreadCount();
  	vector<size_t> Offsets;
-@@ -669,7 +676,7 @@
+@@ -679,7 +686,7 @@
  		Die("-super5 does not support -mega, use -super7");
  
  	MultiSequence InputSeqs;

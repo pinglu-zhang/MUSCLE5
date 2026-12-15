@@ -1372,9 +1372,7 @@ void CudaRefineMemberPaths(UClust &u, const USorter &index, const vector<unsigne
     auto &paths = u.m_SeqIndexToPath;
     const unsigned threads = GetRequestedThreadCount(), mxcsr = CaptureMxcsr();
     const size_t batch = GetCudaDeviceProfile().pairBatchSize();
-    auto fits = [&](unsigned q, unsigned c) {
-        return length[c] && uint64(length[q])+1 <= (64ULL*1024*1024)/(uint64(length[c])+1);
-    };
+    auto fits = [&](unsigned q, unsigned c) { return UClust::FitsMemberDP(length[q],length[c]); };
     auto value = [&](unsigned q, unsigned c, float ea) {
         const unsigned x = length[q], y = length[c];
         return ea * (float(min(x,y))/x) * sqrtf(float(x)/max(x,y));
@@ -1426,7 +1424,8 @@ void CudaRefineMemberPaths(UClust &u, const USorter &index, const vector<unsigne
         pending.clear();
     };
     for (unsigned q = 0; q < length.size(); ++q) {
-        if (parent[q] == q || !length[q] || !fits(q,parent[q])) continue;
+        // Forest children inherit the refined path of their representative.
+        if (parent[q] == UINT_MAX || parent[q] == q || !fits(q,parent[q])) continue;
         pending.push_back({q,parent[q]});
         ++direct;
         if (pending.size() == batch) flush(true);

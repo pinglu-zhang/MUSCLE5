@@ -5,63 +5,14 @@
  #include "transaln.h"
 +#include "dispatch.h"
 +#include "cuda_transaln.h"
+ #include "uclust.h"
+ #include <iterator>
  
- /***
- PWPath:
-@@ -285,14 +287,14 @@
- 	{
- 	const uint FreshCount = FreshSeqs.GetSeqCount();
- 	asserta(FreshIndexToMSAIndex.size() == FreshCount && PWPaths.size() == FreshCount);
--	m_FreshSeqs = &FreshSeqs;
--	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
--	m_PWPaths = &PWPaths;
- 	vector<FreshRow> Rows;
- 	Rows.reserve(FreshCount);
- 	for (uint i = 0; i < FreshCount; ++i)
- 		Rows.push_back({FreshSeqs.GetSequence(i), FreshIndexToMSAIndex[i], &PWPaths[i]});
- 	InitProjection(MSA, std::move(Rows));
-+	m_FreshSeqs = &FreshSeqs;
-+	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
-+	m_PWPaths = &PWPaths;
- 	}
- 
- // X consumes fresh letters at the boundary after the last consumed backbone
-@@ -330,6 +332,9 @@
- 
- void TransAln::InitProjection(const MultiSequence &MSA, vector<FreshRow> Rows)
- 	{
-+	m_FreshSeqs = nullptr;
-+	m_FreshIndexToMSAIndex = nullptr;
-+	m_PWPaths = nullptr;
- 	m_MSA = &MSA;
- 	m_ExtendedMSA = nullptr;
- 	m_MSAColCount = MSA.GetColCount();
-@@ -347,0 +353,20 @@
-+	}
-+
-+void CudaPlaceResidues(const TransAln &ta, uint row, char *wrapped)
-+	{
-+	auto put = [&](uint col, char letter) { wrapped[size_t(col)+col/80] = letter; };
-+	auto backbone = [&](uint col) { return ta.m_InsertStart[col]+ta.m_MSAColToMaxInserts[col]; };
-+	if (row < ta.GetMSACount())
-+		{
-+		const char *seq = ta.GetMSASeq(row).GetCharPtr();
-+		for (uint col : ta.m_PosToCol[row]) put(backbone(col),seq[col]);
-+		return;
-+		}
-+	const auto &fresh = ta.m_FreshRows[row-ta.GetMSACount()];
-+	const char *seq = fresh.Seq->GetCharPtr();
-+	WalkFreshPath(fresh,ta.m_PosToCol[fresh.MSAIndex],ta.m_MSAColCount,
-+	  [&](uint col, uint pos) { put(backbone(col),seq[pos]); },
-+	  [&](uint col, uint pos, uint count)
-+		{
-+		for (uint k = 0; k < count; ++k) put(ta.m_InsertStart[col]+k,seq[pos+k]);
-+		});
-@@ -663,6 +688,9 @@
+@@ -688,6 +690,9 @@
  
  void TransAln::MakeExtendedMSA()
  	{
-+	if (g_UseCudaBackend && m_FreshSeqs &&
++	if (g_UseCudaBackend && m_FreshSeqs && m_Columns.empty() &&
 +	  CudaTransAlnMakeExtendedMSA(*this, *m_MSA, *m_FreshSeqs, *m_FreshIndexToMSAIndex, *m_PWPaths))
 +		return;
  	const uint MSACount = GetMSACount();

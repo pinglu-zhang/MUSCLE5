@@ -1,5 +1,7 @@
 #include "muscle.h"
 #include "transaln.h"
+#include "uclust.h"
+#include <iterator>
 
 /***
 PWPath:
@@ -285,14 +287,14 @@ void TransAln::Init(const MultiSequence &MSA,
 	{
 	const uint FreshCount = FreshSeqs.GetSeqCount();
 	asserta(FreshIndexToMSAIndex.size() == FreshCount && PWPaths.size() == FreshCount);
-	m_FreshSeqs = &FreshSeqs;
-	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
-	m_PWPaths = &PWPaths;
 	vector<FreshRow> Rows;
 	Rows.reserve(FreshCount);
 	for (uint i = 0; i < FreshCount; ++i)
 		Rows.push_back({FreshSeqs.GetSequence(i), FreshIndexToMSAIndex[i], &PWPaths[i]});
 	InitProjection(MSA, std::move(Rows));
+	m_FreshSeqs = &FreshSeqs;
+	m_FreshIndexToMSAIndex = &FreshIndexToMSAIndex;
+	m_PWPaths = &PWPaths;
 	}
 
 // X consumes fresh letters at the boundary after the last consumed backbone
@@ -330,6 +332,10 @@ static void WalkFreshPath(const TransAln::FreshRow &Row, const vector<uint> &Col
 
 void TransAln::InitProjection(const MultiSequence &MSA, vector<FreshRow> Rows)
 	{
+	m_FreshSeqs = nullptr;
+	m_FreshIndexToMSAIndex = nullptr;
+	m_PWPaths = nullptr;
+	m_Columns.clear();
 	m_MSA = &MSA;
 	m_ExtendedMSA = nullptr;
 	m_MSAColCount = MSA.GetColCount();
@@ -604,20 +610,9 @@ void TransAln::LogMPathAln(uint MSAIndex, bool WithPath) const
 	asserta(MSACol == m_MSAColCount);
 	}
 
-void TransAln::RenderRow(uint RowIndex, uint FirstCol, uint ColCount, char *Dest, bool Wrap) const
+template<class Put>
+void TransAln::WalkProjection(uint RowIndex, Put put) const
 	{
-	asserta(FirstCol <= m_ExtendedMSAColCount && ColCount <= m_ExtendedMSAColCount-FirstCol);
-	if (ColCount == 0) return;
-	const size_t Lines = Wrap ? (size_t(ColCount)+79)/80 : 0;
-	std::fill_n(Dest, size_t(ColCount)+Lines, '-');
-	for (size_t line = 0; line < Lines; ++line)
-		Dest[min(size_t(ColCount), (line+1)*80)+line] = '\n';
-
-	auto put = [&](uint Col, char Letter)
-		{
-		const uint i = Col-FirstCol;
-		if (i < ColCount) Dest[size_t(i) + (Wrap ? i/80 : 0)] = Letter;
-		};
 	auto backbone = [&](uint col) { return m_InsertStart[col] + m_MSAColToMaxInserts[col]; };
 	const uint N = GetMSACount();
 	if (RowIndex < N)
@@ -637,6 +632,36 @@ void TransAln::RenderRow(uint RowIndex, uint FirstCol, uint ColCount, char *Dest
 			for (uint k = 0; k < count; ++k) put(start+k, Seq[pos+k]);
 			});
 		}
+	}
+
+void TransAln::PlaceResidues(uint Row, uint FirstCol, uint ColCount, char *Dest, bool Wrap) const
+	{
+	auto put = [&](uint Col, char Letter)
+		{
+		const uint i = Col-FirstCol;
+		if (i < ColCount) Dest[size_t(i) + (Wrap ? i/80 : 0)] = Letter;
+		};
+	if (m_Columns.empty())
+		return WalkProjection(Row, put);
+
+	// Keep the original character, including case and ambiguous letters.
+	// Only backbone rows have gaps in their source sequence.
+	const uint N = GetMSACount();
+	const char *Seq = (Row < N ? GetMSASeq(Row) : GetFreshSeq(Row-N)).GetCharPtr();
+	const auto &Cols = m_Columns[Row];
+	for (uint i = 0; i < Cols.size(); ++i)
+		put(Cols[i], Seq[Row < N ? m_PosToCol[Row][i] : i]);
+	}
+
+void TransAln::RenderRow(uint Row, uint FirstCol, uint ColCount, char *Dest, bool Wrap) const
+	{
+	asserta(FirstCol <= m_ExtendedMSAColCount && ColCount <= m_ExtendedMSAColCount-FirstCol);
+	if (ColCount == 0) return;
+	const size_t Lines = Wrap ? (size_t(ColCount)+79)/80 : 0;
+	std::fill_n(Dest, size_t(ColCount)+Lines, '-');
+	for (size_t line = 0; line < Lines; ++line)
+		Dest[min(size_t(ColCount), (line+1)*80)+line] = '\n';
+	PlaceResidues(Row, FirstCol, ColCount, Dest, Wrap);
 	}
 
 Sequence *TransAln::ExtendFreshSeq(uint FreshIndex) const
@@ -672,6 +697,166 @@ void TransAln::MakeExtendedMSA()
 #pragma omp parallel for num_threads(Threads) if(Count >= 256 && Threads > 1) schedule(static)
 	for (int64_t i = 0; i < Count; ++i)
 		m_ExtendedMSA->m_Seqs[i] = i < MSACount ? ExtendMSASeq(uint(i)) : ExtendFreshSeq(uint(i)-MSACount);
+	}
+
+// Place every residue in order in the union of the row's original slots
+// and its neighbours' slots. Process rows with strong overlap support
+// first. Freeze the profile within each block, so only the ranking and
+// not the OpenMP scheduling determines which coordinates are visible.
+static void RefineLocalColumns(const vector<vector<byte>> &Letters,
+  vector<vector<uint>> &Columns, uint &Width)
+	{
+	const uint N = SIZE(Letters);
+	const auto Neighbors = GetOverlapNeighbors(Letters, 4, 48, 0, 1024);
+	vector<uint> Coverage(Width);
+	vector<pair<uint, uint>> Order;
+	Order.reserve(N);
+	for (uint i = 0; i < N; ++i)
+		{
+		for (uint c : Columns[i]) ++Coverage[c];
+		uint support = 0;
+		for (const auto &hit : Neighbors[i]) support += UINT_MAX-hit.first;
+		Order.push_back({UINT_MAX-support, i});
+		}
+	std::sort(Order.begin(), Order.end());
+	auto Reference = Columns;
+	extern float Blosum62_sij[20][20];
+	// Scores in hundredths of a bit. A match replaces two residue-gap
+	// comparisons, and keeping the current coordinate earns a small prior.
+	constexpr int MatchBonus = 75, Open = 250, Stay = 20;
+	int Score[21][21];
+	for (uint a = 0; a <= 20; ++a)
+		for (uint b = 0; b <= 20; ++b)
+			Score[a][b] = MatchBonus + (a == 20 || b == 20 ? -100 : int(std::lround(100*Blosum62_sij[a][b])));
+
+	const uint Threads = GetRequestedThreadCount();
+#pragma omp parallel num_threads(Threads)
+		{
+		struct ProfileCol
+			{
+			int Weight = 0, Prior = 0;
+			int Match[21] = {};
+			};
+		vector<ProfileCol> Profile(Width);
+		vector<uint> Used, Target;
+		vector<int64_t> Best;
+		vector<byte> Trace;
+		constexpr uint Blocks = 8;
+		for (uint block = 0; block < Blocks; ++block)
+			{
+			const int64_t lo = int64_t(N)*block/Blocks, hi = int64_t(N)*(block+1)/Blocks;
+#pragma omp for schedule(dynamic, 16)
+			for (int64_t u = lo; u < hi; ++u)
+				{
+				const uint i = Order[u].second;
+				const auto &Source = Reference[i];
+				Used.clear();
+				int Total = 0;
+				for (const auto &hit : Neighbors[i])
+					{
+					const uint j = hit.second;
+					// Bound the traceback area by the member matrix budget.
+					if (!UClust::FitsMemberDP(SIZE(Source), SIZE(Used)+SIZE(Reference[j]))) break;
+					const int weight = 1 + int((UINT_MAX-hit.first) >> 16);
+					Total += weight;
+					for (uint k = 0; k < Reference[j].size(); ++k)
+						{
+						const uint c = Reference[j][k];
+						auto &col = Profile[c];
+						if (!col.Weight) Used.push_back(c);
+						col.Weight += weight;
+						const int *s = Score[Letters[j][k]];
+						for (uint a = 0; a <= 20; ++a) col.Match[a] += weight*s[a];
+						}
+					}
+
+				std::sort(Used.begin(), Used.end());
+				Target.clear();
+				std::set_union(Source.begin(), Source.end(), Used.begin(), Used.end(), std::back_inserter(Target));
+				// Global occupancy gives common columns a modest prior even
+				// when a local profile is dominated by truncated rows.
+				for (uint c : Target)
+					Profile[c].Prior = int(int64_t(40)*Total*Coverage[c]/N);
+				// State (r,k) places the first r+1 residues in r+k+1 columns.
+				// A run of skipped columns pays once at its first column.
+				const size_t stride = Target.size()-Source.size()+1;
+				Best.assign(stride, 0);
+				Trace.resize(stride*Source.size());
+				for (size_t r = 0; r < Source.size(); ++r)
+					{
+					int64_t gap = 0;
+					const uint aa = Letters[i][r];
+					for (size_t k = 0; k < stride; ++k)
+						{
+						const uint c = Target[r+k];
+						const auto &col = Profile[c];
+						int64_t value = Best[k] + col.Match[aa] + col.Prior + (c == Source[r] ? Stay*Total : 0);
+						byte step = 0;
+						if (k)
+							{
+							const int64_t start = Best[k-1] - Open*col.Weight;
+							if (k > 1 && gap > start) step = 2;
+							else gap = start;
+							if (gap > value) { value = gap; step |= 1; }
+							}
+						Trace[r*stride+k] = step;
+						Best[k] = value;
+						}
+					}
+				size_t k = stride-1;
+				for (size_t r = Source.size(); r-- > 0; )
+					{
+					while (Trace[r*stride+k] & 1)
+						{
+						while (Trace[r*stride+k] & 2) --k;
+						--k;
+						}
+					Columns[i][r] = Target[r+k];
+					}
+				for (uint c : Used) Profile[c] = {};
+				}
+#pragma omp for schedule(static)
+			for (int64_t u = lo; u < hi; ++u)
+				{
+				const uint i = Order[u].second;
+				Reference[i] = Columns[i];
+				}
+			}
+		}
+
+	// Eliminate columns vacated by all rows without changing their order.
+	vector<uint> Index(Width);
+	for (const auto &row : Columns)
+		for (uint c : row) Index[c] = 1;
+	Width = 0;
+	for (uint &c : Index) if (c) c = Width++;
+#pragma omp parallel for num_threads(Threads) schedule(static)
+	for (int64_t i = 0; i < N; ++i)
+		for (uint &c : Columns[i]) c = Index[c];
+	}
+
+void TransAln::RefineProjection()
+	{
+	const uint N = GetMSACount(), Count = N + GetFreshCount();
+	vector<vector<byte>> Letters(Count);
+	m_Columns.resize(Count);
+	const uint Threads = omp_in_parallel() ? 1u : GetRequestedThreadCount();
+#pragma omp parallel for num_threads(Threads) if(Threads > 1) schedule(static)
+	for (int64_t i = 0; i < Count; ++i)
+		{
+		const uint L = i < N ? SIZE(m_PosToCol[i]) : GetFreshSeqLength(uint(i)-N);
+		auto &Cols = m_Columns[i];
+		auto &Codes = Letters[i];
+		Cols.clear();
+		Cols.reserve(L);
+		Codes.reserve(L);
+		WalkProjection(uint(i), [&](uint col, char letter)
+			{
+			Cols.push_back(col);
+			Codes.push_back(byte(min(20u, uint(CharToLetter(letter)))));
+			});
+		}
+	RefineLocalColumns(Letters, m_Columns, m_ExtendedMSAColCount);
 	}
 
 void cmd_transaln()
