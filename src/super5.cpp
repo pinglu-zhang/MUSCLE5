@@ -65,10 +65,8 @@ void Super5::ClusterLargeScale()
 		// A median-scale domain can cover at least half of every longer
 		// row in the central 80% when P90 <= 2*P10. Test actual overlaps
 		// on the unsplit input before choosing the backbone representatives.
-		auto percentile = [&](uint p)
-			{ return m_UniqueSeqs->GetSeqLength(Order[Order.size()-1-Order.size()*p/100]); };
 		m_S4.m_OverlapClusters = m_S4.m_MillionScale && g_Alpha == ALPHA_Amino &&
-		  !Mega::m_Loaded && !optset_super5_minea1 && !ExceedsRatioStrict(percentile(90), percentile(10), 2, 1);
+		  !Mega::m_Loaded && !optset_super5_minea1 && !m_U.m_DomainPolicy.HasWideCore();
 		if (m_S4.m_OverlapClusters)
 			return m_U.RunOverlaps(*m_UniqueSeqs, m_MinEAPass1, Order, FragIndexes);
 		if (m_S4.m_MillionScale && Order.size() >= 32768)

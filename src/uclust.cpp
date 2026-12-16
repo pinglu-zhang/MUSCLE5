@@ -892,18 +892,18 @@ void UClust::RefineMemberPaths()
 				// EA is normalized by the shorter row. Express the expected
 				// matches per query residue and discount excess target flanks.
 				const float EA = AlignSeqPair(q, c, p);
-				return EA * (float(min(L, Length[c]))/L) * sqrtf(float(L)/max(L, Length[c]));
+				return MemberScore(EA, L, Length[c]);
 				};
 
 			float Best = score(Parent, Direct);
 			// At fixed row lengths, a longer path introduces more insertions.
 			if (Direct.size() <= Path.size()) Path.swap(Direct);
-			if (Best >= 0.75f) continue;
+			if (!SearchMemberRoots(Best)) continue;
 			// Require an improvement over the original root, then rank
 			// competing candidates by the same score with stable ties.
-			Best += 0.05f;
+			Best = RequiredMemberScore(Best);
 			const auto &Targets = Index.SearchSeqTopKNormalizedExcludeSelf(
-			  m_InputSeqs->GetSequence(q)->GetBytePtr(), q, Length, 3, Scratch);
+			  m_InputSeqs->GetSequence(q)->GetBytePtr(), q, Length, MemberCandidateCount(), Scratch);
 			for (uint c : Targets)
 				{
 				if (c == Parent || !FitsMemberDP(L, Length[c])) continue;

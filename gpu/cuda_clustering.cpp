@@ -1373,10 +1373,6 @@ void CudaRefineMemberPaths(UClust &u, const USorter &index, const vector<unsigne
     const unsigned threads = GetRequestedThreadCount(), mxcsr = CaptureMxcsr();
     const size_t batch = GetCudaDeviceProfile().pairBatchSize();
     auto fits = [&](unsigned q, unsigned c) { return UClust::FitsMemberDP(length[q],length[c]); };
-    auto value = [&](unsigned q, unsigned c, float ea) {
-        const unsigned x = length[q], y = length[c];
-        return ea * (float(min(x,y))/x) * sqrtf(float(x)/max(x,y));
-    };
     struct Trial { unsigned q, c; };
     vector<Trial> pending;
     vector<unsigned> weak;
@@ -1407,11 +1403,11 @@ void CudaRefineMemberPaths(UClust &u, const USorter &index, const vector<unsigne
         for (size_t k = 0; k < pending.size(); ++k) {
             const unsigned q = pending[k].q, c = pending[k].c;
             auto &r = results[k];
-            const float score = value(q,c,r.ea);
+            const float score = UClust::MemberScore(r.ea,length[q],length[c]);
             if (first) {
                 if (r.path.size() <= paths[q].size()) paths[q].swap(r.path);
-                if (score < 0.75f) {
-                    best[q] = score+0.05f;
+                if (u.SearchMemberRoots(score)) {
+                    best[q] = u.RequiredMemberScore(score);
                     weak.push_back(q);
                 }
             } else if (score > best[q] && score >= 0.60f) {
@@ -1433,7 +1429,8 @@ void CudaRefineMemberPaths(UClust &u, const USorter &index, const vector<unsigne
     flush(true);
     const double ranked = CudaClockSeconds();
     vector<vector<unsigned>> ranks;
-    if (!weak.empty() && !CudaNormalizedRanks(index,seqs,length,weak,3,ranks)) {
+    const unsigned limit = u.MemberCandidateCount();
+    if (!weak.empty() && !CudaNormalizedRanks(index,seqs,length,weak,limit,ranks)) {
         ranks.resize(weak.size());
         #pragma omp parallel num_threads(threads)
         {
@@ -1443,7 +1440,7 @@ void CudaRefineMemberPaths(UClust &u, const USorter &index, const vector<unsigne
             for (int64_t k = 0; k < int64_t(weak.size()); ++k) {
                 const unsigned q = weak[k];
                 ranks[k] = index.SearchSeqTopKNormalizedExcludeSelf(
-                    seqs.GetSequence(q)->GetBytePtr(),q,length,3,scratch);
+                    seqs.GetSequence(q)->GetBytePtr(),q,length,limit,scratch);
             }
         }
     }

@@ -36,6 +36,20 @@ public:
 	static bool FitsMemberDP(uint x, uint y)
 		{ return x && y && uint64(x)+1 <= (64ULL*1024*1024)/(uint64(y)+1); }
 	void RefineMemberPaths();
+	// A short domain can have high EA against an unrelated longer root.
+	// In a wide core, compare roots across shards until the required
+	// improvement would exceed the maximum normalized score of one.
+	uint MemberCandidateCount() const { return m_DomainPolicy.HasWideCore() ? MAX_REJECTS : 3u; }
+	// Only the shorter side needs a length correction. Form this ratio
+	// once so a fixed query length cannot turn an EA tie into a win.
+	static float MemberScore(float EA, uint QueryLength, uint RootLength)
+		{
+		const float Ratio = float(min(QueryLength, RootLength))/max(QueryLength, RootLength);
+		return EA * (QueryLength < RootLength ? sqrtf(Ratio) : Ratio);
+		}
+	static float RequiredMemberScore(float Score) { return Score + 0.05f; }
+	bool SearchMemberRoots(float Score) const
+		{ return m_DomainPolicy.HasWideCore() ? RequiredMemberScore(Score) < 1.0f : Score < 0.75f; }
 	uint Search(uint SeqIndex, string &Path);
 	void AddSeqToIndex(uint SeqIndex);
 	float AlignSeqPair(uint SeqIndex1, uint SeqIndex2, string &Path);

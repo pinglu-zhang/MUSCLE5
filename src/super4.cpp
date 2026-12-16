@@ -1174,10 +1174,9 @@ void Super4::MakeSparseGuideTree()
 	const bool Protein = g_Alpha == ALPHA_Amino && !Mega::m_Loaded;
 	const bool LargeProtein = Protein && m_LargeScale;
 	const bool TwoPassProtein = LargeProtein && !UseSparseStars();
-	// Retain the two-pass consensus neighborhood when changing the scorer.
-	// Small protein and star guides use the shorter list for profile sampling.
-	const bool SampleNeighbors = Protein && !TwoPassProtein;
-	const uint NeighborLimit = SampleNeighbors ? 32u : 128u;
+	// The two-pass guide uses a wider neighborhood than a star guide.
+	const bool ShortList = Protein && !TwoPassProtein;
+	const uint NeighborLimit = ShortList ? 32u : 128u;
 	if (Protein)
 		ScoreProteinGuideEdges(m_ConsensusSeqs, NeighborLimit, Edges);
 	else
@@ -1187,9 +1186,11 @@ void Super4::MakeSparseGuideTree()
 		ScoreSparseEdges(m_ConsensusSeqs, m_DomainPolicy, Edges);
 		}
 
-	// A guide edge compares representatives. Large two-pass clusters need
-	// the full profile sample across both children, including distant rows.
-	if (SampleNeighbors)
+	// In a two-pass guide, add links between comparable core domains.
+	// Overlap forests already use local evidence for grouping and projection.
+	const bool AddLinks = TwoPassProtein && !m_OverlapClusters &&
+	  !m_DomainPolicy.HasWideCore() && !optset_paircount;
+	if (ShortList || AddLinks)
 		{
 		auto &neighbors = m_PP.m_GuideNeighbors;
 		neighbors.resize(K);
@@ -1208,9 +1209,9 @@ void Super4::MakeSparseGuideTree()
 			const float Similarity = 1.0f - Edge.Dist;
 			Edge.Dist = 1.0f - Similarity*Similarity;
 			}
-	// Average support across the consensus leaves of two-pass clusters.
-	// A single close pair should not determine a whole profile merge.
-	const LINKAGE Link = TwoPassProtein ? LINKAGE_Avg : LINKAGE_Biased;
+	// Count each consensus leaf once, including missing links at distance one.
+	// A single domain match then loses influence as either profile grows.
+	const LINKAGE Link = LargeProtein ? LINKAGE_Avg : LINKAGE_Biased;
 	RunSparseUPGMA(m_ClusterLabels, Edges, Link, m_GuideTree_None);
 	}
 

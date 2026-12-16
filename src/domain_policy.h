@@ -72,6 +72,7 @@ struct DomainLengthPolicy
 	DomainRegime m_Regime = DomainRegime::SingleDomain;
 	std::uint32_t m_MedLen = 0;
 	bool m_LargeScale = false;
+	std::uint32_t m_CoreP10 = 0, m_CoreP90 = 0;
 
 	// Filter the full EA candidate list only if at least 16 of the top 21 fail.
 	static constexpr unsigned kIncompProbeCount = 21;
@@ -79,18 +80,19 @@ struct DomainLengthPolicy
 
 	bool IsActive() const { return m_Regime != DomainRegime::SingleDomain && m_MedLen > 0; }
 	bool IsTight() const { return m_Regime == DomainRegime::TightCoreMultiDomain; }
+	bool HasWideCore() const { return ExceedsRatioStrict(m_CoreP90, m_CoreP10, 2, 1); }
 	std::uint32_t MedLen() const { return m_MedLen; }
 
 	DomainLengthPolicy WithMedian(std::uint32_t medLen) const
 		{
 		if (!m_LargeScale && (!IsActive() || medLen == 0))
 			return {};
-		return {m_Regime, medLen, m_LargeScale};
+		return {m_Regime, medLen, m_LargeScale, m_CoreP10, m_CoreP90};
 		}
 
 	DomainLengthPolicy Disabled() const
 		{
-		return {DomainRegime::SingleDomain, m_MedLen, m_LargeScale};
+		return {DomainRegime::SingleDomain, m_MedLen, m_LargeScale, m_CoreP10, m_CoreP90};
 		}
 
 	static std::uint32_t MedianLength(const MultiSequence &seqs)
@@ -180,7 +182,7 @@ struct DomainLengthPolicy
 		// (>= max(4, n/2000) exceeding 10/7x) or >=2 discrete multi-domain sequences
 		// jumping >=1.25x above P99 or reaching >=1.85x the core median.
 		if (!med || n < 64 || lengths[63] > med)
-			return {DomainRegime::SingleDomain, med, true};
+			return {DomainRegime::SingleDomain, med, true, p10, p90};
 		const unsigned tBulk = lengths[n - std::max(4u, n/2000)];
 		const unsigned t2 = lengths[n - 2];
 		const bool bulkTail = ExceedsRatioStrict(tBulk, med, 10, 7) &&
@@ -190,9 +192,9 @@ struct DomainLengthPolicy
 		  (!ExceedsRatioStrict(p99, med, 23, 20) || AtLeastRatio(t2, p99, 5, 4) ||
 		   AtLeastRatio(t2, med, 37, 20));
 		if (!bulkTail && !discreteTail)
-			return {DomainRegime::SingleDomain, med, true};
+			return {DomainRegime::SingleDomain, med, true, p10, p90};
 		const bool tight = AtLeastRatio(p10, med, 1, 2) && !ExceedsRatioStrict(p90, med, 6, 5);
-		return {tight ? DomainRegime::TightCoreMultiDomain : DomainRegime::WideMultiDomain, med, true};
+		return {tight ? DomainRegime::TightCoreMultiDomain : DomainRegime::WideMultiDomain, med, true, p10, p90};
 		}
 
 	// Irreversible greedy star-cluster absorption allows linker slack (+20/+25 aa).
