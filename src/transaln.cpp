@@ -699,35 +699,179 @@ void TransAln::MakeExtendedMSA()
 		m_ExtendedMSA->m_Seqs[i] = i < MSACount ? ExtendMSASeq(uint(i)) : ExtendFreshSeq(uint(i)-MSACount);
 	}
 
+static constexpr int ProjectionOpen = 250;
+
+static void ProjectionScores(int Score[][21], int MatchBonus)
+	{
+	extern float Blosum62_sij[20][20];
+	for (uint a = 0; a <= 20; ++a)
+		for (uint b = 0; b <= 20; ++b)
+			Score[a][b] = MatchBonus + (a == 20 || b == 20 ? -100 : int(std::lround(100*Blosum62_sij[a][b])));
+	}
+
+static vector<vector<uint>> ProjectionGroups(const vector<vector<OverlapHit>> &Neighbors)
+	{
+	const uint N = SIZE(Neighbors);
+	vector<uint> Parent(N), Size(N, 1);
+	for (uint i = 0; i < N; ++i) Parent[i] = i;
+	auto root = [&](uint i)
+		{
+		while (i != Parent[i]) i = Parent[i] = Parent[Parent[i]];
+		return i;
+		};
+	for (uint i = 0; i < N; ++i)
+		for (const auto &hit : Neighbors[i])
+			{
+			// The overlap score is 2^23 times the Dice coefficient.
+			// Link rows sharing at least a quarter of their 5-mers.
+			if (UINT_MAX-hit.first < (1u << 23)/4) break;
+			// Match the component bound of the overlap forest.
+			uint a = root(i), b = root(hit.second);
+			if (a == b || Size[a]+Size[b] > 128) continue;
+			if (Size[a] < Size[b]) std::swap(a, b);
+			Size[a] += Size[b];
+			Parent[b] = a;
+			}
+	vector<vector<uint>> Groups(N);
+	for (uint i = 0; i < N; ++i) Groups[root(i)].push_back(i);
+	return Groups;
+	}
+
+struct ProjectionSite
+	{
+	int Value[21] = {};
+	int Total = 0;
+	};
+
+// Expected substitution score against a whole column. Gaps contribute
+// zero. Use fixed point for the number of independent rows it represents.
+static constexpr uint RowUnit = 256;
+
+static vector<ProjectionSite> ColumnScores(const vector<vector<byte>> &Letters,
+  const vector<vector<uint>> &Columns, uint Width, const int Score[][21], uint Weight)
+	{
+	const uint N = SIZE(Letters);
+	vector<ProjectionSite> Profile(Width);
+	for (uint i = 0; i < N; ++i)
+		for (uint k = 0; k < Columns[i].size(); ++k)
+			{
+			auto &s = Profile[Columns[i][k]];
+			++s.Total;
+			if (Weight) ++s.Value[Letters[i][k]];
+			}
+	if (!Weight) return Profile;
+	for (auto &s : Profile)
+		{
+		const auto Counts = s;
+		for (uint a = 0; a <= 20; ++a)
+			{
+			int64_t sum = 0;
+			for (uint b = 0; b <= 20; ++b)
+				sum += int64_t(Counts.Value[b])*Score[b][a];
+			s.Value[a] = int(sum*Weight/N/RowUnit);
+			}
+		}
+	return Profile;
+	}
+
+// Moving each group as a profile preserves the residue pairs within it.
+static void PlaceProfiles(const vector<vector<byte>> &Letters,
+  vector<vector<uint>> &Columns, uint Width, const vector<vector<OverlapHit>> &Neighbors)
+	{
+	const uint N = SIZE(Letters);
+	const auto Groups = ProjectionGroups(Neighbors);
+	// A matched site avoids one gap opening between the two profiles.
+	int Score[21][21];
+	ProjectionScores(Score, ProjectionOpen);
+	const auto Profile = ColumnScores(Letters, Columns, Width, Score, RowUnit);
+	constexpr int Stay = 50;
+	vector<uint> Core;
+	for (uint c = 0; c < Width; ++c)
+		if (uint64(Profile[c].Total)*4 >= N) Core.push_back(c);
+#pragma omp parallel num_threads(GetRequestedThreadCount())
+		{
+		vector<ProjectionSite> Local(Width);
+		vector<uint> Used, Target, Map(Width);
+		vector<int64_t> Best;
+		vector<byte> Trace;
+#pragma omp for schedule(dynamic, 16)
+		for (int64_t g = 0; g < N; ++g)
+			{
+			const auto &Group = Groups[g];
+			if (Group.empty()) continue;
+			Used.clear();
+			for (uint i : Group)
+				for (uint k = 0; k < Columns[i].size(); ++k)
+					{
+					const uint c = Columns[i][k];
+					auto &s = Local[c];
+					if (!s.Total) Used.push_back(c);
+					++s.Total;
+					++s.Value[Letters[i][k]];
+					}
+			std::sort(Used.begin(), Used.end());
+			Target.clear();
+			std::set_union(Used.begin(), Used.end(), Core.begin(), Core.end(), std::back_inserter(Target));
+			const size_t stride = Target.size()-Used.size()+1;
+			// Map the ordered group columns into their original slots
+			// and the shared core. Each DP step places a whole column
+			// or skips a target, so no two group columns can collide.
+			Best.assign(stride, 0);
+			Trace.resize(stride*Used.size());
+			for (uint r = 0; r < Used.size(); ++r)
+				{
+				const uint c = Used[r];
+				const auto &s = Local[c];
+				for (size_t k = 0; k < stride; ++k)
+					{
+					const uint d = Target[r+k];
+					int score = d == c ? Stay*s.Total : 0;
+					for (uint a = 0; a <= 20; ++a)
+						score += s.Value[a]*Profile[d].Value[a];
+					const int64_t v = Best[k] + score;
+					const bool skip = k && Best[k-1] > v;
+					Best[k] = skip ? Best[k-1] : v;
+					Trace[r*stride+k] = skip;
+					}
+				}
+			size_t k = stride-1;
+			for (size_t r = Used.size(); r-- > 0; )
+				{
+				while (Trace[r*stride+k]) --k;
+				Map[Used[r]] = Target[r+k];
+				Local[Used[r]] = {};
+				}
+			for (uint i : Group)
+				for (uint &c : Columns[i]) c = Map[c];
+			}
+		}
+	}
+
 // Place every residue in order in the union of the row's original slots
 // and its neighbours' slots. Process rows with strong overlap support
 // first. Freeze the profile within each block, so only the ranking and
 // not the OpenMP scheduling determines which coordinates are visible.
 static void RefineLocalColumns(const vector<vector<byte>> &Letters,
-  vector<vector<uint>> &Columns, uint &Width)
+  vector<vector<uint>> &Columns, uint &Width,
+  const vector<vector<OverlapHit>> &Neighbors, int Occupancy, int EndOpen, uint Missing)
 	{
 	const uint N = SIZE(Letters);
-	const auto Neighbors = GetOverlapNeighbors(Letters, 4, 48, 0, 1024);
-	vector<uint> Coverage(Width);
 	vector<pair<uint, uint>> Order;
 	Order.reserve(N);
 	for (uint i = 0; i < N; ++i)
 		{
-		for (uint c : Columns[i]) ++Coverage[c];
 		uint support = 0;
 		for (const auto &hit : Neighbors[i]) support += UINT_MAX-hit.first;
 		Order.push_back({UINT_MAX-support, i});
 		}
 	std::sort(Order.begin(), Order.end());
 	auto Reference = Columns;
-	extern float Blosum62_sij[20][20];
 	// Scores in hundredths of a bit. A match replaces two residue-gap
 	// comparisons, and keeping the current coordinate earns a small prior.
-	constexpr int MatchBonus = 75, Open = 250, Stay = 20;
+	constexpr int Stay = 20;
 	int Score[21][21];
-	for (uint a = 0; a <= 20; ++a)
-		for (uint b = 0; b <= 20; ++b)
-			Score[a][b] = MatchBonus + (a == 20 || b == 20 ? -100 : int(std::lround(100*Blosum62_sij[a][b])));
+	ProjectionScores(Score, 75);
+	const auto Global = ColumnScores(Letters, Columns, Width, Score, Missing);
 
 	const uint Threads = GetRequestedThreadCount();
 #pragma omp parallel num_threads(Threads)
@@ -776,7 +920,7 @@ static void RefineLocalColumns(const vector<vector<byte>> &Letters,
 				// Global occupancy gives common columns a modest prior even
 				// when a local profile is dominated by truncated rows.
 				for (uint c : Target)
-					Profile[c].Prior = int(int64_t(40)*Total*Coverage[c]/N);
+					Profile[c].Prior = int(int64_t(Occupancy)*Total*Global[c].Total/N);
 				// State (r,k) places the first r+1 residues in r+k+1 columns.
 				// A run of skipped columns pays once at its first column.
 				const size_t stride = Target.size()-Source.size()+1;
@@ -784,13 +928,15 @@ static void RefineLocalColumns(const vector<vector<byte>> &Letters,
 				Trace.resize(stride*Source.size());
 				for (size_t r = 0; r < Source.size(); ++r)
 					{
+					const int Open = r+1 == Source.size() ? EndOpen : ProjectionOpen;
 					int64_t gap = 0;
 					const uint aa = Letters[i][r];
 					for (size_t k = 0; k < stride; ++k)
 						{
 						const uint c = Target[r+k];
 						const auto &col = Profile[c];
-						int64_t value = Best[k] + col.Match[aa] + col.Prior + (c == Source[r] ? Stay*Total : 0);
+						int64_t value = Best[k] + col.Match[aa] + col.Prior +
+						  Total*(Global[c].Value[aa] + (c == Source[r] ? Stay : 0));
 						byte step = 0;
 						if (k)
 							{
@@ -835,7 +981,7 @@ static void RefineLocalColumns(const vector<vector<byte>> &Letters,
 		for (uint &c : Columns[i]) c = Index[c];
 	}
 
-void TransAln::RefineProjection()
+void TransAln::RefineProjection(uint ProfileCount)
 	{
 	const uint N = GetMSACount(), Count = N + GetFreshCount();
 	vector<vector<byte>> Letters(Count);
@@ -856,7 +1002,28 @@ void TransAln::RefineProjection()
 			Codes.push_back(byte(min(20u, uint(CharToLetter(letter)))));
 			});
 		}
-	RefineLocalColumns(Letters, m_Columns, m_ExtendedMSAColCount);
+	// A well-supported backbone gives reliable column occupancy and
+	// permits terminal overhangs. Compare roots/profile to rows/root.
+	const uint64 RootPairs = uint64(N)*N, RowProfiles = uint64(Count)*ProfileCount;
+	const int Occupancy = RootPairs >= RowProfiles ? 50 : 40;
+	const int EndOpen = RootPairs >= RowProfiles ? 0 : ProjectionOpen;
+
+	// If a profile outgrows the local neighborhood and has fewer than
+	// four independent roots, borrow global scores for the missing rows.
+	constexpr uint Broad = 48;
+	const uint64 Quartet = uint64(ProfileCount)*4;
+	const uint Missing = Count > uint64(ProfileCount)*Broad && N < Quartet
+	  ? uint((Quartet-N)*RowUnit/ProfileCount) : 0;
+	RefineLocalColumns(Letters, m_Columns, m_ExtendedMSAColCount,
+	  GetOverlapNeighbors(Letters, 4, Broad, 0, 1024), Occupancy, EndOpen, Missing);
+
+	// Keep groups on their backbone when most rows are projected.
+	// Revisit individual indels only for dense roots or a pooled profile.
+	if (uint64(N)*4 < Count && !Missing) return;
+	const auto Close = GetOverlapNeighbors(Letters, 5, 12, 1, 1024);
+	if (uint64(N)*4 >= Count)
+		PlaceProfiles(Letters, m_Columns, m_ExtendedMSAColCount, Close);
+	RefineLocalColumns(Letters, m_Columns, m_ExtendedMSAColCount, Close, Occupancy, EndOpen, Missing);
 	}
 
 void cmd_transaln()

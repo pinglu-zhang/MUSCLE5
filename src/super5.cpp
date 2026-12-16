@@ -430,8 +430,15 @@ void Super5::InitMemberProjection(TransAln &TA) const
 		Rows.push_back({&GetGlobalInputSeqByIndex(GSI), MSAIndex, &m_GSIToMemberCentroidPath[GSI]});
 		}
 	TA.InitProjection(*m_CentroidMSA, std::move(Rows));
-	if (m_S4.m_OverlapClusters)
-		TA.RefineProjection();
+	// Keep the original alignment when the backbone fits in one cluster.
+	// Otherwise require four unique rows per profile on average. With
+	// a two-pass guide, require a projected member per profile as well.
+	const uint Profiles = m_S4.m_ConsensusSeqs.GetSeqCount();
+	if (m_S4.m_OverlapClusters ||
+	  (!m_S4.m_MillionScale && g_Alpha == ALPHA_Amino && !Mega::m_Loaded &&
+	   TA.GetMSACount() > m_S4.m_MaxClusterSize && Profiles <= m_S4.m_UniqueSeqCount/4 &&
+	   (!m_S4.m_LargeScale || Profiles <= TA.GetFreshCount())))
+		TA.RefineProjection(Profiles);
 	}
 
 void Super5::AlignMembers()

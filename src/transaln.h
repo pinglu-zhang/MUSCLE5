@@ -32,7 +32,7 @@ public:
 	  const vector<string> &PWPaths);
 
 	void InitProjection(const MultiSequence &MSA, vector<FreshRow> Rows);
-	void RefineProjection();
+	void RefineProjection(uint ProfileCount);
 	template<class Put> void WalkProjection(uint Row, Put put) const;
 	// Row indexes start with the backbone, followed by the fresh sequences.
 	// A wrapped slice starts on an 80-column boundary and includes its final LF.
