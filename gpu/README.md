@@ -28,7 +28,8 @@ make help
 | `CUDA_HOME` | Auto-detected from `nvcc` or `/usr/local/cuda` | Path to CUDA Toolkit installation |
 | `CUDA_ARCH` | Local compute capability | Single native target plus PTX, e.g. `CUDA_ARCH=80` or `CUDA_ARCH=120` |
 | `CUDA_ARCHS` | Empty | Space-separated list of native targets. Takes precedence over `CUDA_ARCH` and `PORTABLE` |
-| `PORTABLE` | `0` | With `1`, request `75 80 86 89 90 100 120` |
+| `PORTABLE` | `0` | With `1`, sets `ARCH_FLAGS=-march=x86-64-v3` (portable AVX2/FMA) and requests CUDA targets `75 80 86 89 90 100 120` |
+| `ARCH_FLAGS` | `-march=native` (`-march=x86-64-v3` if `PORTABLE=1`) | Host CPU microarchitecture compiler flags |
 | `CPU_ONLY` | `0` | Set to `1` to build a pure CPU binary without `nvcc` or `libcudart_static` |
 | `TARGET` | `bin/supermuscle` | Output executable path (also creates `bin/muscle` symlink when default) |
 | `BUILD` | `obj/supermuscle` | Build directory for objects and patched integration sources |
@@ -42,7 +43,7 @@ Multi-architecture builds embed SASS for the requested targets supported by `nvc
 
 CPU execution is always the default, even when GPUs are present. A CPU run does not initialize the CUDA runtime or require NVIDIA drivers.
 
-- `-gpu`: Enable bit-identical CUDA GPU acceleration for `-align` and `-super5` (supports protein, `-nt` nucleotide, `-perturb`, `-perm`, `-stratified`, `-diversified`, `-replicates`, and `-hmmin`).
+- `-gpu`: Enable CUDA GPU acceleration matching the GCC AVX2/FMA fast-math Linux x86-64 CPU reference build for `-align` and `-super5` (supports protein, `-nt` nucleotide, `-perturb`, `-perm`, `-hmmin`, and `-align` ensemble options `-stratified`, `-diversified`, `-replicates`).
 - Use `-gpu_device N` to select CUDA device index `N` (default `0`). Device validation runs when the input activates GPU execution.
 
 When `-gpu` is requested (unless `-quiet` is set), SuperMUSCLE prints a single startup status line to `stderr` (and `-log`) indicating either the active CUDA device (`GPU: CUDA device 0 (...)`) or the reason GPU offload was skipped (such as small/short-sequence inputs where SIMD/OpenMP CPU is faster). After activation, the backend reads the selected device's SM, cache and memory limits. The planners use live free memory for workspace and worker budgets. Consistency sizes bridge slices to three quarters of L2. Cluster workers reuse their admitted pair-HMM workspace for the dense lookup panel. An execution-stage failure falls back to CPU with a once-per-stage `GPU warning:` diagnostic, and `-log` records per-stage GPU execution counts and `H2D`/`D2H` transfer totals.
@@ -74,13 +75,14 @@ Tracked files in `src/` are never edited in place by the GPU backend. During a u
 
 Set these environment variables alongside `-gpu` to audit bit-exactness and stage timings:
 
-- `MUSCLE_CUDA_VERIFY=1`: Forces GPU execution across all eligible kernels (bypassing workload cost gates) and cross-checks every GPU posterior matrix, k-mer ranking, consistency pass, profile accumulation, wavefront alignment, and transitive expansion against the CPU reference implementation.
-- `MUSCLE_CUDA_VERIFY_CONS=1`: Enables per-iteration CPU vs. GPU sparse consistency verification only.
-- `MUSCLE_CUDA_TIMING=1`: Logs per-batch pair-HMM kernel, pack/transfer, and host installation timings via `ProgressLog`.
-- `MUSCLE_CUDA_VRAM_CAP_MIB=8192` limits the capacity used for GPU memory planning. Live allocations and other device users reduce the available budget. This setting leaves physical capacity, SM count and L2 properties as reported by CUDA.
+- `MUSCLE_CUDA_VERIFY=1`: Forces GPU execution across size/length-eligible kernels (bypassing workload cost gates; unset or `=0` disables) and cross-checks GPU posterior matrices, k-mer rankings, consistency passes, profile accumulations, and wavefront alignments against the host reference implementation.
+- `MUSCLE_CUDA_VERIFY_CONS=1`: Enables per-iteration CPU vs. GPU sparse consistency verification only (unset or `=0` disables).
+- `MUSCLE_CUDA_TIMING=1`: Logs per-batch pair-HMM kernel, pack/transfer, and host installation timings via `ProgressLog` (unset or `=0` disables).
+- `MUSCLE_CUDA_VRAM_CAP_MIB=8192`: Limits the capacity used for GPU memory planning. Live allocations and other device users reduce the available budget. This setting leaves physical capacity, SM count and L2 properties as reported by CUDA.
+- `MUSCLE_CUDA_FORCE_CLUST=1` / `MUSCLE_CUDA_FORCE_BUILDPOST=1`: Developer-only overrides that force GPU clustering or profile `BuildPost` kernels on small inputs during regression testing (not needed for normal runs).
 
-Example end-to-end exactness check comparing CPU, `-gpu`, and `MUSCLE_CUDA_VERIFY=1` runs:
+Example end-to-end exactness check comparing an independent `CPU_ONLY=1` executable, `-gpu`, and `MUSCLE_CUDA_VERIFY=1` runs:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python3 test_scripts/check_cuda_protein.py ./bin/supermuscle ./bin/supermuscle align test.fa --threads 32 --require-device-work
+CUDA_VISIBLE_DEVICES=0 python3 test_scripts/check_cuda_protein.py ./bin/supermuscle_cpuonly ./bin/supermuscle align test.fa --threads 32 --require-device-work
 ```

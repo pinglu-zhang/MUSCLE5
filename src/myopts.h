@@ -1,8 +1,12 @@
 #ifndef MY_VERSION
-#define MY_VERSION	"5.3"
+#define MY_VERSION	"1.0.0"
 #endif
 
-#define PROGRAM_NAME	"muscle"
+#ifndef UPSTREAM_MUSCLE_VERSION
+#define UPSTREAM_MUSCLE_VERSION	"5.3"
+#endif
+
+#define PROGRAM_NAME	"SuperMUSCLE"
 
 ////////////////////
 // Commands

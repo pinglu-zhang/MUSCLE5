@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain_policy.h"
+#include "uclust.h"
 #include "tree.h"
 #include "pprog.h"
 #include "eacluster.h"

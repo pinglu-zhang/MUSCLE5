@@ -3,6 +3,8 @@
 #include "domain_policy.h"
 #include "usorter.h"
 
+static constexpr float DEFAULT_MIN_EA_SUPER5_PASS1 = 0.99f;
+
 void ComposePWPaths(const string &PathAB, const string &PathBC, uint LA, uint LC, string &PathAC);
 
 // Sortable inverse fixed-point overlap score and row index.

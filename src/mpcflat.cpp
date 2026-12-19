@@ -164,9 +164,9 @@ void MPCFlat::InitPairs()
 			asserta(PairIndex2 == PairIndex);
 			++PairIndex;
 			}
-	uint PairCount = (SeqCount * (SeqCount - 1)) / 2;
+	uint64 PairCount = (uint64(SeqCount) * (SeqCount - 1)) / 2;
 	uint PairCount2 = SIZE(m_Pairs);
-	asserta(PairCount == PairCount2);
+	asserta(PairCount == uint64(PairCount2));
 	}
 
 void MPCFlat::InitDistMx()
@@ -280,7 +280,8 @@ void MPCFlat::Refine()
 		return;
 	const bool UseRowPosts = PrepareRefinementPosts();
 	const bool ShowProgress = !omp_in_parallel();
-	const bool watch=ShowProgress && optset_align && !optset_super5 && !optset_refineiters && !optset_hmmin &&
+	const bool watch=ShowProgress && optset_align && !optset_super5 &&
+	  m_RefineIterCount==DEFAULT_REFINE_ITERS_FLAT && !optset_hmmin &&
 	  g_Alpha==ALPHA_Amino && (!optset_perturb || opt_perturb==0) && !opt(stratified) &&
 	  !opt(diversified) && !optset_replicates && SeqCount>=128 && UseRowPosts;
 	unsigned quiet=0;
@@ -327,7 +328,9 @@ void MPCFlat::Run_Super4(MultiSequence *ConsensusSeqs)
 	const uint SeqCount = ConsensusSeqs->GetSeqCount();
 	asserta(SeqCount > 1);
 
-	uint PairCount = (SeqCount*(SeqCount-1))/2;
+	const uint64 PairCount64 = (uint64(SeqCount)*(SeqCount-1))/2;
+	asserta(PairCount64 <= UINT_MAX);
+	uint PairCount = uint(PairCount64);
 	AllocPairCount(PairCount);
 
 	InitSeqs(ConsensusSeqs);
@@ -339,16 +342,22 @@ void MPCFlat::Run_Super4(MultiSequence *ConsensusSeqs)
 	}
 
 // Use the original input size so shards of a large run keep their budget.
-bool UseSmallProteinModel()
+static bool SmallProteinEligible()
 	{
 	return (optset_align || optset_super5) && GetGlobalMSSeqCount() <= DEFAULT_MAX_COARSE_SEQS &&
-	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_hmmin && !optset_consiters;
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_hmmin;
+	}
+
+bool UseSmallProteinModel()
+	{
+	return SmallProteinEligible() &&
+	  (!optset_consiters || opt(consiters) == DEFAULT_CONSISTENCY_ITERS_FLAT + 1);
 	}
 
 void MPCFlat::SetIterationCounts()
 	{
 	// Set this before preparing any posteriors or starting cluster workers.
-	const uint DefaultIters = DEFAULT_CONSISTENCY_ITERS_FLAT + (UseSmallProteinModel() ? 1 : 0);
+	const uint DefaultIters = DEFAULT_CONSISTENCY_ITERS_FLAT + (SmallProteinEligible() ? 1 : 0);
 	m_ConsistencyIterCount = optd(consiters, DefaultIters);
 	m_RefineIterCount = optd(refineiters, DEFAULT_REFINE_ITERS_FLAT);
 	}
@@ -380,7 +389,9 @@ void MPCFlat::Run(MultiSequence *OriginalInputSeqs, const vector<byte> *RefineBi
 	if (DupeCount > 0 && !opt_input_order)
 		m_D.GetRepLabelToDupeLabels(RepSeqLabelToDupeLabels);
 
-	const uint PairCount = (SeqCount*(SeqCount-1))/2;
+	const uint64 PairCount64 = (uint64(SeqCount)*(SeqCount-1))/2;
+	asserta(PairCount64 <= UINT_MAX);
+	const uint PairCount = uint(PairCount64);
 	AllocPairCount(PairCount);
 
 	InitSeqs(&m_UniqueInputSeqs);

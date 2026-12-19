@@ -13,7 +13,7 @@
  #include <algorithm>
  
  void LogDistMx(const string &Msg, const vector<vector<float> > &Mx);
-@@ -346,7 +350,7 @@
+@@ -347,7 +351,7 @@
  			BatchHmmTask tasks[kCoalesceMaxPairTrials];
  			for (int i = 0; i < NC; ++i)
  				tasks[i] = {&X, MFAs[Cands[i]]->GetSequence(0), size_t(i)};
@@ -22,7 +22,7 @@
  			}
  		else
  #endif
-@@ -618,7 +622,8 @@
+@@ -631,7 +635,8 @@
  		{
  		const uint n = uniques[c];
  		// Division keeps the outlier test exact without overflowing 4*pairs.
@@ -32,7 +32,7 @@
  		const bool outer = n <= maxOuterSeqs && (bigCount >= 8 ? (n < 32 || pairs[c] <= totalPairs/4) :
  		  (n < 32 && pairs[c] < maxOuterPairs));
  		if (n > 1 && outer)
-@@ -636,6 +641,7 @@
+@@ -649,6 +654,7 @@
  		outerParallel[small[k]] = true;
  
  	uint completed = 0;
@@ -40,15 +40,14 @@
  	for (uint c = 0; c < ClusterCount; ++c)
  		{
  		if (uniques[c] == 1)
-@@ -643,36 +649,133 @@
+@@ -656,36 +662,133 @@
  			AssertSameLabels(*m_ClusterMFAs[c]);
  			m_ClusterMSAs[c] = new MultiSequence;
  			m_ClusterMSAs[c]->Copy(*m_ClusterMFAs[c]);
--			}
++			ProgressStep(completed++,ClusterCount,"Align clusters");
+ 			}
 -		else if (!outerParallel[c]) align(c,m_MPC,&refineBits[c]);
 -		else continue;
-+			ProgressStep(completed++,ClusterCount,"Align clusters");
-+			}
 +		else if (!outerParallel[c]) serial.push_back(c);
 +		}
 +	size_t nextSerial = 0;
@@ -57,7 +56,6 @@
 +		const uint c = serial[nextSerial++];
 +		align(c,m_MPC,&refineBits[c]);
  		ProgressStep(completed++,ClusterCount,"Align clusters");
--		}
 +		};
 +	// Each worker owns a model, a default CUDA stream and its scratch banks.
 +	// The splits and output slots were assigned in input order above.
@@ -106,7 +104,7 @@
 +			}
 +		nextSerial = serial.size();
 +		firstSmall = min(nextHost.load(),small.size());
-+		}
+ 		}
 +
 +	const bool overlap = g_UseCudaBackend && CudaProfileEnabled() && Threads >= 4 &&
 +	  !omp_get_dynamic() && !serial.empty() && small.size()-firstSmall >= 2;
@@ -120,8 +118,17 @@
 -	const uint remSmall = uint(small.size()-firstSmall);
 -	const uint team = min(Threads,remSmall);
  	const uint parentMxcsr = CaptureMxcsr();
+-#pragma omp parallel num_threads(team) if(team > 1)
 +	for (size_t first = firstSmall; first < small.size(); )
-+		{
+ 		{
+-		SyncMxcsr(parentMxcsr);
+-		MPCFlat model;
+-		model.m_AllowFastConvergence = fastConv;
+-		model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
+-		model.m_RefineIterCount = m_MPC.m_RefineIterCount;
+-		model.m_D.m_Disable = m_MPC.m_D.m_Disable;
+-#pragma omp for schedule(dynamic,1)
+-		for (int k = 0; k < int(remSmall); ++k)
 +		vector<CudaClusterPosts> banks;
 +		const size_t end = g_UseCudaBackend && CudaProfileEnabled()
 +		  ? CudaAlignClusters(*this,small,pairs,first,banks) : small.size();
@@ -129,15 +136,10 @@
 +		const bool concurrent = overlap && nextSerial < serial.size() && count >= 2 && !banks.empty();
 +		const uint team = min(concurrent ? Threads/2 : Threads,count);
 +		auto runWindow = [&]()
-+			{
- #pragma omp parallel num_threads(team) if(team > 1)
--		{
--		SyncMxcsr(parentMxcsr);
--		MPCFlat model;
--		model.m_AllowFastConvergence = fastConv;
--		model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
--		model.m_RefineIterCount = m_MPC.m_RefineIterCount;
--		model.m_D.m_Disable = m_MPC.m_D.m_Disable;
+ 			{
+-			const uint c = small[firstSmall+size_t(k)];
+-			align(c,model,&refineBits[c]);
++#pragma omp parallel num_threads(team) if(team > 1)
 +			{
 +			SyncMxcsr(parentMxcsr);
 +			struct WorkerScope
@@ -149,11 +151,7 @@
 +			model.m_ConsistencyIterCount = m_MPC.m_ConsistencyIterCount;
 +			model.m_RefineIterCount = m_MPC.m_RefineIterCount;
 +			model.m_D.m_Disable = m_MPC.m_D.m_Disable;
- #pragma omp for schedule(dynamic,1)
--		for (int k = 0; k < int(remSmall); ++k)
--			{
--			const uint c = small[firstSmall+size_t(k)];
--			align(c,model,&refineBits[c]);
++#pragma omp for schedule(dynamic,1)
 +			for (int k = 0; k < int(count); ++k)
 +				{
 +				const uint c = small[first+size_t(k)];
@@ -163,8 +161,6 @@
 +					{
  #pragma omp critical(super4_cluster_progress)
 -			ProgressStep(completed++,ClusterCount,"Align clusters");
--			}
--		}
 +					ProgressStep(completed++,ClusterCount,"Align clusters");
 +					}
 +				}
@@ -186,20 +182,29 @@
 +				}
 +			completed += count;
 +			ProgressStep(completed-1,ClusterCount,"Align clusters");
-+			}
+ 			}
 +		else runWindow();
 +		first = end;
-+		}
+ 		}
 +	while (nextSerial < serial.size()) runSerial();
  	}
  
  void Super4::DeleteClusterMSAs()
-@@ -786,0 +890,2 @@
+@@ -800,14 +903,28 @@
+ 	vector<uint> Length(K);
+ 	USorter US;
+ 	US.Init();
 +	// Normalized lookup uploads the final postings once, after all insertions.
 +	const bool previous = CudaUSorterSetBypass(true);
-@@ -792,0 +898,1 @@
+ 	for (uint i = 0; i < K; ++i)
+ 		{
+ 		const Sequence &seq = *Seqs.GetSequence(i);
+ 		Length[i] = seq.GetLength();
+ 		US.AddSeq(seq.GetBytePtr(), Length[i], i);
+ 		}
 +	CudaUSorterSetBypass(previous);
-@@ -794,0 +901,11 @@
+ 
+ 	vector<vector<uint>> Rows(K);
 +	if (g_UseCudaBackend && CudaProfileEnabled())
 +		{
 +		vector<uint> queries(K);
@@ -211,7 +216,10 @@
 +			return MakeUndirectedEdges(Rows);
 +			}
 +		}
-@@ -849,7 +966,7 @@
+ 	const uint Threads = min(K, GetRequestedThreadCount()), ParentMxcsr = CaptureMxcsr();
+ #pragma omp parallel num_threads(Threads)
+ 		{
+@@ -865,7 +982,7 @@
  			const Sequence *x = m_ConsensusSeqs.GetSequence(edge.Lo), *y = m_ConsensusSeqs.GetSequence(edge.Hi);
  			if (x->GetLength() && y->GetLength()) tasks.push_back({x,y,i});
  			}
@@ -220,26 +228,53 @@
  		  [&](size_t i, float ea, uint lx, uint ly, const AlnSpanStats &span)
  			{
  			ea = m_DomainPolicy.RescalePairEAWithSpan(ea, lx, ly, &span);
-@@ -1005,1 +1122,1 @@
+@@ -1018,7 +1135,7 @@
+ 	constexpr byte Group[] = {0,1,2,2,3,4,5,6,7,6,6,8,9,8,7,10,10,6,3,3,11};
+ 	constexpr uint Offsets[2][5] = {{0,1,2,3,4}, {0,1,3,5,6}};
+ 	constexpr uint Dict = 11*11*11*11*11, MaxHits = 512;
 -	struct Hit { uint Seq, Pos; };
 +	using Hit = gpu_pairs::SeedHit;
-@@ -1037,1 +1154,7 @@
+ 	vector<vector<Hit>> Index(2*Dict);
+ 	auto visit = [&](const vector<byte> &seq, auto emit)
+ 		{
+@@ -1050,7 +1167,13 @@
+ 			if (Index[w].size() <= MaxHits) Index[w].push_back({i,p});
+ 			});
+ 		}
 -	vector<vector<uint>> Rows(K);
 +	vector<vector<uint>> Rows(K), device;
 +	if (g_UseCudaBackend && CudaProteinGuideRows(Letters,Score,Penalty,Index,MaxHits,NeighborLimit,Anchors,Rows))
 +		{
-+		if (!getenv("MUSCLE_CUDA_VERIFY")) return MakeUndirectedEdges(Rows);
++		if (!CudaEnvFlag("MUSCLE_CUDA_VERIFY")) return MakeUndirectedEdges(Rows);
 +		device.swap(Rows);
 +		Rows.resize(K);
 +		}
-@@ -1072,0 +1196,2 @@
+ 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+ #pragma omp parallel num_threads(Threads)
+ 		{
+@@ -1086,6 +1209,8 @@
+ 			// Very short or repetitive representatives may have no usable word.
+ 			if (!keep)
+ 				for (uint a : Anchors) if (a != uint(i)) Rows[i].push_back(a);
 +			if (!device.empty() && device[i] != Rows[i])
 +				Die("CUDA guide seed rank mismatch for sequence %u",uint(i));
-@@ -1100,0 +1226,3 @@
+ 			}
+ 		}
+ 	return MakeUndirectedEdges(Rows);
+@@ -1114,6 +1239,9 @@
+ 		}
+ 	Edges = FindProteinGuideEdges(Letters, Score, GetGuideAnchors(Seqs), NeighborLimit);
+ 	ProgressLog("Scoring %zu sparse consensus pairs for %u clusters\n", Edges.size(), SIZE(Letters));
 +	vector<int> deviceScores;
 +	const bool device = g_UseCudaBackend && CudaProteinGuideScores(Letters,Score,Edges,deviceScores);
-+	const bool verify = device && getenv("MUSCLE_CUDA_VERIFY");
-@@ -1111,4 +1239,3 @@
++	const bool verify = device && CudaEnvFlag("MUSCLE_CUDA_VERIFY");
+ 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+ #pragma omp parallel num_threads(Threads)
+ 		{
+@@ -1124,22 +1252,29 @@
+ 			{
+ 			auto &edge = Edges[k];
+ 			const auto &X = Letters[edge.Lo], &Y = Letters[edge.Hi];
 -			H.assign(Y.size() + 1, 0);
 -			V.assign(Y.size() + 1, 0);
 -			int64_t best = 0;
@@ -247,7 +282,7 @@
 +			const int gpu = device ? deviceScores[k] : -1;
 +			int64_t best = gpu;
 +			if (gpu < 0 || verify)
-@@ -1116,3 +1243,4 @@
+ 				{
 -				const int *row = Score[a];
 -				int64_t diag = 0, gap = 0;
 -				for (uint j = 1; j <= SIZE(Y); ++j)
@@ -255,7 +290,7 @@
 +				V.assign(Y.size() + 1, 0);
 +				best = 0;
 +				for (byte a : X)
-@@ -1120,6 +1248,11 @@
+ 					{
 -					gap = max(gap - Extend, H[j-1] - Open);
 -					V[j] = max(V[j] - Extend, H[j] - Open);
 -					const int64_t h = max(max(int64_t(0), diag + row[Y[j-1]]), max(V[j], gap));
@@ -273,6 +308,9 @@
 +						H[j] = h;
 +						best = max(best, h);
 +						}
-@@ -1126,0 +1260,2 @@
+ 					}
 +				if (gpu >= 0 && gpu != best)
 +					Die("CUDA integer guide mismatch (%u,%u): %d vs %lld",edge.Lo,edge.Hi,gpu,(long long) best);
+ 				}
+ 			// Longer pairs offer more opportunities for a chance hit. Subtract
+ 			// log2(search area), smoothing the floor near zero. This is a ranking

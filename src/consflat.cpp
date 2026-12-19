@@ -35,7 +35,7 @@ struct BridgePlan
 		Weight.assign(N, 1);
 		Mate.assign(N, UINT_MAX);
 		// Long -align inputs previously used every bridge in UpdateConsistencyExact.
-		if (Longest <= 1024 && optset_align && g_Alpha == ALPHA_Amino && !optset_hmmin &&
+		if (Longest <= 1024 && optset_align && !optset_super5 && g_Alpha == ALPHA_Amino && !optset_hmmin &&
 		  (!optset_perturb || opt_perturb == 0) && N >= 128)
 			{
 			struct Edge { uint A,B; float Score; };

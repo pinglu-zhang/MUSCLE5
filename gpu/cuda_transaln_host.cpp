@@ -454,7 +454,7 @@ bool CudaTransAlnMakeExtendedMSA(TransAln &ta,
     ta.m_MSAColToMaxInserts.swap(maxIns);
     ta.m_ExtendedMSA = extMSA;
 
-    if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
+    if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) {
         inTaVerify = true;
         TransAln refTA;
         refTA.Init(msa, freshSeqs, freshIndexToMSAIndex, pwPaths);
@@ -516,7 +516,7 @@ bool CudaSuper5AlignMembers(Super5 &s5)
         return false;
     }
 
-    if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
+    if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) {
         MultiSequence memberSeqs;
         std::vector<std::string> memberPaths(memberCount);
         for (unsigned m = 0; m < memberCount; ++m) {
@@ -700,7 +700,7 @@ bool CudaWriteProjectedMFA(FILE *file, const Super5 &s5, const TransAln &project
     std::vector<char> gaps(body, '-');
     for (size_t i = 80; i < body; i += 81) gaps[i] = '\n';
     gaps.back() = '\n';
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY");
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY");
     auto render = [&](size_t i, char *dest, std::vector<char> &check) {
         const unsigned id = order[i];
         const unsigned rep = s5.m_IsDupe[id] ? s5.m_GSIToDupeRepGSI[id] : id;

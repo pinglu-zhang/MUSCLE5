@@ -26,14 +26,14 @@ constexpr uint kSparseTreeMinClusters = 1024;
 enum class BucketSplitMode { Interleaved, BalancedContiguous, FixedChunks };
 
 BucketSplitMode SelectBucketSplitMode(const MultiSequence &Input, const DomainLengthPolicy &Policy,
-  bool SuperfamMode)
+  bool SuperfamMode, bool DefaultPass2)
 	{
 	if (Policy.IsActive())
 		{
 		if (!Policy.IsTight() || Policy.IsCrossDomainPair(Policy.MedLen(), DomainLengthPolicy::MedianLength(Input)))
 			return BucketSplitMode::Interleaved;
 		}
-	else if (SuperfamMode && !optset_super4_minea2)
+	else if (SuperfamMode && DefaultPass2)
 		return BucketSplitMode::BalancedContiguous;
 	return BucketSplitMode::FixedChunks;
 	}
@@ -175,7 +175,8 @@ void Super4::SplitBigMFA_Random(MultiSequence &InputMFA, uint MaxSize,
 	const uint InputSeqCount = InputMFA.GetSeqCount();
 	asserta(InputSeqCount > MaxSize);
 	const BucketSplitMode Mode = m_LargeScale ? BucketSplitMode::BalancedContiguous :
-	  SelectBucketSplitMode(InputMFA, m_DomainPolicy, m_SuperfamMode);
+	  SelectBucketSplitMode(InputMFA, m_DomainPolicy, m_SuperfamMode,
+	    m_MinEAPass2 == DEFAULT_MIN_EA_SUPER4_PASS2);
 	const uint BucketCount = (InputSeqCount - 1) / MaxSize + 1;
 	asserta(BucketCount > 1);
 	SplitMFAs.resize(BucketCount);
@@ -417,22 +418,23 @@ void Super4::SplitBigMFA(MultiSequence &BigMFA, uint MaxSize, float MinEA,
 		uint SeqCount = MFA->GetSeqCount();
 		if (SeqCount > MaxSize)
 			{
-			vector<MultiSequence *> *SubMFAs = new vector<MultiSequence *>;
-			SplitBigMFA_Random(*MFA, MaxSize, *SubMFAs);
-			AssertSameSeqsVec(*MFA, *SubMFAs);
+			vector<MultiSequence *> SubMFAs;
+			SplitBigMFA_Random(*MFA, MaxSize, SubMFAs);
+			AssertSameSeqsVec(*MFA, SubMFAs);
 
-			const uint N = SIZE(*SubMFAs);
+			const uint N = SIZE(SubMFAs);
 			asserta(N > 1);
-			SplitMFAs[ClusterIndex] = (*SubMFAs)[0];
+			SplitMFAs[ClusterIndex] = SubMFAs[0];
 			for (uint i = 1; i < N; ++i)
 				{
-				MultiSequence *SubMFA = (*SubMFAs)[i];
+				MultiSequence *SubMFA = SubMFAs[i];
 				SplitMFAs.push_back(SubMFA);
 				}
 			}
 		}
 
-	if (m_SuperfamMode && (m_MillionScale || !m_DomainPolicy.IsActive()) && !optset_super4_minea2)
+	if (m_SuperfamMode && (m_MillionScale || !m_DomainPolicy.IsActive()) &&
+	  m_MinEAPass2 == DEFAULT_MIN_EA_SUPER4_PASS2)
 		CoalesceVecMFAs(SplitMFAs, kCoalesceMaxShardSeqs, kCoalesceMinEA);
 
 	AssertSameSeqsVec(BigMFA, SplitMFAs);
@@ -456,23 +458,25 @@ void Super4::ClusterTwoPass()
 		asserta(SeqCount > 0);
 		if (SeqCount > m_MaxClusterSize)
 			{
-			vector<MultiSequence *> *SplitMFAs = new vector<MultiSequence *>;
-			SplitBigMFA(*MFA, m_MaxClusterSize, m_MinEAPass2, *SplitMFAs);
+			vector<MultiSequence *> SplitMFAs;
+			SplitBigMFA(*MFA, m_MaxClusterSize, m_MinEAPass2, SplitMFAs);
 
-			const uint N = SIZE(*SplitMFAs);
+			const uint N = SIZE(SplitMFAs);
 			asserta(N > 1);
 
-			m_ClusterMFAs[ClusterIndex] = (*SplitMFAs)[0];
+			m_ClusterMFAs[ClusterIndex] = SplitMFAs[0];
 			for (uint i = 1; i < N; ++i)
 				{
-				MultiSequence *SplitMFA = (*SplitMFAs)[i];
+				MultiSequence *SplitMFA = SplitMFAs[i];
 				m_ClusterMFAs.push_back(SplitMFA);
 				AssertSameLabels(*SplitMFA);
 				}
 			}
 		}
 
-	if (m_MillionScale && !m_OverlapClusters && m_SuperfamMode && !optset_super4_minea1 && !optset_super4_minea2 &&
+	if (m_MillionScale && !m_OverlapClusters && m_SuperfamMode &&
+	  m_MinEAPass1 == DEFAULT_MIN_EA_SUPER4_PASS1 &&
+	  m_MinEAPass2 == DEFAULT_MIN_EA_SUPER4_PASS2 &&
 	  m_ClusterMFAs.size() >= 512)
 		CoalesceVecMFAs(m_ClusterMFAs, kCoalesceMaxShardSeqs, 0.50f, 64);
 	ClusterCount = SIZE(m_ClusterMFAs);
@@ -486,7 +490,10 @@ bool Super4::UseSparseStars() const
 	return m_MillionScale && !m_OverlapClusters && m_UniqueSeqCount >= DEFAULT_MILLION_SCALE_MIN_SEQS &&
 	  GetInputSeqCount() >= kMaxStarSize * kSparseTreeMinClusters &&
 	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && !optset_calnout &&
-	  !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
+	  m_TargetPairCount == DEFAULT_TARGET_PAIR_COUNT &&
+	  m_MaxClusterSize == DEFAULT_MAX_COARSE_SEQS &&
+	  m_MinEAPass1 == DEFAULT_MIN_EA_SUPER4_PASS1 &&
+	  m_MinEAPass2 == DEFAULT_MIN_EA_SUPER4_PASS2;
 	}
 
 // Keep all centroid pairs available to consistency when both the number
@@ -510,9 +517,14 @@ static bool FitsJointAlignment(const MultiSequence &Seqs, uint PairBudget)
 
 void Super4::ClusterInput()
 	{
+	const bool DefaultSuper5Pass1 = !optset_super5_minea1 ||
+	  float(opt(super5_minea1)) == DEFAULT_MIN_EA_SUPER5_PASS1;
 	if (!m_SuperfamMode && !m_LargeScale && g_Alpha == ALPHA_Amino && !Mega::m_Loaded &&
-	  !optset_paircount && !optset_calnout && !optset_super4_minea1 && !optset_super4_minea2 &&
-	  !optset_super5_minea1 && FitsJointAlignment(*m_InputSeqs, m_TargetPairCount))
+	  !optset_calnout && m_TargetPairCount == DEFAULT_TARGET_PAIR_COUNT &&
+	  m_MaxClusterSize == DEFAULT_MAX_COARSE_SEQS &&
+	  m_MinEAPass1 == DEFAULT_MIN_EA_SUPER4_PASS1 &&
+	  m_MinEAPass2 == DEFAULT_MIN_EA_SUPER4_PASS2 &&
+	  DefaultSuper5Pass1 && FitsJointAlignment(*m_InputSeqs, m_TargetPairCount))
 		m_ClusterMFAs.assign(1, m_InputSeqs);
 	else if (UseSparseStars())
 		ClusterSparseStars();
@@ -536,7 +548,8 @@ void Super4::ClusterInput()
 
 void Super4::AlignClusters()
 	{
-	const bool fastConv = m_MillionScale && !optset_refineiters && !optset_hmmin &&
+	const bool fastConv = m_MillionScale &&
+	  m_MPC.m_RefineIterCount == DEFAULT_REFINE_ITERS_FLAT && !optset_hmmin &&
 	  (!optset_perturb || opt_perturb == 0);
 	m_MPC.m_AllowFastConvergence = fastConv;
 	const uint ClusterCount = SIZE(m_ClusterMFAs);
@@ -737,7 +750,8 @@ void Super4::InitPP()
 		}
 
 	m_PP.m_TargetPairCount = m_TargetPairCount;
-	m_PP.m_ScaleSpinePairs = m_MillionScale && !m_OverlapClusters && !optset_paircount;
+	m_PP.m_ScaleSpinePairs = m_MillionScale && !m_OverlapClusters &&
+	  m_TargetPairCount == DEFAULT_TARGET_PAIR_COUNT;
 	m_PP.m_LargeScale = m_LargeScale;
 	m_PP.m_DomainPolicy = m_DomainPolicy;
 	m_PP.SetMSAs(MSAs, m_ClusterLabels);
@@ -747,6 +761,8 @@ void Super4::SetOpts()
 	{
 	m_TargetPairCount = optd(paircount, DEFAULT_TARGET_PAIR_COUNT);
 	m_MaxClusterSize = optd(paircount, DEFAULT_MAX_COARSE_SEQS);
+	if (m_MaxClusterSize == 0)
+		Die("Invalid -paircount 0");
 	m_MinEAPass1 = (float) optd(super4_minea1, DEFAULT_MIN_EA_SUPER4_PASS1);
 	m_MinEAPass2 = (float) optd(super4_minea2, DEFAULT_MIN_EA_SUPER4_PASS2);
 	m_MPC.SetIterationCounts();
@@ -1189,7 +1205,7 @@ void Super4::MakeSparseGuideTree()
 	// In a two-pass guide, add links between comparable core domains.
 	// Overlap forests already use local evidence for grouping and projection.
 	const bool AddLinks = TwoPassProtein && !m_OverlapClusters &&
-	  !m_DomainPolicy.HasWideCore() && !optset_paircount;
+	  !m_DomainPolicy.HasWideCore() && m_TargetPairCount == DEFAULT_TARGET_PAIR_COUNT;
 	if (ShortList || AddLinks)
 		{
 		auto &neighbors = m_PP.m_GuideNeighbors;
@@ -1226,14 +1242,20 @@ void Super4::CoarseAlign()
 	GetConsensusSeqs();
 	const uint ConsCount = m_ConsensusSeqs.GetSeqCount();
 	// High-diversity protein inputs can have almost one consensus per row.
-	// Use local substitution evidence for the guide, while keeping the
-	// original clusters for the first pass. Refine after the first merge.
-	const bool ProteinGuide = optset_super5 && !m_LargeScale && !optset_largescale_min_seqs &&
-	  !optset_savedir && g_Alpha == ALPHA_Amino &&
-	  !Mega::m_Loaded && !optset_paircount && !optset_super4_minea1 && !optset_super4_minea2;
+	// Use local substitution evidence for the guide across all scales when
+	// consensus clusters average fewer than four unique rows, or once the
+	// all-pairs consensus problem reaches 4096 clusters.
+	const bool DefaultCoarseOpts = m_TargetPairCount == DEFAULT_TARGET_PAIR_COUNT &&
+	  m_MaxClusterSize == DEFAULT_MAX_COARSE_SEQS &&
+	  m_MinEAPass1 == DEFAULT_MIN_EA_SUPER4_PASS1 &&
+	  m_MinEAPass2 == DEFAULT_MIN_EA_SUPER4_PASS2;
+	const bool ProteinSparseEligible = optset_super5 && !optset_savedir &&
+	  g_Alpha == ALPHA_Amino && !Mega::m_Loaded && DefaultCoarseOpts;
+	const bool HighDiversityGuide = ProteinSparseEligible &&
+	  uint64(ConsCount)*4 > m_UniqueSeqCount;
 	const bool UseSparseGuideTree = !optset_calnout &&
-	  (((m_MillionScale || ProteinGuide) && ConsCount >= kSparseTreeMinClusters) ||
-	   (m_LargeScale && ConsCount >= 4096));
+	  (((m_MillionScale || HighDiversityGuide) && ConsCount >= kSparseTreeMinClusters) ||
+	   ((m_LargeScale || ProteinSparseEligible) && ConsCount >= 4096));
 	if (UseSparseGuideTree)
 		MakeSparseGuideTree();
 	else

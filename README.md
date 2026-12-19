@@ -1,18 +1,17 @@
 # SuperMUSCLE — Million-Scale High-Accuracy Multiple Sequence Alignment
 
-**SuperMUSCLE continues development of [MUSCLE5](https://github.com/rcedgar/muscle), the multiple sequence alignment software by Robert C. Edgar ([upstream starting commit](https://github.com/rcedgar/muscle/commit/29aa0671d0e46c862457749c7f2d87f29007b8eb)).** It combines **sparse homology-graph-guided progressive alignment**, SIMD/OpenMP CPU and streaming ensemble optimizations, and an opt-in, **bit-for-bit identical (`SHA-256` exact)** hardware-adaptive CUDA GPU backend packaged into a single Linux executable.
+**SuperMUSCLE** continues development of [MUSCLE5](https://github.com/rcedgar/muscle) by Robert C. Edgar ([upstream starting commit](https://github.com/rcedgar/muscle/commit/29aa0671d0e46c862457749c7f2d87f29007b8eb)). It brings **million-scale sparse homology-graph progressive alignment**, SIMD/OpenMP CPU and streaming ensemble optimizations, and an opt-in, **bit-for-bit identical (`SHA-256` exact)** hardware-adaptive CUDA GPU backend into a single Linux executable.
 
 ## Key Features
 
-- **Sparse Homology-Graph-Guided Alignment (`src/`)** uses length-normalized k-mer retrieval, bounded sparse star clustering, and local substitution scores for protein guide edges. Large two-pass protein alignments with sparse guides use average linkage over consensus leaves. Star clusters retain biased linkage and graph-guided pair sampling (`Super4::MakeSparseGuideTree`, `RunSparseUPGMA`, `PProg::SelectGuidePairs`). Other stages include shared-column refinement, member re-homing, and annotation-free multi-domain length safeguards.
-- **High-Throughput CPU Core & Ensemble Engine**: Features rolling/SIMD-vectorized Pair-HMM with guarded diagonal banding, transposed and AVX2-blocked sparse consistency, wavefront progressive joins, lossless streaming FASTA projection, and parallel EFA loading / streaming `-maxcc` / atomic `-letterconf`.
-- **Single Unified Executable (`bin/supermuscle`, with `bin/muscle` compatibility symlink)**: Runs on CPU by default with zero NVIDIA driver or CUDA toolkit runtime dependencies (`libcudart_static` is linked statically and deferred via `gpu/on_demand.ld`). Pass `-gpu` to enable hardware-adaptive CUDA acceleration across NVIDIA GPUs (`sm_75` through `sm_120`, auto-detected locally or built via `PORTABLE=1`).
-- **100% Byte-for-Byte CPU/GPU Reproducibility**: Every GPU kernel—pair-HMM posteriors, sparse probability consistency, k-mer indexing, centroid/star clustering, sparse guide scoring, profile-profile wavefront alignment, member refinement, and streaming transitive projection (including FUSE-safe ordered fallback)—reproduces the CPU reference result bit-for-bit (`SHA-256` identical FASTA output).
+- **Million-Scale `-super5` Accuracy & Scalability**: Combines length-normalized k-mer retrieval, bounded sparse star/overlap-forest clustering, scale-adaptive protein guide linkage, shared-column refinement, member re-homing, and annotation-free multi-domain length safeguards.
+- **High-Throughput CPU Core & Streaming Ensembles**: Rolling AVX2/FMA Pair-HMM with guarded diagonal banding, blocked sparse probability consistency, wavefront progressive joins, lossless streaming FASTA projection, and bounded-memory streaming `-maxcc` (positive BLOSUM62-weighted pairwise consensus) / atomic `-letterconf`.
+- **Single Unified Executable (`bin/supermuscle`, with `bin/muscle` symlink)**: Runs on CPU by default with **zero NVIDIA driver or CUDA runtime dependencies** (`libcudart_static` is linked statically and deferred via `gpu/on_demand.ld`). Pass `-gpu` to enable hardware-adaptive CUDA acceleration across NVIDIA GPUs (`sm_75` through `sm_120`).
+- **Bit-for-Bit CPU/GPU Reproducibility**: On reference Linux x86_64 GCC AVX2/FMA builds, all GPU-accelerated stages—Pair-HMM posteriors, sparse consistency, k-mer indexing, clustering, sparse guide scoring, profile wavefront alignment, member refinement, and streaming projection—produce **SHA-256 identical** FASTA output to the CPU path.
 - **Full Workflow & Alphabet Coverage**:
-  - **Algorithms**: `-align` (all-pairs ProbCons consistency + iterative refinement) and `-super5` (large- and million-scale stratified clustering + progressive alignment + streaming `TransAln`).
-  - **Alphabets**: Protein (`ALPHA_Amino`) and nucleotide (`-nt`, 8-mer `USorter` + nucleotide PairHMM).
-  - **Ensembles & Perturbations**: Full support for `-perturb`, `-perm`, `-stratified`, `-diversified`, `-replicates`, `-hmmin`, `-maxcc`, and `-letterconf`.
-- **Adaptive Workload & Hardware Planning**: Automatically estimates dynamic-programming cell workload before initializing the CUDA context, and queries live device SM count, L2 cache, and free VRAM to scale tiling, worker concurrency, and memory budgets continuously across workstation and datacenter GPUs.
+  - **Algorithms**: `-align` (all-pairs ProbCons consistency + iterative refinement) and `-super5` (large- and million-scale stratified clustering + progressive alignment + streaming projection).
+  - **Alphabets**: Protein (`ALPHA_Amino`) and nucleotide (`-nt`).
+  - **Perturbation Ensembles**: `-align` supports `-stratified`, `-diversified`, `-replicates`, `-perm`, `-perturb`, and `-hmmin`; `-super5` supports `-perm` (including `-perm all` with `@`), `-perturb`, and `-hmmin`, with streaming `-maxcc` over replicate path lists or EFA files.
 
 ---
 
@@ -20,7 +19,7 @@
 
 ### Requirements
 
-- **OS / CPU**: Linux x86_64 with `AVX2` and `FMA` instruction support
+- **OS / CPU**: Linux x86_64 with `AVX2` and `FMA` support
 - **Host Toolchain**: `GCC` (tested with GCC 9.4+), `GNU Make`, `GNU ld`, `GNU patch`, `sed`
 - **CUDA Toolchain** *(optional, for unified CPU+GPU binary)*: CUDA Toolkit 12.x (`nvcc` and `libcudart_static`)
 
@@ -30,73 +29,83 @@
 # Unified CPU + GPU executable (auto-detects local GPU arch via nvidia-smi)
 make -j16 CUDA_HOME=/usr/local/cuda
 
-# Distributable multi-architecture fatbin (sm_75 through sm_120 + PTX)
+# Distributable multi-architecture build (portable AVX2/FMA -march=x86-64-v3 + sm_75..sm_120 + PTX)
 make -j16 PORTABLE=1
 
-# Pure CPU executable (no CUDA Toolkit required)
+# Pure CPU executable (no CUDA Toolkit required; add PORTABLE=1 for generic AVX2 machines)
 make -j16 CPU_ONLY=1
 
-# Install bin/supermuscle (and muscle compatibility symlink) to /usr/local/bin
+# Install bin/supermuscle (and bin/muscle compatibility symlink) to /usr/local/bin
 make install PREFIX=/usr/local
 
 # Clean build artifacts
 make clean
 ```
 
+A multi-stage [`Dockerfile`](Dockerfile) is also provided for containerized CPU or CUDA builds.
+
+---
+
+## Quick Test (Built-in Sample Data)
+
+Verify your build immediately on the bundled test datasets (`test_data/`):
+
+```bash
+# Check version and help
+./bin/supermuscle -version
+./bin/supermuscle -h
+
+# 1. Small protein benchmark (-align)
+./bin/supermuscle -align test_data/fa/BB11001 -threads 8 -output bb11001.afa
+
+# 2. Larger protein family (-super5, CPU vs optional -gpu)
+./bin/supermuscle -super5 test_data/rdrp/rdrp.fa -threads 16 -output rdrp_cpu.afa
+./bin/supermuscle -super5 test_data/rdrp/rdrp.fa -threads 16 -gpu -output rdrp_gpu.afa
+sha256sum rdrp_cpu.afa rdrp_gpu.afa   # identical on reference GCC AVX2/FMA builds
+```
+
 ---
 
 ## Usage
 
-### Protein, Nucleotide, and Ensemble Alignment
-
-CPU execution is the default; add `-gpu` (and optionally `-gpu_device N`) to offload eligible stages to CUDA:
+CPU execution is always the default; add `-gpu` (and optionally `-gpu_device N`) to offload eligible stages to CUDA:
 
 ```bash
 # Standard alignment (-align)
-./bin/supermuscle -align proteins.fa -threads 32 -output aligned.afa
-./bin/supermuscle -align proteins.fa -threads 32 -gpu -output aligned.afa
+supermuscle -align proteins.fa -threads 32 -output aligned.afa
+supermuscle -align proteins.fa -threads 32 -gpu -output aligned.afa
 
 # Large- and million-scale superfamily alignment (-super5)
-./bin/supermuscle -super5 superfamily.fa -threads 32 -gpu -output aligned.afa
+supermuscle -super5 superfamily.fa -threads 32 -gpu -output aligned.afa
 
-# Nucleotide alignment (-nt) and multi-GPU device selection (-gpu_device)
-./bin/supermuscle -super5 sequences_nt.fa -nt -threads 32 -gpu -gpu_device 0 -output aligned_nt.afa
+# Stratified -super5 perturbation replicates (generates 4 guide-tree permutations per seed)
+supermuscle -super5 superfamily.fa -perm all -perturb 1 -threads 32 -gpu -output reps/aln_@.afa
 
-# Stratified / diversified alignment ensembles and streaming MaxCC / LetterConf
-./bin/supermuscle -align proteins.fa -stratified -threads 32 -gpu -output ensemble.efa
-./bin/supermuscle -maxcc ensemble.efa -threads 32 -output maxcc.afa
-./bin/supermuscle -letterconf ensemble.efa -threads 32 -output letterconf.afa
+# Nucleotide alignment (-nt) with explicit GPU selection (-gpu_device)
+supermuscle -super5 sequences_nt.fa -nt -threads 32 -gpu -gpu_device 0 -output aligned_nt.afa
+
+# Alignment ensembles (-align EFA) and streaming MaxCC / LetterConf
+supermuscle -align proteins.fa -stratified -threads 32 -gpu -output ensemble.efa
+supermuscle -maxcc ensemble.efa -threads 32 -output maxcc.afa
+supermuscle -maxcc replicate_paths.txt -threads 32 -output maxcc.afa
+supermuscle -letterconf ensemble.efa -ref maxcc.afa -threads 32 -output letterconf.afa
 ```
 
-A `./bin/muscle` compatibility symlink pointing to `supermuscle` is created automatically for existing scripts and pipelines. Run `./bin/supermuscle -h` for the full command-line summary, or see [`gpu/README.md`](gpu/README.md) for GPU architecture details, multi-arch builds, and verification options. Upstream reference documentation: [MUSCLE5 manual](https://drive5.com/muscle5/manual).
+A `bin/muscle` compatibility symlink pointing to `supermuscle` is created automatically for existing scripts. Run `supermuscle -h` for the full CLI summary, or see [`gpu/README.md`](gpu/README.md) for GPU architecture details, multi-arch builds, and bit-exact verification. Upstream reference documentation: [MUSCLE5 manual](https://drive5.com/muscle5/manual).
 
----
+### Optional Post-Alignment Refinement Tools
 
-## Optional Super5 Refinement
+Experimental Python utilities for guide-based column refinement on small-to-medium alignments (e.g., merging compatible `-super5` columns with an `-align` or MAFFT L-INS-i guide) live in [`tools/super5_quality/`](tools/super5_quality/README.md). They are optional post-processing tools and are not required for standard large-scale `-super5` runs.
 
-The Python tool can merge compatible Super5 columns using a second alignment of the same sequences as a guide. Its default policy keeps every existing residue pair. Run it with a Super5 output and an ordinary `-align` output.
+### Ecosystem
 
-```bash
-python3 tools/super5_quality/super5_quality.py --base super5.afa --guide align.afa --output refined.afa
-```
-
-The `--policy pair` option also evaluates disagreement blocks in additional Super5 runs. Pass one `--alternative file.afa` per run. Each affected sequence pair must retain or increase its agreement with the guide. This check uses sequence alignments only. Reference Q and TC can be measured separately on a benchmark.
-
-For the default preserving workflow, supply raw FASTA with `--input`, `--muscle` and `--threads`. When every adjacent pair of Super5 columns is ordered by residues in at least one sequence, the tool can write that alignment directly. The same shortcut applies to the pair policy when all supplied alternatives are byte-identical to Super5.
-
-An optional second refinement uses MAFFT L-INS-i as an independent guide. It combines two columns only if they can be merged without separating any existing residue pair and MAFFT supports **every** new pair. It runs MAFFT only for alignments whose residue order leaves room for a merge. Use `--mode align` or `--mode super5`. The latter starts with the preserving Super5 workflow.
-
-```bash
-python3 tools/super5_quality/independent_columns.py --input proteins.fa --mode super5 --muscle /path/to/supermuscle --threads 32 --output refined.afa
-```
-
-To refine a saved alignment, replace `--mode super5` with `--base saved.afa`. Supplying the original `--input` reproduces its sequence order during guide generation. Existing guide alignments can also be used with `refine.py base.afa guide.afa output.afa --unanimous`. Each additional `--witness other.afa` requires every new pair to agree in that guide too.
+- **[SuperPhylo](https://github.com/pinglu-zhang/SuperPhylo)**: End-to-end ultra-large-scale perturbation-ensemble phylogenetics (`SuperMUSCLE` + `SuperFastTree` + `SuperMRE` + depth-stratified `EBC` diagnostics).
 
 ---
 
 ## License & Citation
 
-This software is distributed under the **GNU General Public License v3.0** (see [`LICENSE`](LICENSE)).
+This software is distributed under the **GNU General Public License v3.0** (see [`LICENSE`](LICENSE) and [`CHANGELOG.md`](CHANGELOG.md)).
 
 SuperMUSCLE builds upon upstream MUSCLE5. If you use SuperMUSCLE in your research, please cite MUSCLE5 (and the forthcoming SuperMUSCLE manuscript):
 

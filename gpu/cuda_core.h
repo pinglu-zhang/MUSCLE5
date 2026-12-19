@@ -13,6 +13,15 @@
 class MPCFlat;
 extern bool g_UseCudaBackend;
 
+#ifndef MUSCLE_CUDA_ENV_FLAG_DEFINED
+#define MUSCLE_CUDA_ENV_FLAG_DEFINED
+inline bool CudaEnvFlag(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v && *v && !(v[0] == '0' && v[1] == '\0');
+}
+#endif
+
 #ifdef __CUDACC__
 // Target half the resident threads for these 128-thread latency-hiding kernels.
 #if __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000

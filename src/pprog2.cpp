@@ -125,7 +125,7 @@ void PProg::SelectGuidePairs(const vector<uint> &Left, const vector<uint> &Right
 			for (const Link &link : Links)
 				{
 				const uint x = std::get<1>(link), y = std::get<2>(link);
-				if (k >= Counts[x]*Counts[y]) continue;
+				if (k >= uint64(Counts[x])*Counts[y]) continue;
 				selected.emplace(Start[x]-Start[a] + k%Counts[x],
 				  Start[y]-Start[b] + (k%Counts[x]+k/Counts[x])%Counts[y]);
 				if (selected.size() == guided) break;
@@ -133,7 +133,8 @@ void PProg::SelectGuidePairs(const vector<uint> &Left, const vector<uint> &Right
 			if (selected.size() == before) break;
 			}
 		// Two-pass profiles need the distant pairs as well as guide hits.
-		const bool keepAll = m_LargeScale && !m_ScaleSpinePairs && !optset_paircount;
+		const bool keepAll = m_LargeScale && !m_ScaleSpinePairs &&
+		  m_TargetPairCount == DEFAULT_TARGET_PAIR_COUNT;
 		const uint n = SIZE(p.First);
 		const uint needed = keepAll ? n : budget - SIZE(selected);
 		for (uint i = 0; i < needed; ++i)

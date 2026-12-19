@@ -257,7 +257,7 @@ bool runCountAndExtractLocked(
     inst.h_outUValid = false;
     inst.lastQueryCount = queryCount;
     inst.lastIndexSize = baseIndexSize;
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY");
     if ((!extractCands && !rankLimit) || verify) {
         inst.h_outU.reserve(std::max<std::size_t>(totalOut, 4096));
         const std::size_t outBytes = totalOut * sizeof(std::uint32_t);
@@ -611,7 +611,7 @@ bool CudaUSorterSearchSingle(
         }
     }
 
-    if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
+    if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) {
         std::vector<unsigned> refSeqs, refCounts;
         g_BypassUSorterGpu = true;
         us.SearchSeq(seq, len, refSeqs, refCounts, limit);
@@ -709,7 +709,7 @@ bool CudaNormalizedRanks(const USorter &index, const MultiSequence &seqs,
         ranks.resize(queries.size());
         vector<unsigned> words, encoded, result;
         vector<WordQuery> batch;
-        const bool verify = getenv("MUSCLE_CUDA_VERIFY");
+        const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY");
         std::unique_ptr<USorter::NormalizedSearchScratch> scratch;
         if (verify) scratch.reset(new USorter::NormalizedSearchScratch(index));
         for (size_t first = 0; first < queries.size(); first += batch.size()) {

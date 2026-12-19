@@ -70,12 +70,10 @@
  				ClusteringHmmScratch *Scratch = nullptr;
  #if MUSCLE_HMM_SIMD
  				Scratch = &WorkerScratch[omp_get_thread_num()];
-@@ -211,6 +232,44 @@
- 			}
- 		for (const Task &T : Tasks)
+@@ -213,6 +234,44 @@
  			Queries[T.SeqIndex-First].Scores.emplace(T.Target,T.EA);
-+		}
-+
+ 		}
+ 
 +	// Refreshed prefixes can switch between scalar and eight-lane arithmetic.
 +	// Keep speculative scalar tail scores separate until the canonical query commits.
 +	void PrefetchScalarTail()
@@ -112,9 +110,11 @@
 +				Queries[dest.first].ScalarTail.emplace(dest.second,EC.m_DomainPolicy.RescalePairEAWithSpan(
 +				  gpu[k].ea,tasks[k].X->GetLength(),tasks[k].Y->GetLength(),&gpu[k].span));
 +				}
- 		}
- 
++		}
++
  public:
+ 	EAClusterQueryBatch(EACluster &Owner, float Threshold, uint Threads)
+ 	  : EC(Owner), MinEA(Threshold), ThreadCount(Threads)
 @@ -232,11 +291,17 @@
  			Queries.clear();
  			Queries.resize(End-First);

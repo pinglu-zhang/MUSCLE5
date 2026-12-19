@@ -323,7 +323,7 @@ void runPairHmmBatch(
             return;
     }
 
-    const bool trace = getenv("MUSCLE_CUDA_TIMING") != nullptr;
+    const bool trace = CudaEnvFlag("MUSCLE_CUDA_TIMING");
     const double start = trace ? CudaClockSeconds() : 0.0;
     double kernel = 0.0, transfer = 0.0, install = 0.0;
     std::stable_sort(work.begin(), work.end(), [](const Prepared &a, const Prepared &b) {
@@ -365,7 +365,7 @@ void runPairHmmBatch(
         // after input uploads and before either workspace starts to grow.
         size_t liveFree = std::numeric_limits<size_t>::max();
         onStart(liveFree);
-        const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
+        const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY");
         bool skipHostSparse = needSparse && !verify && keep && keep->model != nullptr && keep->skipHostDownload;
         if (skipHostSparse)
             keep->hostSkipped = true;

@@ -929,7 +929,7 @@ bool CudaBuildPost(MPCFlat &m, const MultiSequence &msa1, const MultiSequence &m
             cache.post.download(post, postCells);
         ++CudaStats().buildPostCalls;
 
-        if (getenv("MUSCLE_CUDA_VERIFY") != nullptr || getenv("MUSCLE_CUDA_VERIFY_POST") != nullptr) {
+        if (CudaEnvFlag("MUSCLE_CUDA_VERIFY") || CudaEnvFlag("MUSCLE_CUDA_VERIFY_POST")) {
             CudaEnsureHostSparsePosts(m);
             std::vector<float> gotBuf;
             const float *gotPtr = post;

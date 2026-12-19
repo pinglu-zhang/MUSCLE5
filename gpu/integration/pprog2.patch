@@ -1,13 +1,25 @@
 --- src/pprog2.cpp
 +++ integration/pprog2.cpp
-@@ -3,0 +4,3 @@
+@@ -1,6 +1,9 @@
+ #include "muscle.h"
+ #include "pprog.h"
+ #include "hmmsimd.h"
 +#include "dispatch.h"
 +#include "cuda_small_clusters.h"
 +#include "cuda_pprog.h"
-@@ -15,0 +19,2 @@
+ #include <tuple>
+ 
+ void ReadStringsFromFile(const string &FileName,
+@@ -13,14 +16,31 @@
+ 	Join(m_JoinIndex, Index1, Index2, nullptr);
+ 	}
+ 
 +static void FinishGuideJoin(PProg &pp, uint j, uint Index1, uint Index2, const string &Path);
 +
-@@ -19,0 +25,15 @@
+ void PProg::Join(uint j, uint Index1, uint Index2, const SampledPairs *Pairs)
+ 	{
+ 	const MultiSequence &MSA1 = GetMSA(Index1);
+ 	const MultiSequence &MSA2 = GetMSA(Index2);
 +	const string ProgressStr = "Join " + std::to_string(j+1) + " / " + std::to_string(m_JoinCount);
 +	string Path;
 +	if (Pairs)
@@ -23,10 +35,18 @@
 +	const MultiSequence &MSA2 = pp.GetMSA(Index2);
 +	const uint m_InputMSACount = pp.m_InputMSACount;
 +	auto &m_MSAs = pp.m_MSAs;
-@@ -23 +43 @@
+ #if DEBUG
+ 	const bool Verify = true;
+ #else
 -	const bool Verify = j + 1 == m_JoinCount;
 +	const bool Verify = j + 1 == pp.m_JoinCount;
-@@ -31,7 +50,0 @@
+ #endif
+ 	if (Verify)
+ 		{
+@@ -28,20 +48,16 @@
+ 		AssertSameLabels(MSA2);
+ 		}
+ 
 -	const string ProgressStr = "Join " + std::to_string(j+1) + " / " + std::to_string(m_JoinCount);
 -	string Path;
 -	if (Pairs)
@@ -34,26 +54,52 @@
 -	else
 -		AlignMSAsFlat(ProgressStr, MSA1, MSA2, EffectiveTargetPairs(MSA1.GetSeqCount(), MSA2.GetSeqCount()), Path);
 -
-@@ -44 +57,4 @@
+ 	MultiSequence *MSA12 = new MultiSequence;
+ 	auto owners = [&](uint index) -> vector<bool> *
+ 		{
+ 		if (index < m_InputMSACount || optset_savedir) return nullptr;
+ 		return &const_cast<MultiSequence *>(m_MSAs[index])->m_Owners;
+ 		};
 -	MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
 +	if (g_UseCudaBackend && Path.size() >= 1024)
 +		CudaMergeProfiles(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2), Verify);
 +	else
 +		MoveOrAlignMSAsByPath(MSA1, MSA2, Path, *MSA12, owners(Index1), owners(Index2));
-@@ -65 +81 @@
+ 	asserta(MSA12->GetSeqCount() == MSA1.GetSeqCount() + MSA2.GetSeqCount());
+ 	if (Verify)
+ 		{
+@@ -62,7 +78,7 @@
+ 		}
+ 
+ 	uint NewMSAIndex = m_InputMSACount + j;
 -	SetMSA(NewMSAIndex, *MSA12);
 +	pp.SetMSA(NewMSAIndex, *MSA12);
-@@ -196,0 +213,2 @@
+ 	if (optset_savedir)
+ 		{
+ 		string Prefix = opt(savedir);
+@@ -195,10 +211,13 @@
+ 		if (parent != UINT_MAX && --Pending[parent] == 0) makeReady(parent);
+ 		};
+ 	m_JoinIndex = 0;
 +	const uint streams = g_UseCudaBackend && CudaProfileEnabled() ? min(Threads,CudaScoreWorkerLimit()) : 0;
 +	CudaSharedInputScope sharedInput(streams > 1);
-@@ -200 +218,2 @@
+ 	vector<uint> Batch;
+ 	while (!Heavy.empty() || !Light.empty())
+ 		{
 -		if (!Heavy.empty() || Light.size() == 1)
 +		const bool parallelHeavy = streams > 1 && Heavy.size() >= streams;
 +		if (!parallelHeavy && (!Heavy.empty() || Light.size() == 1))
-@@ -212 +231 @@
+ 			{
+ 			auto &Queue = Heavy.empty() ? Light : Heavy;
+ 			const uint j = Queue.back();
+@@ -210,17 +229,45 @@
+ 		else
+ 			{
+ 			Batch.clear();
 -			Batch.swap(Light);
 +			Batch.swap(parallelHeavy ? Heavy : Light);
-@@ -215 +234,14 @@
+ 			std::stable_sort(Batch.begin(), Batch.end(), [&](uint a, uint b)
+ 				{ return Pairs[a].First.size() > Pairs[b].First.size(); });
 -			const uint Team = min(Threads, SIZE(Batch));
 +			const uint Team = min(parallelHeavy ? streams : Threads, SIZE(Batch));
 +			vector<CudaProfileTask> tasks;
@@ -69,11 +115,12 @@
 +					}
 +				CudaAlignProfileBatch(*this,tasks,!m_RefinementGroups.empty());
 +				}
-@@ -217,2 +249 @@
+ 			const uint parentMxcsr = CaptureMxcsr();
 -#pragma omp parallel for num_threads(Team) schedule(dynamic, 1)
 -			for (int k = 0; k < int(Batch.size()); ++k)
 +#pragma omp parallel num_threads(Team)
-@@ -221,2 +252,18 @@
+ 				{
+ 				SyncMxcsr(parentMxcsr);
 -				const uint j = Batch[k];
 -				Join(j, Indexes1[j], Indexes2[j], &Pairs[j]);
 +				CudaClusterWorkerScope worker(parallelHeavy);
@@ -85,7 +132,7 @@
 +						Join(j, Indexes1[j], Indexes2[j], &Pairs[j]);
 +					else
 +						{
-+						if (getenv("MUSCLE_CUDA_VERIFY"))
++						if (CudaEnvFlag("MUSCLE_CUDA_VERIFY"))
 +							{
 +							string ref;
 +							AlignMSAsFlat("Verify join",*tasks[k].left,*tasks[k].right,Pairs[j],ref);
@@ -94,3 +141,6 @@
 +						FinishGuideJoin(*this,j,Indexes1[j],Indexes2[j],tasks[k].path);
 +						}
 +					}
+ 				}
+ 			for (uint j : Batch) finish(j);
+ 			m_JoinIndex += SIZE(Batch);

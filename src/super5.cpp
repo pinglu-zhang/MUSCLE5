@@ -66,7 +66,7 @@ void Super5::ClusterLargeScale()
 		// row in the central 80% when P90 <= 2*P10. Test actual overlaps
 		// on the unsplit input before choosing the backbone representatives.
 		m_S4.m_OverlapClusters = m_S4.m_MillionScale && g_Alpha == ALPHA_Amino &&
-		  !Mega::m_Loaded && !optset_super5_minea1 && !m_U.m_DomainPolicy.HasWideCore();
+		  !Mega::m_Loaded && m_MinEAPass1 == DEFAULT_MIN_EA_SUPER5_PASS1 && !m_U.m_DomainPolicy.HasWideCore();
 		if (m_S4.m_OverlapClusters)
 			return m_U.RunOverlaps(*m_UniqueSeqs, m_MinEAPass1, Order, FragIndexes);
 		if (m_S4.m_MillionScale && Order.size() >= 32768)
@@ -431,13 +431,13 @@ void Super5::InitMemberProjection(TransAln &TA) const
 		}
 	TA.InitProjection(*m_CentroidMSA, std::move(Rows));
 	// Keep the original alignment when the backbone fits in one cluster.
-	// Otherwise require four unique rows per profile on average. With
-	// a two-pass guide, require a projected member per profile as well.
+	// Outside the overlap forest, refine only all-pairs protein guides
+	// with at least four unique rows per consensus profile on average.
 	const uint Profiles = m_S4.m_ConsensusSeqs.GetSeqCount();
-	if (m_S4.m_OverlapClusters ||
-	  (!m_S4.m_MillionScale && g_Alpha == ALPHA_Amino && !Mega::m_Loaded &&
-	   TA.GetMSACount() > m_S4.m_MaxClusterSize && Profiles <= m_S4.m_UniqueSeqCount/4 &&
-	   (!m_S4.m_LargeScale || Profiles <= TA.GetFreshCount())))
+	if (Profiles > 1 && g_Alpha == ALPHA_Amino && !Mega::m_Loaded &&
+	  (m_S4.m_OverlapClusters ||
+	   (!m_S4.m_DistMx.empty() && TA.GetMSACount() > m_S4.m_MaxClusterSize &&
+	    uint64(Profiles)*4 <= m_S4.m_UniqueSeqCount)))
 		TA.RefineProjection(Profiles);
 	}
 

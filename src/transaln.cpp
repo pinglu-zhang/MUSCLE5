@@ -922,7 +922,9 @@ static void RefineLocalColumns(const vector<vector<byte>> &Letters,
 				for (uint c : Target)
 					Profile[c].Prior = int(int64_t(Occupancy)*Total*Global[c].Total/N);
 				// State (r,k) places the first r+1 residues in r+k+1 columns.
-				// A run of skipped columns pays once at its first column.
+				// Leading columns before residue 0 are skipped freely; each
+				// subsequent skipped run pays once at its first column (ProjectionOpen
+				// internally, or EndOpen after the final residue).
 				const size_t stride = Target.size()-Source.size()+1;
 				Best.assign(stride, 0);
 				Trace.resize(stride*Source.size());

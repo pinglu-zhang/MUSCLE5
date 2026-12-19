@@ -63,6 +63,7 @@ void MakeReplicateFileName(const string &Pattern, TREEPERM TP,
 MultiSequence &GetGlobalInputMS();
 void AddGlobalTmpSeq(Sequence *seq);
 void SetGlobalInputMS(MultiSequence &MS);
+void ClearGlobalInputMS();
 double GetGlobalMSMeanSeqLength();
 uint GetGlobalMSSeqCount();
 uint GetGSICount();

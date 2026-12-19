@@ -2,7 +2,7 @@
 
 uint64 GetFBSize(uint LX, uint LY)
 	{
-	uint64 Size64 = uint64(LX + 1)*uint64(LY + 1)*HMMSTATE_COUNT;
+	uint64 Size64 = (uint64(LX) + 1)*(uint64(LY) + 1)*HMMSTATE_COUNT;
 	return Size64;
 	}
 
@@ -33,8 +33,9 @@ float *AllocFB(uint LX, uint LY)
 	if (double(LX)*double(LY)*5 + 100 > double(INT_MAX))
 		Die("Sequences length %u, %u overflow HMM buffers", LX, LY);
 
-	uint64 Bytes = GetFBSize(LX, LY)*uint64(sizeof(float));
-	return myalloc(float, Bytes);
+	const size_t Cells = MatrixElements(uint64(LX) + 1, uint64(LY) + 1,
+	  sizeof(float) * size_t(HMMSTATE_COUNT));
+	return myalloc(float, Cells * size_t(HMMSTATE_COUNT));
 	}
 
 float *AllocPost(uint LX, uint LY)

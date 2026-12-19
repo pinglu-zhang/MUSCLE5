@@ -60,10 +60,13 @@ void cmd_align()
 
 	if (optset_minsuper && InputSeqCount >= opt(minsuper))
 		{
+		ClearGlobalInputMS();
 		InputSeqs.Clear();
 		Progress("%u seqs, running Super5 algorithm\n", InputSeqCount);
 		opt_super5 = opt(align);
 		optset_super5 = true;
+		optused_super5 = true;
+		optset_align = false;
 		void cmd_super5();
 		cmd_super5();
 		return;

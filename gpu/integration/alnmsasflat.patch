@@ -1,9 +1,17 @@
 --- src/alnmsasflat.cpp
 +++ integration/alnmsasflat.cpp
-@@ -2,0 +3,2 @@
+@@ -1,5 +1,7 @@
+ #include "muscle.h"
+ #include "pprog.h"
 +#include "dispatch.h"
 +#include "cuda_pprog.h"
-@@ -14,0 +17,8 @@
+ #include "alnrowavx2.h"
+ 
+ namespace
+@@ -12,6 +14,14 @@
+ public:
+ 	SampledColumns(const MultiSequence &MSA, const vector<uint> &indexes) : Indexes(indexes)
+ 		{
 +		auto mapRow = [&](uint row, vector<uint> &columns)
 +			{
 +			const Sequence &s = *MSA.GetSequence(row);
@@ -12,16 +20,40 @@
 +			else
 +				s.GetPosToCol(columns);
 +			};
-@@ -26 +36 @@
+ 		if (indexes.size() < (size_t(MSA.GetSeqCount()) + 1) / 2)
+ 			{
+ 			unordered_map<uint, uint> byRow;
+@@ -23,7 +33,7 @@
+ 				if (slot.second)
+ 					{
+ 					Maps.emplace_back();
 -					MSA.GetSequence(row)->GetPosToCol(Maps.back());
 +					mapRow(row, Maps.back());
-@@ -35 +45 @@
+ 					}
+ 				Slots.push_back(slot.first->second);
+ 				}
+@@ -32,7 +42,7 @@
+ 			{
+ 			Maps.resize(MSA.GetSeqCount());
+ 			for (uint row : indexes)
 -				if (Maps[row].empty()) MSA.GetSequence(row)->GetPosToCol(Maps[row]);
 +				if (Maps[row].empty()) mapRow(row, Maps[row]);
-@@ -130 +140 @@
+ 			}
+ 		}
+ 
+@@ -127,7 +137,7 @@
+   vector<MySparseMx *> &SparseMxs, string &Path)
+ 	{
+ 	const uint NX = MSA1.GetColCount(), NY = MSA2.GetColCount();
 -	struct Entry { uint Column; float Prob; };
 +	using Entry = CudaProfileTerm;
-@@ -162,24 +172,33 @@
+ 	vector<size_t> Offsets(size_t(NX)+1);
+ 	vector<Entry> Entries;
+ 		{
+@@ -159,30 +169,39 @@
+ 		SparseMxs.clear();
+ 		}
+ 
 -	const size_t Width = size_t(NY)+1;
 -	vector<float> PostRow(NY), Row(Width);
 -	const bool compressed = (uint64(NX) + 1) * Width > 32ULL * 1024 * 1024;
@@ -49,7 +81,7 @@
 +	const bool sparse = g_UseCudaBackend && Entries.size() < uint64(NX)*NY/32;
 +	if (sparse)
 +		CudaSparseProfileTrace(NX, NY, Offsets, Entries, Path);
-+	if (!sparse || getenv("MUSCLE_CUDA_VERIFY"))
++	if (!sparse || CudaEnvFlag("MUSCLE_CUDA_VERIFY"))
 +		{
 +		string Expected;
 +		if (sparse) Expected.swap(Path);
@@ -79,8 +111,17 @@
 +			myfree(TB);
 +			}
 +		if (sparse && Expected != Path) Die("CUDA sparse profile trace mismatch (%u x %u)", NX, NY);
-@@ -218,0 +238,4 @@
+ 		}
+ 	if (!m_RefinementGroups.empty())
+ 		SplitUnsupported(Path, [&](uint x, uint y)
+@@ -216,6 +235,10 @@
+ 	const uint PairCount = SIZE(SeqIndexes1);
+ 	asserta(SIZE(SeqIndexes2) == PairCount);
+ 
 +	float deviceEA;
 +	if (g_UseCudaBackend && CudaProfileEnabled() &&
 +	  CudaAlignMSAsFlat(*this, ProgressStr, MSA1, MSA2, SeqIndexes1, SeqIndexes2, Path, deviceEA, !m_RefinementGroups.empty()))
 +		return deviceEA;
+ 	vector<MySparseMx *> SparseMxs;
+ 	float AvgEA = GetPostPairsAlignedFlat(ProgressStr, MSA1, MSA2,
+ 	  SeqIndexes1, SeqIndexes2, SparseMxs);

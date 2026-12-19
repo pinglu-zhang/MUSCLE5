@@ -55,8 +55,8 @@ std::size_t consistencyEdgeLimit(MPCFlat &m, size_t &liveFree)
     // The row index is scanned by CUB with a signed item count.
     if (residues > (INT_MAX - 1u) / n)
         return 0;
-    if (n > 1024 && (!optset_align || longest > 1024 ||
-        getenv("MUSCLE_CUDA_FORCE_SLABS") || getenv("MUSCLE_CUDA_FORCE_BATCH_COLS") ||
+    if (n > 1024 && (!optset_align || optset_super5 || longest > 1024 ||
+        CudaEnvFlag("MUSCLE_CUDA_FORCE_SLABS") || CudaEnvFlag("MUSCLE_CUDA_FORCE_BATCH_COLS") ||
         !std::all_of(m.m_Weights.begin(), m.m_Weights.end(), [](float w) { return w == 1.f; })))
         return 0;
     const auto &profile = GetCudaDeviceProfile();
@@ -232,7 +232,7 @@ bool cudaBlockedConsistency(MPCFlat &m)
     // The indexed kernels use one shared counter per target column. Use
     // the length-independent stable radix sort for larger targets.
     const bool indexed = n >= 48 && longest <= 1024;
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr || getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr;
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY") || CudaEnvFlag("MUSCLE_CUDA_VERIFY_CONS");
     if (verify && retained.hostSkipped)
         materializeRetainedToHost(m, retained);
 
@@ -878,7 +878,7 @@ bool CudaDirectConsistency(MPCFlat &m)
         return false;
     }
     CudaReleaseBuildPost(&m);
-    if (n > 1024 && optset_align) {
+    if (n > 1024 && optset_align && !optset_super5) {
         if (retained.model == &m && cudaBlockedConsistency(m)) return true;
         consWorkspace().clear();
         return CudaLargeConsistency(m);
@@ -901,7 +901,7 @@ bool CudaDirectConsistency(MPCFlat &m)
     if (!count || count > 2 * 1024 * 1024)
         return false;
 
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr || getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr;
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY") || CudaEnvFlag("MUSCLE_CUDA_VERIFY_CONS");
     unsigned checked = 0;
     try {
         const unsigned residues = starts[n], nnz = unsigned(count);

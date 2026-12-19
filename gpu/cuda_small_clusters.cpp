@@ -145,7 +145,7 @@ size_t CudaAlignClusters(Super4 &owner, const vector<uint> &order,
             }
         asserta(local == bank.posts.size());
     }
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY") || getenv("MUSCLE_CUDA_VERIFY_CONS");
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY") || CudaEnvFlag("MUSCLE_CUDA_VERIFY_CONS");
     vector<byte> done;
     vector<Result> results(work.size());
     vector<std::unique_ptr<SavedCsr>> chunks;

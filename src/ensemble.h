@@ -1,7 +1,28 @@
 #pragma once
 
+#include <atomic>
 #include <set>
 #include <unordered_map>
+
+struct EnsembleReadyFlag
+	{
+	std::atomic<bool> value{false};
+	EnsembleReadyFlag() = default;
+	EnsembleReadyFlag(bool b) : value(b) {}
+	EnsembleReadyFlag(const EnsembleReadyFlag &rhs)
+	  : value(rhs.value.load(std::memory_order_acquire)) {}
+	EnsembleReadyFlag &operator=(const EnsembleReadyFlag &rhs)
+		{
+		value.store(rhs.value.load(std::memory_order_acquire), std::memory_order_release);
+		return *this;
+		}
+	EnsembleReadyFlag &operator=(bool b)
+		{
+		value.store(b, std::memory_order_release);
+		return *this;
+		}
+	operator bool() const { return value.load(std::memory_order_acquire); }
+	};
 
 struct EnsembleColDigest
 	{
@@ -50,7 +71,7 @@ public:
 	map<vector<int>, uint> m_UniqueColMap;
 	vector<uint> m_ColGapCounts;
 	unordered_map<EnsembleColDigest, uint, EnsembleColDigestHash> m_DigestToUniqueIx;
-	mutable bool m_ColumnsReady = false;
+	mutable EnsembleReadyFlag m_ColumnsReady{false};
 
 public:
 	void Clear()

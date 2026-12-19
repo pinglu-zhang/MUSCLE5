@@ -57,27 +57,27 @@ public:
 
 	float GetProb_Offset(uint Offset) const
 		{
-		const float *ptr_P = (float *) (m_ValueVec + 8*Offset);
+		const float *ptr_P = (float *) (m_ValueVec + size_t(8)*Offset);
 		float P = *ptr_P;
 		return P;
 		}
 
 	uint GetCol_Offset(uint Offset) const
 		{
-		const uint *ptr_j = (uint *) (m_ValueVec + 8*Offset + 4);
+		const uint *ptr_j = (uint *) (m_ValueVec + size_t(8)*Offset + 4);
 		uint Col = *ptr_j;
 		return Col;
 		}
 
 	void SetProb_Offset(uint Offset, float P)
 		{
-		float *ptr_P = (float *) (m_ValueVec + 8*Offset);
+		float *ptr_P = (float *) (m_ValueVec + size_t(8)*Offset);
 		*ptr_P = P;
 		}
 
 	void SetCol_Offset(uint Offset, uint Col) const
 		{
-		uint *ptr_j = (uint *) (m_ValueVec + 8*Offset + 4);
+		uint *ptr_j = (uint *) (m_ValueVec + size_t(8)*Offset + 4);
 		*ptr_j = Col;
 		}
 

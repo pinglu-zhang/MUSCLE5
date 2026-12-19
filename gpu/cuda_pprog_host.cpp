@@ -236,7 +236,7 @@ bool runDeviceAlnFlat(const float *d_post, unsigned lx, unsigned ly,
             outPath[k] = hRev[n - 1u - k];
     }
 
-    if (getenv("MUSCLE_CUDA_VERIFY") != nullptr) {
+    if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) {
         std::vector<float> hPost(cells);
         checkCuda(cudaMemcpy(hPost.data(), d_post, cells * sizeof(float), cudaMemcpyDeviceToHost));
         CudaStats().bytesToHost += cells * sizeof(float);
@@ -508,7 +508,7 @@ bool CudaAlignMSAsFlat(PProg &pp, const std::string &progress,
             pws.col1ToPos1.ptr, pws.pos2ToCol2.ptr, pws.pairDescs.ptr,
             pws.post.ptr);
 
-        if (getenv("MUSCLE_CUDA_VERIFY")) {
+        if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) {
             std::vector<float> ref(postCells), got(postCells);
             std::vector<MySparseMx *> posts;
             const float refEA = pp.GetPostPairsAlignedFlat(progress, msa1, msa2, seqIndexes1, seqIndexes2, posts);

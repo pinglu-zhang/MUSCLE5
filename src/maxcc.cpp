@@ -3,6 +3,12 @@
 #include <algorithm>
 #include <omp.h>
 #include <unordered_map>
+#ifdef _MSC_VER
+#include <process.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static inline uint64 SplitMix64_MaxCC(uint64 x)
 	{
@@ -23,13 +29,122 @@ static inline uint64 HashLabel_MaxCC(const string &Label)
 	return SplitMix64_MaxCC(h);
 	}
 
-static char ReadFirstChar_MaxCC(const string &FileName)
+static char ReadFirstNonSpaceChar_MaxCC(const string &FileName)
 	{
-	FILE *f = OpenStdioFile(FileName);
-	char c;
-	ReadStdioFile(f, &c, 1);
-	CloseStdioFile(f);
-	return c;
+	FILE *f = fopen(FileName.c_str(), "rb");
+	if (f == 0)
+		Die("Cannot open %s, errno=%d %s", FileName.c_str(), errno, strerror(errno));
+	char Chunk[4096];
+	for (;;)
+		{
+		size_t Got = fread(Chunk, 1, sizeof(Chunk), f);
+		if (Got == 0)
+			{
+			if (ferror(f))
+				{
+				int err = errno;
+				fclose(f);
+				Die("Read error in %s, errno=%d %s", FileName.c_str(), err, strerror(err));
+				}
+			fclose(f);
+			Die("Empty input file %s", FileName.c_str());
+			}
+		for (size_t i = 0; i < Got; ++i)
+			{
+			unsigned char ch = (unsigned char) Chunk[i];
+			if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+				{
+				fclose(f);
+				return (char) ch;
+				}
+			}
+		}
+	}
+
+static void CheckNotSameFile_MaxCC(const string &OutPath, const string &InPath)
+	{
+	if (OutPath == InPath)
+		Die("Output file %s overwrites input file %s", OutPath.c_str(), InPath.c_str());
+#ifndef _MSC_VER
+	struct stat stOut, stIn;
+	if (stat(OutPath.c_str(), &stOut) == 0 && stat(InPath.c_str(), &stIn) == 0 &&
+	  stOut.st_dev == stIn.st_dev && stOut.st_ino == stIn.st_ino)
+		Die("Output file %s overwrites input file %s", OutPath.c_str(), InPath.c_str());
+#endif
+	}
+
+static void SeekFile64_MaxCC(FILE *f, uint64 Pos, const string &FileName)
+	{
+#ifdef _MSC_VER
+	if (_fseeki64(f, (__int64) Pos, SEEK_SET) != 0)
+#else
+	if (fseeko(f, (off_t) Pos, SEEK_SET) != 0)
+#endif
+		Die("Seek failed in %s at %llu, errno=%d %s",
+		  FileName.c_str(), (unsigned long long) Pos, errno, strerror(errno));
+	}
+
+template <typename Fn>
+static void WriteOutputAtomically_MaxCC(const string &OutputFileName, Fn &&write_body)
+	{
+	bool DirectWrite = (OutputFileName == "-");
+#ifndef _MSC_VER
+	struct stat stOut;
+	if (!DirectWrite && stat(OutputFileName.c_str(), &stOut) == 0 && !S_ISREG(stOut.st_mode))
+		DirectWrite = true;
+#endif
+	if (DirectWrite)
+		{
+		FILE *fOut = (OutputFileName == "-") ? stdout : fopen(OutputFileName.c_str(), "wb");
+		if (fOut == 0)
+			Die("Cannot create %s, errno=%d %s", OutputFileName.c_str(), errno, strerror(errno));
+		setvbuf(fOut, NULL, _IOFBF, 1 << 22);
+		write_body(fOut);
+		bool Bad = (fflush(fOut) != 0 || ferror(fOut) != 0);
+		int Err = errno;
+		if (OutputFileName != "-" && fclose(fOut) != 0 && !Bad)
+			{
+			Bad = true;
+			Err = errno;
+			}
+		if (Bad)
+			Die("Write error on %s, errno=%d %s", OutputFileName.c_str(), Err, strerror(Err));
+		return;
+		}
+
+#ifdef _MSC_VER
+	const int pid = _getpid();
+#else
+	const int pid = (int) getpid();
+#endif
+	string TmpFileName = OutputFileName + ".tmp." + std::to_string(pid);
+	FILE *fOut = fopen(TmpFileName.c_str(), "wb");
+	if (fOut == 0)
+		Die("Cannot create %s, errno=%d %s", TmpFileName.c_str(), errno, strerror(errno));
+	setvbuf(fOut, NULL, _IOFBF, 1 << 22);
+	write_body(fOut);
+	bool Bad = (fflush(fOut) != 0 || ferror(fOut) != 0);
+	int Err = errno;
+	if (fclose(fOut) != 0 && !Bad)
+		{
+		Bad = true;
+		Err = errno;
+		}
+	if (Bad)
+		{
+		remove(TmpFileName.c_str());
+		Die("Write error on %s, errno=%d %s", TmpFileName.c_str(), Err, strerror(Err));
+		}
+#ifdef _MSC_VER
+	remove(OutputFileName.c_str());
+#endif
+	if (rename(TmpFileName.c_str(), OutputFileName.c_str()) != 0)
+		{
+		Err = errno;
+		remove(TmpFileName.c_str());
+		Die("Cannot rename %s to %s, errno=%d %s",
+		  TmpFileName.c_str(), OutputFileName.c_str(), Err, strerror(Err));
+		}
 	}
 
 static uint64 HashUngappedSeq(const char *Seq, uint ColCount, uint &OutUngappedLen)
@@ -52,9 +167,9 @@ static uint64 HashUngappedSeq(const char *Seq, uint ColCount, uint &OutUngappedL
 	return h;
 	}
 
-// Positive BLOSUM62 pair weights (ARNDCQEGHILKMFPSTWYV): non-homologous pairs (<=0) contribute 0.
-static const char kAAOrder_MaxCC[21] = "ARNDCQEGHILKMFPSTWYV";
-static const uint8_t kPosBlosum62_MaxCC[20][20] = {
+// Positive integer BLOSUM62 pair weights max(0, BLOSUM62(a, b)) in standard ARNDCQEGHILKMFPSTWYV order.
+static constexpr char kAAOrder_MaxCC[21] = "ARNDCQEGHILKMFPSTWYV";
+static constexpr uint8_t kPosBlosum62_MaxCC[20][20] = {
 	{ 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0},
 	{ 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0},
 	{ 0, 0, 6, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0},
@@ -77,7 +192,7 @@ static const uint8_t kPosBlosum62_MaxCC[20][20] = {
 	{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 1, 0, 0, 0, 0, 0, 0, 4},
 };
 
-static inline int8_t MapAA_MaxCC(char ch)
+static constexpr int8_t MapAA_MaxCC(char ch)
 	{
 	if (ch >= 'a' && ch <= 'z')
 		ch = char(ch - 32);
@@ -91,6 +206,22 @@ static inline int8_t MapAA_MaxCC(char ch)
 		default: return -1;
 		}
 	}
+
+static constexpr bool CheckAAMap_MaxCC()
+	{
+	for (int8_t i = 0; i < 20; ++i)
+		{
+		if (MapAA_MaxCC(kAAOrder_MaxCC[i]) != i)
+			return false;
+		if (MapAA_MaxCC(char(kAAOrder_MaxCC[i] + 32)) != i)
+			return false;
+		for (int8_t j = 0; j < 20; ++j)
+			if (kPosBlosum62_MaxCC[i][j] != kPosBlosum62_MaxCC[j][i])
+				return false;
+		}
+	return true;
+	}
+static_assert(CheckAAMap_MaxCC(), "MaxCC BLOSUM62 alphabet order or symmetry mismatch");
 
 static inline bool IsNucChar_MaxCC(char ch)
 	{
@@ -136,7 +267,15 @@ static uint StreamFastaFile(const string &FileName, Fn &&on_seq)
 		{
 		size_t Got = fread(Chunk, 1, sizeof(Chunk), f);
 		if (Got == 0)
+			{
+			if (ferror(f))
+				{
+				int err = errno;
+				fclose(f);
+				Die("Read error in %s, errno=%d %s", FileName.c_str(), err, strerror(err));
+				}
 			break;
+			}
 		for (size_t i = 0; i < Got; ++i)
 			{
 			unsigned char ch = (unsigned char) Chunk[i];
@@ -203,13 +342,210 @@ static void WriteFasta60(FILE *fOut, const char *Label, const char *Seq, uint Co
 		}
 	}
 
+// Index raw file byte spans of each FASTA sequence body in WinnerPath, then stream-reorder
+// into M0 label order using bounded 256 MiB batches sorted by file offset (O(N) index, < 300 MiB RAM).
+static void WriteReorderedWinnerFasta_MaxCC(
+  const string &WinnerPath,
+  uint Cols,
+  const vector<string> &Labels0,
+  const unordered_map<string, uint> &LabelToIdx0,
+  FILE *fOut)
+	{
+	struct RecordSpan
+		{
+		uint64 offset = 0;
+		uint64 length = 0;
+		};
+	const uint SeqCount = SIZE(Labels0);
+	vector<RecordSpan> Spans(SeqCount);
+	vector<uint8_t> Seen(SeqCount, 0);
+
+	FILE *fIn = fopen(WinnerPath.c_str(), "rb");
+	if (fIn == 0)
+		Die("Cannot open %s, errno=%d %s", WinnerPath.c_str(), errno, strerror(errno));
+	setvbuf(fIn, NULL, _IOFBF, 1 << 20);
+
+	char Chunk[1 << 16];
+	uint64 FileBase = 0;
+	bool AtLineStart = true;
+	bool InLabel = false;
+	bool HaveRecord = false;
+	uint CurIdx0 = UINT_MAX;
+	uint FoundCount = 0;
+	string Label;
+
+	for (;;)
+		{
+		size_t Got = fread(Chunk, 1, sizeof(Chunk), fIn);
+		if (Got == 0)
+			{
+			if (ferror(fIn))
+				{
+				int err = errno;
+				fclose(fIn);
+				Die("Read error in %s, errno=%d %s", WinnerPath.c_str(), err, strerror(err));
+				}
+			break;
+			}
+		for (size_t i = 0; i < Got; ++i)
+			{
+			unsigned char ch = (unsigned char) Chunk[i];
+			const uint64 Pos = FileBase + uint64(i);
+			if (AtLineStart)
+				{
+				if (ch == '\n' || ch == '\r')
+					continue;
+				if (ch == '>')
+					{
+					if (HaveRecord)
+						{
+						if (InLabel)
+							{
+							fclose(fIn);
+							Die("Truncated FASTA header in %s", WinnerPath.c_str());
+							}
+						Spans[CurIdx0].length = Pos - Spans[CurIdx0].offset;
+						}
+					HaveRecord = true;
+					InLabel = true;
+					AtLineStart = false;
+					Label.clear();
+					continue;
+					}
+				AtLineStart = false;
+				if (!HaveRecord)
+					{
+					fclose(fIn);
+					Die("Invalid FASTA in %s (missing '>')", WinnerPath.c_str());
+					}
+				}
+			else if (InLabel)
+				{
+				if (ch == '\n')
+					{
+					while (!Label.empty() && (Label.back() == '\r' || Label.back() == ' ' || Label.back() == '\t'))
+						Label.pop_back();
+					auto it = LabelToIdx0.find(Label);
+					if (it == LabelToIdx0.end() || Seen[it->second])
+						{
+						fclose(fIn);
+						Die("Unexpected or duplicate label in %s (%s)", WinnerPath.c_str(), Label.c_str());
+						}
+					CurIdx0 = it->second;
+					Seen[CurIdx0] = 1;
+					Spans[CurIdx0].offset = Pos + 1;
+					++FoundCount;
+					InLabel = false;
+					AtLineStart = true;
+					}
+				else if (ch != '\r')
+					Label.push_back((char) ch);
+				}
+			else if (ch == '\n')
+				AtLineStart = true;
+			}
+		FileBase += uint64(Got);
+		}
+	if (HaveRecord)
+		{
+		if (InLabel)
+			{
+			fclose(fIn);
+			Die("Truncated FASTA header in %s", WinnerPath.c_str());
+			}
+		Spans[CurIdx0].length = FileBase - Spans[CurIdx0].offset;
+		}
+	if (FoundCount != SeqCount)
+		{
+		fclose(fIn);
+		Die("Sequence count mismatch while reading %s (%u != %u)", WinnerPath.c_str(), FoundCount, SeqCount);
+		}
+
+	if (Cols == 0)
+		{
+		fclose(fIn);
+		for (uint idx0 = 0; idx0 < SeqCount; ++idx0)
+			WriteFasta60(fOut, Labels0[idx0].c_str(), "", 0);
+		return;
+		}
+
+	static constexpr size_t kBatchBudgetBytes = 256ULL << 20;
+	const uint BatchRows = uint(max<size_t>(1, min<size_t>(SeqCount, kBatchBudgetBytes / size_t(Cols))));
+	vector<char> BatchBuf(size_t(BatchRows) * size_t(Cols));
+	vector<char> RawBuf;
+
+	struct ReadReq
+		{
+		uint64 offset;
+		uint64 length;
+		uint slot;
+		};
+	vector<ReadReq> Reqs;
+	Reqs.reserve(BatchRows);
+
+	for (uint baseIdx0 = 0; baseIdx0 < SeqCount; baseIdx0 += BatchRows)
+		{
+		const uint count = min(BatchRows, SeqCount - baseIdx0);
+		Reqs.resize(count);
+		for (uint slot = 0; slot < count; ++slot)
+			{
+			const RecordSpan &sp = Spans[baseIdx0 + slot];
+			Reqs[slot] = {sp.offset, sp.length, slot};
+			}
+		sort(Reqs.begin(), Reqs.end(), [](const ReadReq &a, const ReadReq &b)
+			{ return a.offset < b.offset; });
+
+		for (const ReadReq &req : Reqs)
+			{
+			SeekFile64_MaxCC(fIn, req.offset, WinnerPath);
+			RawBuf.resize(size_t(req.length));
+			if (req.length > 0)
+				{
+				size_t Got = fread(RawBuf.data(), 1, size_t(req.length), fIn);
+				if (Got != size_t(req.length))
+					{
+					int err = errno;
+					fclose(fIn);
+					Die("Short read in %s, errno=%d %s", WinnerPath.c_str(), err, strerror(err));
+					}
+				}
+			char *Dst = BatchBuf.data() + size_t(req.slot) * size_t(Cols);
+			uint pos = 0;
+			for (size_t i = 0; i < size_t(req.length); ++i)
+				{
+				unsigned char ch = (unsigned char) RawBuf[i];
+				if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t')
+					continue;
+				if (ch >= 'a' && ch <= 'z')
+					ch -= 32;
+				if (pos >= Cols)
+					{
+					fclose(fIn);
+					Die("MSA column overflow while reading %s", WinnerPath.c_str());
+					}
+				Dst[pos++] = (char) ch;
+				}
+			if (pos != Cols)
+				{
+				fclose(fIn);
+				Die("MSA column underflow while reading %s (%u != %u)", WinnerPath.c_str(), pos, Cols);
+				}
+			}
+
+		for (uint slot = 0; slot < count; ++slot)
+			WriteFasta60(fOut, Labels0[baseIdx0 + slot].c_str(),
+			  BatchBuf.data() + size_t(slot) * size_t(Cols), Cols);
+		}
+	fclose(fIn);
+	}
+
 // Compute Expected Homology-Weighted Pairwise Q-Consensus across the ensemble:
 //   Score(m) = mean_{k != m} WeightedSharedPairs(m, k) / WeightedTotalPairs(k)
 // For proteins, shared aligned residue pairs are weighted by max(0, BLOSUM62(a, b)),
 // naturally filtering misaligned non-homologous residue pairs while rewarding conserved homology.
 // For nucleotide alignments, falls back cleanly to unit pair weight (1.0).
 // Exact over all sequences when SeqCount <= kMaxSampleSeqs (2048); otherwise deterministically
-// selects the 2048 sequences with smallest label hash (order-invariant, O(K * L) RAM).
+// selects the 2048 sequences with smallest (label_hash, label) (order-invariant, O(K * L) RAM).
 static const uint kMaxSampleSeqs_MaxCC = 2048;
 
 static inline double PosBlosumPairWeight(const uint32_t Cnt[20])
@@ -242,7 +578,6 @@ static void ComputeExpectedPairConsensus(
   uint Threads,
   vector<double> &OutScores)
 	{
-	(void) kAAOrder_MaxCC;
 	const uint MSACount = SIZE(SampleCols);
 	OutScores.assign(MSACount, 0.0);
 	if (MSACount == 0)
@@ -252,7 +587,7 @@ static void ComputeExpectedPairConsensus(
 		OutScores[0] = 1.0;
 		return;
 		}
-	const uint32_t TotalSampleRes = uint32_t(SampleCols[0].size());
+	const size_t TotalSampleRes = SampleCols[0].size();
 
 	vector<double> TotalPairs(MSACount, 0.0);
 	if (UseBlosumWeight)
@@ -262,7 +597,7 @@ static void ComputeExpectedPairConsensus(
 			const uint C = ColCounts[m];
 			vector<uint32_t> AACnt(size_t(C) * 20, 0);
 			const uint32_t *Cols = SampleCols[m].data();
-			for (uint32_t r = 0; r < TotalSampleRes; ++r)
+			for (size_t r = 0; r < TotalSampleRes; ++r)
 				{
 				int8_t aa = SampleAA[r];
 				if (aa >= 0)
@@ -280,7 +615,7 @@ static void ComputeExpectedPairConsensus(
 			{
 			vector<uint32_t> Cnt(ColCounts[m], 0);
 			const uint32_t *Cols = SampleCols[m].data();
-			for (uint32_t r = 0; r < TotalSampleRes; ++r)
+			for (size_t r = 0; r < TotalSampleRes; ++r)
 				++Cnt[Cols[r]];
 			double Pairs = 0.0;
 			for (uint c = 0; c < ColCounts[m]; ++c)
@@ -311,22 +646,22 @@ static void ComputeExpectedPairConsensus(
 			{
 			struct ColPairItem { uint64 key; int8_t aa; };
 			vector<ColPairItem> Items(TotalSampleRes);
-			for (uint32_t r = 0; r < TotalSampleRes; ++r)
+			for (size_t r = 0; r < TotalSampleRes; ++r)
 				Items[r] = {(uint64(ca[r]) << 32) | uint64(cb[r]), SampleAA[r]};
 			sort(Items.begin(), Items.end(), [](const ColPairItem &x, const ColPairItem &y)
 				{ return x.key < y.key; });
 
-			uint32_t i = 0;
+			size_t i = 0;
 			while (i < TotalSampleRes)
 				{
 				uint64 Cur = Items[i].key;
-				uint32_t j = i + 1;
+				size_t j = i + 1;
 				while (j < TotalSampleRes && Items[j].key == Cur)
 					++j;
 				if (j - i >= 2)
 					{
 					uint32_t Cnt[20] = {0};
-					for (uint32_t q = i; q < j; ++q)
+					for (size_t q = i; q < j; ++q)
 						{
 						int8_t aa = Items[q].aa;
 						if (aa >= 0)
@@ -340,18 +675,18 @@ static void ComputeExpectedPairConsensus(
 		else
 			{
 			vector<uint64> Keys(TotalSampleRes);
-			for (uint32_t r = 0; r < TotalSampleRes; ++r)
+			for (size_t r = 0; r < TotalSampleRes; ++r)
 				Keys[r] = (uint64(ca[r]) << 32) | uint64(cb[r]);
 			sort(Keys.begin(), Keys.end());
 
-			uint32_t i = 0;
+			size_t i = 0;
 			while (i < TotalSampleRes)
 				{
 				uint64 Cur = Keys[i];
-				uint32_t j = i + 1;
+				size_t j = i + 1;
 				while (j < TotalSampleRes && Keys[j] == Cur)
 					++j;
-				uint32_t Cnt = j - i;
+				size_t Cnt = j - i;
 				if (Cnt >= 2)
 					Sh += double(Cnt) * double(Cnt - 1) * 0.5;
 				i = j;
@@ -377,11 +712,14 @@ static void ComputeExpectedPairConsensus(
 
 static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string &OutputFileName)
 	{
+	CheckNotSameFile_MaxCC(OutputFileName, ListFileName);
 	vector<string> Paths;
 	ReadStringsFromFile(ListFileName, Paths);
 	const uint MSACount = SIZE(Paths);
 	if (MSACount == 0)
 		Die("Ensemble is empty");
+	for (uint m = 0; m < MSACount; ++m)
+		CheckNotSameFile_MaxCC(OutputFileName, Paths[m]);
 
 	vector<string> Names = Paths;
 	if (opt(basename))
@@ -396,7 +734,7 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 		}
 
 	// Pass 1: Stream MSA 0 to establish canonical label order, ungapped sequence hashes,
-	// and deterministic top-K sampled sequences (by label hash) in O(K * L) RAM.
+	// and deterministic top-K sampled sequences by (label_hash, label) in O(K * L) RAM.
 	vector<string> Labels0;
 	unordered_map<string, uint> LabelToIdx0;
 	vector<uint64> UngappedHash0;
@@ -416,6 +754,20 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 	Kept0.reserve(kMaxSampleSeqs_MaxCC);
 	uint64 CurMaxHash = UINT64_MAX;
 	uint CurMaxSlot = 0;
+
+	auto BetterSampleKey = [](uint64 ha, const string &la, uint64 hb, const string &lb) -> bool
+		{
+		return ha != hb ? ha < hb : la < lb;
+		};
+	auto RecomputeWorstSlot = [&]()
+		{
+		CurMaxSlot = 0;
+		for (uint i = 1; i < kMaxSampleSeqs_MaxCC; ++i)
+			if (BetterSampleKey(KeptHashes[CurMaxSlot], Labels0[Kept0[CurMaxSlot].idx0],
+			  KeptHashes[i], Labels0[Kept0[i].idx0]))
+				CurMaxSlot = i;
+		CurMaxHash = KeptHashes[CurMaxSlot];
+		};
 
 	ColCounts[0] = StreamFastaFile(Paths[0], [&](uint seq_idx, const string &label, const string &seq)
 		{
@@ -456,29 +808,13 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 			KeptHashes.push_back(lh);
 			Kept0.push_back(ExtractSample());
 			if (KeptHashes.size() == kMaxSampleSeqs_MaxCC)
-				{
-				CurMaxHash = KeptHashes[0];
-				CurMaxSlot = 0;
-				for (uint i = 1; i < kMaxSampleSeqs_MaxCC; ++i)
-					if (KeptHashes[i] > CurMaxHash)
-						{
-						CurMaxHash = KeptHashes[i];
-						CurMaxSlot = i;
-						}
-				}
+				RecomputeWorstSlot();
 			}
-		else if (lh < CurMaxHash)
+		else if (BetterSampleKey(lh, label, CurMaxHash, Labels0[Kept0[CurMaxSlot].idx0]))
 			{
 			KeptHashes[CurMaxSlot] = lh;
 			Kept0[CurMaxSlot] = ExtractSample();
-			CurMaxHash = KeptHashes[0];
-			CurMaxSlot = 0;
-			for (uint i = 1; i < kMaxSampleSeqs_MaxCC; ++i)
-				if (KeptHashes[i] > CurMaxHash)
-					{
-					CurMaxHash = KeptHashes[i];
-					CurMaxSlot = i;
-					}
+			RecomputeWorstSlot();
 			}
 		});
 	const uint SeqCount = SIZE(Labels0);
@@ -489,22 +825,21 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 		Order[i] = i;
 	sort(Order.begin(), Order.end(), [&](uint a, uint b)
 		{
-		if (KeptHashes[a] != KeptHashes[b])
-			return KeptHashes[a] < KeptHashes[b];
-		return Labels0[Kept0[a].idx0] < Labels0[Kept0[b].idx0];
+		return BetterSampleKey(KeptHashes[a], Labels0[Kept0[a].idx0],
+		  KeptHashes[b], Labels0[Kept0[b].idx0]);
 		});
 
 	vector<int32_t> Idx0ToSample(SeqCount, -1);
-	vector<uint32_t> SampleOffset(K + 1, 0);
+	vector<size_t> SampleOffset(K + 1, 0);
 	uint64 TotalNucChars = 0;
 	for (uint s = 0; s < K; ++s)
 		{
 		const SampleSeq0 &Rec = Kept0[Order[s]];
 		Idx0ToSample[Rec.idx0] = int32_t(s);
-		SampleOffset[s + 1] = SampleOffset[s] + uint32_t(Rec.cols.size());
+		SampleOffset[s + 1] = SampleOffset[s] + Rec.cols.size();
 		TotalNucChars += Rec.nuc_chars;
 		}
-	const uint32_t TotalSampleRes = SampleOffset[K];
+	const size_t TotalSampleRes = SampleOffset[K];
 	const bool UseBlosumWeight = (TotalSampleRes > 0) && (TotalNucChars * 10ULL < uint64(TotalSampleRes) * 9ULL);
 
 	vector<vector<uint32_t> > SampleCols(MSACount, vector<uint32_t>(TotalSampleRes, 0));
@@ -552,8 +887,8 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 			int32_t s = Idx0ToSample[idx0];
 			if (s >= 0)
 				{
-				uint32_t *Dst = SampleCols[m].data() + SampleOffset[s];
-				uint32_t p = 0;
+				uint32_t *Dst = SampleCols[m].data() + SampleOffset[size_t(s)];
+				size_t p = 0;
 				const uint C = uint(seq.size());
 				const char *S = seq.data();
 				for (uint c = 0; c < C; ++c)
@@ -566,9 +901,19 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 			Die("Bad ensemble, different nr seqs");
 		SameOrderAs0[m] = SameOrder ? 1 : 0;
 		}
+	UngappedHash0.clear();
+	UngappedHash0.shrink_to_fit();
+	UngappedLen0.clear();
+	UngappedLen0.shrink_to_fit();
+	Idx0ToSample.clear();
+	Idx0ToSample.shrink_to_fit();
 
 	vector<double> Scores;
 	ComputeExpectedPairConsensus(SampleCols, SampleAA, UseBlosumWeight, ColCounts, ReqThreads, Scores);
+	SampleCols.clear();
+	SampleCols.shrink_to_fit();
+	SampleAA.clear();
+	SampleAA.shrink_to_fit();
 
 	uint BestMSAIndex = 0;
 	double BestConf = 0;
@@ -594,48 +939,31 @@ static void RunMaxCCStreamingFromPaths(const string &ListFileName, const string 
 	ProgressLog("CC min %.4f, avg %.4f, max %.4f, best %s\n",
 	  MinConf, AvgConf, BestConf, BestName.c_str());
 
-	// Write BestMSA in exact M0 label order and exact MSA::ToFASTAFile 60-col uppercase format
+	// Write BestMSA atomically in exact M0 label order and exact MSA::ToFASTAFile 60-col uppercase format
 	if (SameOrderAs0[BestMSAIndex])
 		{
-		FILE *fOut = CreateStdioFile(OutputFileName);
-		setvbuf(fOut, NULL, _IOFBF, 1 << 22);
-		StreamFastaFile(Paths[BestMSAIndex], [&](uint, const string &label, const string &seq)
+		LabelToIdx0.clear();
+		Labels0.clear();
+		Labels0.shrink_to_fit();
+		WriteOutputAtomically_MaxCC(OutputFileName, [&](FILE *fOut)
 			{
-			string Upper = seq;
-			for (char &ch : Upper)
-				if (ch >= 'a' && ch <= 'z')
-					ch = char(ch - 32);
-			WriteFasta60(fOut, label.c_str(), Upper.data(), uint(Upper.size()));
+			StreamFastaFile(Paths[BestMSAIndex], [&](uint, const string &label, const string &seq)
+				{
+				string Upper = seq;
+				for (char &ch : Upper)
+					if (ch >= 'a' && ch <= 'z')
+						ch = char(ch - 32);
+				WriteFasta60(fOut, label.c_str(), Upper.data(), uint(Upper.size()));
+				});
 			});
-		CloseStdioFile(fOut);
 		}
 	else
 		{
-		MSA BestM;
-		BestM.FromFASTAFile(Paths[BestMSAIndex]);
-		const uint Cols = BestM.GetColCount();
-		vector<uint> Idx0ToSrc(SeqCount, UINT_MAX);
-		for (uint s = 0; s < SeqCount; ++s)
+		WriteOutputAtomically_MaxCC(OutputFileName, [&](FILE *fOut)
 			{
-			auto it = LabelToIdx0.find(string(BestM.GetSeqName(s)));
-			asserta(it != LabelToIdx0.end());
-			Idx0ToSrc[it->second] = s;
-			}
-		FILE *fOut = CreateStdioFile(OutputFileName);
-		setvbuf(fOut, NULL, _IOFBF, 1 << 22);
-		for (uint idx0 = 0; idx0 < SeqCount; ++idx0)
-			{
-			uint s = Idx0ToSrc[idx0];
-			char *S = BestM.m_szSeqs[s];
-			for (uint c = 0; c < Cols; ++c)
-				{
-				unsigned char ch = (unsigned char) S[c];
-				if (ch >= 'a' && ch <= 'z')
-					S[c] = (char) (ch - 32);
-				}
-			WriteFasta60(fOut, Labels0[idx0].c_str(), S, Cols);
-			}
-		CloseStdioFile(fOut);
+			WriteReorderedWinnerFasta_MaxCC(Paths[BestMSAIndex], ColCounts[BestMSAIndex],
+			  Labels0, LabelToIdx0, fOut);
+			});
 		}
 	}
 
@@ -645,8 +973,9 @@ void cmd_maxcc()
 	const string &OutputFileName = opt(output);
 	if (OutputFileName.empty())
 		Die("Must set -output");
+	CheckNotSameFile_MaxCC(OutputFileName, InputFileName);
 
-	if (ReadFirstChar_MaxCC(InputFileName) != '<')
+	if (ReadFirstNonSpaceChar_MaxCC(InputFileName) != '<')
 		{
 		RunMaxCCStreamingFromPaths(InputFileName, OutputFileName);
 		return;
@@ -673,14 +1002,14 @@ void cmd_maxcc()
 	const uint K = min(SeqCount, kMaxSampleSeqs_MaxCC);
 
 	vector<uint> SampleSeqIdx(K);
-	vector<uint32_t> SampleOffset(K + 1, 0);
+	vector<size_t> SampleOffset(K + 1, 0);
 	const uint C0 = M0.GetColCount();
 	uint64 TotalNucChars = 0;
 	for (uint k = 0; k < K; ++k)
 		{
 		uint s = LabelHashes[k].second;
 		SampleSeqIdx[k] = s;
-		uint ulen = 0;
+		size_t ulen = 0;
 		const char *S = M0.GetSeqCharPtr(s);
 		for (uint c = 0; c < C0; ++c)
 			if (!isgap(S[c]))
@@ -691,7 +1020,7 @@ void cmd_maxcc()
 				}
 		SampleOffset[k + 1] = SampleOffset[k] + ulen;
 		}
-	const uint32_t TotalSampleRes = SampleOffset[K];
+	const size_t TotalSampleRes = SampleOffset[K];
 	const bool UseBlosumWeight = (TotalSampleRes > 0) && (TotalNucChars * 10ULL < uint64(TotalSampleRes) * 9ULL);
 
 	vector<int8_t> SampleAA(TotalSampleRes, -1);
@@ -699,7 +1028,7 @@ void cmd_maxcc()
 		{
 		const char *S = M0.GetSeqCharPtr(SampleSeqIdx[k]);
 		int8_t *DstAA = SampleAA.data() + SampleOffset[k];
-		uint32_t p = 0;
+		size_t p = 0;
 		for (uint c = 0; c < C0; ++c)
 			if (!isgap(S[c]))
 				DstAA[p++] = MapAA_MaxCC(S[c]);
@@ -716,7 +1045,7 @@ void cmd_maxcc()
 			{
 			const char *S = M.GetSeqCharPtr(SampleSeqIdx[k]);
 			uint32_t *Dst = SampleCols[m].data() + SampleOffset[k];
-			uint32_t p = 0;
+			size_t p = 0;
 			for (uint c = 0; c < C; ++c)
 				if (!isgap(S[c]))
 					Dst[p++] = c;
@@ -753,5 +1082,11 @@ void cmd_maxcc()
 	  MinConf, AvgConf, BestConf, BestName.c_str());
 
 	asserta(BestMSA != 0);
-	BestMSA->ToFASTAFile(OutputFileName);
+	const uint OutSeqs = BestMSA->GetSeqCount();
+	const uint OutCols = BestMSA->GetColCount();
+	WriteOutputAtomically_MaxCC(OutputFileName, [&](FILE *fOut)
+		{
+		for (uint s = 0; s < OutSeqs; ++s)
+			WriteFasta60(fOut, BestMSA->GetSeqName(s), BestMSA->GetSeqCharPtr(s), OutCols);
+		});
 	}

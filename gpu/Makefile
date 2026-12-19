@@ -73,7 +73,12 @@ GPU_KERNEL_OBJECTS := $(addprefix $(DEVICE)/,cuda_posteriors.o cuda_consistency.
 GPU_OBJECTS := $(GPU_HOST_OBJECTS) $(GPU_KERNEL_OBJECTS)
 PATCHED := $(addprefix $(HOST)/,mpcflat.o getpostpairsalignedflat.o uclust.o buildpostflat.o usorter.o eacluster.o eadistmx.o alnmsasflat.o pprog2.o alnalnsflat.o transaln.o super5.o refineflat.o super4.o derep.o upgma5.o align.o usage.o)
 
-CXXFLAGS += -std=c++14 -O3 -g -ffast-math -march=native -DNDEBUG -fopenmp
+ifeq ($(PORTABLE),1)
+ARCH_FLAGS ?= -march=x86-64-v3
+else
+ARCH_FLAGS ?= -march=native
+endif
+CXXFLAGS += -std=c++14 -O3 -g -ffast-math $(ARCH_FLAGS) -DNDEBUG -fopenmp
 NVFLAGS := -O3 -lineinfo -std=c++14 -I$(GPU_DIR) -diag-suppress 186,815 $(foreach sm,$(BUILD_SMS),-gencode arch=compute_$(sm),code=sm_$(sm)) -gencode arch=compute_$(PTX_SM),code=compute_$(PTX_SM)
 
 .PHONY: all clean install help FORCE
@@ -83,11 +88,12 @@ all: $(TARGET)
 ifeq ($(CPU_ONLY),1)
 CPPFLAGS += -I$(SRC_DIR)
 
-$(TARGET): $(CPU_OBJECTS)
+$(TARGET): $(CPU_OBJECTS) $(OBJ)/build-mode.txt
 	@mkdir -p "$(dir $@)"
 	$(CXX) $(CXXFLAGS) $(CPU_OBJECTS) -ldl -lrt -pthread -o $@
 	$(if $(COMPAT_SYMLINK),ln -sf "$(notdir $@)" "$(COMPAT_SYMLINK)")
 
+$(CPU_OBJECTS): $(OBJ)/build-mode.txt
 $(HOST_CPU)/myutils.o: private CPPFLAGS := -I$(OBJ) $(CPPFLAGS)
 $(HOST_CPU)/myutils.o: $(SRC_DIR)/myutils.cpp $(OBJ)/gitver.txt | $(HOST_CPU)
 	$(COMPILE.cpp) -MMD -MP "$<" -o "$@"
@@ -99,7 +105,7 @@ $(HOST_CPU)/%.o: $(SRC_DIR)/%.cpp | $(HOST_CPU)
 else
 CPPFLAGS += -I$(SRC_DIR) -I$(GPU_DIR)
 
-$(TARGET): $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) $(GPU_DIR)/on_demand.ld
+$(TARGET): $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) $(GPU_DIR)/on_demand.ld $(OBJ)/build-mode.txt
 	@mkdir -p "$(dir $@)"
 	$(CXX) $(CXXFLAGS) $(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_OBJECTS) -Wl,-T,$(GPU_DIR)/on_demand.ld -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib -lcudart_static -ldl -lrt -pthread -o $@
 	$(if $(COMPAT_SYMLINK),ln -sf "$(notdir $@)" "$(COMPAT_SYMLINK)")
@@ -115,6 +121,7 @@ $(INTEGRATION)/myutils.cpp: $(SRC_DIR)/myutils.cpp | $(INTEGRATION)
 $(INTEGRATION)/myopts.h: $(GPU_DIR)/integration/myopts.h | $(INTEGRATION)
 	cp "$<" "$@"
 
+$(HOST_OBJECTS) $(CLI_OBJECTS) $(GPU_HOST_OBJECTS): $(OBJ)/build-mode.txt
 # Reuse the stock option parser with its extra option list in the build tree.
 $(HOST)/myutils.o: private CPPFLAGS := -I$(OBJ) -I$(ROOT_DIR) $(CPPFLAGS)
 $(HOST)/myutils.o: $(INTEGRATION)/myutils.cpp $(INTEGRATION)/myopts.h $(OBJ)/gitver.txt | $(HOST)
@@ -153,8 +160,14 @@ $(OBJ) $(HOST) $(HOST_CPU) $(CLI) $(DEVICE) $(INTEGRATION):
 	mkdir -p "$@"
 
 FORCE:
+$(OBJ)/build-mode.txt: FORCE | $(OBJ)
+	@printf 'CPU_ONLY=%s ARCH_FLAGS=%s\n' "$(CPU_ONLY)" "$(ARCH_FLAGS)" > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
+
+GIT_REV := $(shell $(GIT) -C "$(ROOT_DIR)" rev-parse --short HEAD 2>/dev/null)
+GIT_DIRTY := $(if $(strip $(GIT_REV)),$(if $(strip $(shell $(GIT) -C "$(ROOT_DIR)" status --porcelain --untracked-files=no 2>/dev/null)),-dirty))
 $(OBJ)/gitver.txt: FORCE | $(OBJ)
-	@printf '"%s"\n' "$(or $(shell $(GIT) -C "$(ROOT_DIR)" rev-parse --short HEAD 2>/dev/null),release)" > "$@.tmp"
+	@printf '"%s"\n' "$(if $(strip $(GIT_REV)),$(GIT_REV)$(GIT_DIRTY),release)" > "$@.tmp"
 	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
 
 install: $(TARGET)
@@ -176,7 +189,8 @@ help:
 	@echo "  CUDA_HOME=/path/to/cuda  CUDA Toolkit root (current: $(CUDA_HOME))"
 	@echo "  CUDA_ARCH=80             Override local GPU detection (headless default: 80)"
 	@echo "  CUDA_ARCHS='75 80 89'    Build supported targets plus PTX for the highest"
-	@echo "  PORTABLE=1               Build all supported mainstream targets (75 through 120)"
+	@echo "  PORTABLE=1               Build portable AVX2/FMA (-march=x86-64-v3) + mainstream CUDA targets (75..120)"
+	@echo "  ARCH_FLAGS=...           Override CPU arch flags (default: -march=native, or -march=x86-64-v3 with PORTABLE=1)"
 	@echo "  CPU_ONLY=1               Build pure CPU executable without CUDA Toolkit"
 	@echo "  PREFIX=/usr/local        Installation prefix"
 	@echo "  DESTDIR=                 Optional staging root for packaging"

@@ -16,11 +16,34 @@ static inline uint64 SplitMix64_Ens(uint64 x)
 
 static char ReadFirstChar(const string &FileName)
 	{
-	FILE *f = OpenStdioFile(FileName);
-	char c;
-	ReadStdioFile(f, &c, 1);
-	CloseStdioFile(f);
-	return c;
+	FILE *f = fopen(FileName.c_str(), "rb");
+	if (f == 0)
+		Die("Cannot open %s, errno=%d %s", FileName.c_str(), errno, strerror(errno));
+	char Chunk[4096];
+	for (;;)
+		{
+		size_t Got = fread(Chunk, 1, sizeof(Chunk), f);
+		if (Got == 0)
+			{
+			if (ferror(f))
+				{
+				int err = errno;
+				fclose(f);
+				Die("Read error in %s, errno=%d %s", FileName.c_str(), err, strerror(err));
+				}
+			fclose(f);
+			return '\0';
+			}
+		for (size_t i = 0; i < Got; ++i)
+			{
+			unsigned char ch = (unsigned char) Chunk[i];
+			if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+				{
+				fclose(f);
+				return (char) ch;
+				}
+			}
+		}
 	}
 
 static void ReadWholeFileFast(const string &FileName, vector<char> &Buf)
@@ -51,7 +74,15 @@ static void ReadWholeFileFast(const string &FileName, vector<char> &Buf)
 		size_t Chunk = min(size_t(Sz) - Off, size_t(1u << 26));
 		size_t Got = fread(Buf.data() + Off, 1, Chunk, f);
 		if (Got == 0)
+			{
+			if (ferror(f))
+				{
+				int err = errno;
+				fclose(f);
+				Die("Read error in %s, errno=%d %s", FileName.c_str(), err, strerror(err));
+				}
 			break;
+			}
 		Off += Got;
 		}
 	Buf.resize(Off);
@@ -157,8 +188,13 @@ void Ensemble::SetDerived()
 
 void Ensemble::EnsureColumns() const
 	{
-	if (!m_ColumnsReady)
-		const_cast<Ensemble *>(this)->BuildColumnsFast();
+	if (m_ColumnsReady)
+		return;
+#pragma omp critical(ensemble_columns)
+		{
+		if (!m_ColumnsReady)
+			const_cast<Ensemble *>(this)->BuildColumnsFast();
+		}
 	}
 
 void Ensemble::MapLabels()
@@ -582,10 +618,14 @@ void Ensemble::BuildColumnsFast()
 
 	vector<uint> MSAOffsets(MSACount + 1, 0);
 	m_MSAColToIx.resize(MSACount);
+	uint64 TotalCols64 = 0;
 	for (uint m = 0; m < MSACount; ++m)
 		{
 		uint ColCount = m_MSAs[m]->GetColCount();
-		MSAOffsets[m + 1] = MSAOffsets[m] + ColCount;
+		TotalCols64 += ColCount;
+		if (TotalCols64 > UINT_MAX)
+			Die("Ensemble total columns exceed 32-bit limit (%llu)", (unsigned long long) TotalCols64);
+		MSAOffsets[m + 1] = uint(TotalCols64);
 		m_MSAColToIx[m].resize(ColCount);
 		}
 

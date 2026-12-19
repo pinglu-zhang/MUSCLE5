@@ -2100,7 +2100,8 @@ void GetVersionString(string &s)
 	;
 	if (GIT_VER == 0)
 		GIT_VER = "-";
-	Ps(s, "%s %s.%s%s [%s]", PROGRAM_NAME, MY_VERSION, GetPlatform(), Flags, GIT_VER);
+	Ps(s, "%s %s (based on MUSCLE %s).%s%s [%s]",
+	  PROGRAM_NAME, MY_VERSION, UPSTREAM_MUSCLE_VERSION, GetPlatform(), Flags, GIT_VER);
 	}
 
 void PrintVersion(FILE *f)
@@ -2135,8 +2136,8 @@ void PrintBanner(FILE *f)
 	fprintf(f, "  %s RAM", MemBytesToStr(RAM));
 	fprintf(f, ", %u cores\n", GetCPUCoreCount());
 	fprintf(f, "Built %s %s\n", __DATE__, __TIME__);
-	fprintf(f, "(C) Copyright 2004-2021 Robert C. Edgar.\n");
-	fprintf(f, "https://drive5.com\n\n");
+	fprintf(f, "SuperMUSCLE: https://github.com/pinglu-zhang/SuperMUSCLE\n");
+	fprintf(f, "Original MUSCLE5 (C) Copyright 2004-2021 Robert C. Edgar (https://drive5.com)\n\n");
 	}
 
 void PrintCmdLine(FILE *f)

@@ -1,4 +1,15 @@
 #pragma once
+#include <cstdlib>
+
+#ifndef MUSCLE_CUDA_ENV_FLAG_DEFINED
+#define MUSCLE_CUDA_ENV_FLAG_DEFINED
+inline bool CudaEnvFlag(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v && *v && !(v[0] == '0' && v[1] == '\0');
+}
+#endif
+
 class MPCFlat;
 class MultiSequence;
 class MySparseMx;

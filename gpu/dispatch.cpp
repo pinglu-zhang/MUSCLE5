@@ -28,10 +28,10 @@ bool EnsureCudaRuntimeActivated()
 
 bool HasForceCudaEnv()
 {
-    return getenv("MUSCLE_CUDA_VERIFY") != nullptr ||
-        getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr ||
-        getenv("MUSCLE_CUDA_FORCE_CLUST") != nullptr ||
-        getenv("MUSCLE_CUDA_FORCE_BUILDPOST") != nullptr;
+    return CudaEnvFlag("MUSCLE_CUDA_VERIFY") ||
+        CudaEnvFlag("MUSCLE_CUDA_VERIFY_CONS") ||
+        CudaEnvFlag("MUSCLE_CUDA_FORCE_CLUST") ||
+        CudaEnvFlag("MUSCLE_CUDA_FORCE_BUILDPOST");
 }
 
 std::uint64_t mulSat64(std::uint64_t a, std::uint64_t b)

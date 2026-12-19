@@ -83,10 +83,10 @@ double CudaClockSeconds()
 bool CudaForceGpuKernels()
 {
     static const int cached = [] {
-        return (getenv("MUSCLE_CUDA_VERIFY") != nullptr ||
-            getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr ||
-            getenv("MUSCLE_CUDA_FORCE_CLUST") != nullptr ||
-            getenv("MUSCLE_CUDA_FORCE_BUILDPOST") != nullptr) ? 1 : 0;
+        return (CudaEnvFlag("MUSCLE_CUDA_VERIFY") ||
+            CudaEnvFlag("MUSCLE_CUDA_VERIFY_CONS") ||
+            CudaEnvFlag("MUSCLE_CUDA_FORCE_CLUST") ||
+            CudaEnvFlag("MUSCLE_CUDA_FORCE_BUILDPOST")) ? 1 : 0;
     }();
     return cached != 0;
 }
@@ -299,7 +299,7 @@ void ReportCudaFallback(const char *stage, const char *reason)
         std::lock_guard<std::mutex> lock(fallbackMutex());
         shouldWarn = warnedFallbackStages().emplace(stage ? stage : "runtime").second;
     }
-    if (getenv("MUSCLE_CUDA_VERIFY")) Die("CUDA verification interrupted in %s: %s", stage, msg);
+    if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) Die("CUDA verification interrupted in %s: %s", stage, msg);
     if (shouldWarn)
         ProgressLog("GPU warning: %s fell back to CPU (%s)\n", stage, msg);
 }

@@ -103,7 +103,7 @@ void CudaClusterScores(const BatchHmmTask *tasks, size_t count, bool batch8, boo
                 },8,NoopBatchStart{},spans,nullptr,minPathEA);
             if (f) {
                 normalizeBatch(pairs[f],seqs,slots[f],results);
-                if (getenv("MUSCLE_CUDA_VERIFY")) {
+                if (CudaEnvFlag("MUSCLE_CUDA_VERIFY")) {
                     auto &cpu = ThreadWorkspace<BatchHmmScratch>();
                     for (size_t first = 0; first < slots[f].size(); first += 8) {
                         BatchHmmPair packet[8];
@@ -493,7 +493,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     return false;
 #else
     const unsigned inputSeqCount = unsigned(Order.size());
-    const bool forced = getenv("MUSCLE_CUDA_FORCE_CLUST") != nullptr;
+    const bool forced = CudaEnvFlag("MUSCLE_CUDA_FORCE_CLUST");
     if ((inputSeqCount < 64 && !forced) || inputSeqCount == 0 || maxRejects == 0)
         return false;
 
@@ -517,7 +517,7 @@ bool CudaRunUClust(UClust &U, const std::vector<unsigned> &Order, unsigned maxRe
     const unsigned cpuWorkers = std::min(team, unsigned(std::max<std::uint64_t>(1,(64ULL<<20)/estimatedBytes)));
     std::vector<ClusteringHmmScratch> cpuScratch(cpuWorkers);
 
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY");
     const float minEE = 1.0f - U.m_MinEA;
     const DomainLengthPolicy &policy = U.m_DomainPolicy;
     const bool useLenGuard = policy.IsActive();
@@ -923,7 +923,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
     // ranked prefix changes. The CPU scheduler dispatches those exact packets.
     if (EC.m_LargeScale) return false;
     const unsigned inputSeqCount = EC.m_InputSeqs->GetSeqCount();
-    const bool forced = getenv("MUSCLE_CUDA_FORCE_CLUST") != nullptr;
+    const bool forced = CudaEnvFlag("MUSCLE_CUDA_FORCE_CLUST");
     if ((inputSeqCount < 64 && !forced) || inputSeqCount == 0)
         return false;
 
@@ -942,7 +942,7 @@ bool CudaRunEACluster(EACluster &EC, float minEA)
         longest = std::max(longest, seqs[i]->GetLength());
     }
 
-    const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr;
+    const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY");
     const float minEE = 1.0f - minEA;
     unsigned clusterCount = 0;
     unsigned memberCount = 0;

@@ -20,16 +20,16 @@ void *myalloc_(size_t n, size_t m)
 		double Alloced = GetMemUseBytes();
 		if (Alloced > RAM*0.9 && !WarningDone.exchange(true, std::memory_order_relaxed))
 			{
-			fprintf(stderr,
-			  "\n\n"
-			  "=========================================================\n"
-			  "WARNING: %.3g Gb memory allocated so far.\n"
-			  "This process may crash soon, or run slowly due to paging.\n"
-			  "Typical cause of excessive memory use is large dataset\n"
-			  "with long sequences (more than around 15k letters).\n"
-			  "=========================================================\n"
-			  "\n",
-			  Alloced/1e9);
+			if (!opt(quiet))
+				fprintf(stderr,
+				  "\n\n"
+				  "=========================================================\n"
+				  "WARNING: %.3g GB memory allocated (>90%% of physical RAM).\n"
+				  "This process may run slowly due to paging or run out of memory.\n"
+				  "For large datasets, consider using -super5 or reducing -threads.\n"
+				  "=========================================================\n"
+				  "\n",
+				  Alloced/1e9);
 			}
 		}
 

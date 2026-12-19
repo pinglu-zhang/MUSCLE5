@@ -1,15 +1,15 @@
 --- src/usage.cpp
 +++ integration/usage.cpp
-@@ -5,5 +5,13 @@ void Usage(FILE *f)
- 	PrintBanner(f);
- 	fputs(
+@@ -7,8 +7,11 @@
  #include "help.h"
-+	, f);
-+	fputs(
-+	"\n"
+ 	, f);
+ 	fputs(
+ 	"\n"
+-	"CUDA GPU acceleration:\n"
+-	"    Not enabled in this CPU_ONLY build (rebuild with CUDA Toolkit to enable -gpu).\n"
 +	"SuperMUSCLE - Optional CUDA GPU acceleration (-align and -super5):\n"
 +	"    -gpu\n"
-+	"        Enable bit-identical CUDA GPU acceleration (default: CPU only).\n"
++	"        Enable CUDA GPU acceleration matching the reference CPU path (default: CPU only).\n"
 +	"    -gpu_device N\n"
 +	"        Select CUDA device index N (default 0).\n"
  	, f);

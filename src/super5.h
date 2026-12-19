@@ -5,8 +5,6 @@
 #include "transaln.h"
 #include "super4.h"
 
-static const float DEFAULT_MIN_EA_SUPER5_PASS1 = 0.99f;
-
 class Super5
 	{
 public:

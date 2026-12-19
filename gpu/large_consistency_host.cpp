@@ -508,8 +508,8 @@ bool CudaLargeConsistency(MPCFlat &m)
         }
 
         const unsigned threads = std::max(1u, GetRequestedThreadCount());
-        const bool verify = getenv("MUSCLE_CUDA_VERIFY") != nullptr ||
-            getenv("MUSCLE_CUDA_VERIFY_CONS") != nullptr;
+        const bool verify = CudaEnvFlag("MUSCLE_CUDA_VERIFY") ||
+            CudaEnvFlag("MUSCLE_CUDA_VERIFY_CONS");
 
         for (unsigned iter = 0; iter < m.m_ConsistencyIterCount; ++iter) {
             if (!verify)

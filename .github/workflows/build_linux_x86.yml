@@ -1,10 +1,14 @@
 name: build_linux_x86
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: read    
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -12,21 +16,30 @@ concurrency:
 
 jobs:
   build:
-    name: Linux x86_64
-    runs-on: ubuntu-20.04
+    name: Linux x86_64 (CPU_ONLY, Portable AVX2)
+    runs-on: ubuntu-latest
 
     steps:
-      # Checks-out the repository under $GITHUB_WORKSPACE
       - uses: actions/checkout@v4
 
-      # Runs a set of commands using the runners shell
-      - name: Build-commands
+      - name: Build portable pure-CPU executable
         run: |
-          cd $GITHUB_WORKSPACE/src
-          chmod u+x ./build_linux.bash
-          ./build_linux.bash
+          make -j"$(nproc)" CPU_ONLY=1 PORTABLE=1
+          ./bin/supermuscle -version
+          ./bin/supermuscle -h | head -n 25
+
+      - name: Smoke test (-align, -super5, -maxcc)
+        run: |
+          ./bin/supermuscle -align test_data/fa/BB11001 -threads 4 -output /tmp/bb11001_align.afa
+          test -s /tmp/bb11001_align.afa
+          ./bin/supermuscle -super5 test_data/rdrp/rdrp.fa -threads 4 -output /tmp/rdrp_super5.afa
+          test -s /tmp/rdrp_super5.afa
+          ./bin/supermuscle -align test_data/fa/BB11001 -stratified -threads 4 -output /tmp/bb11001.efa
+          ./bin/supermuscle -maxcc /tmp/bb11001.efa -threads 4 -output /tmp/bb11001_maxcc.afa
+          test -s /tmp/bb11001_maxcc.afa
+
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: muscle-linux-x86
-          path: /home/runner/work/muscle/muscle/bin/muscle
+          name: supermuscle-linux-x86_64-cpu
+          path: bin/supermuscle

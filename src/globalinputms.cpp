@@ -72,6 +72,16 @@ void AddGlobalTmpSeq(Sequence *seq)
 	Unlock();
 	}
 
+void ClearGlobalInputMS()
+	{
+	g_GlobalMS = 0;
+	g_GlobalMSSeqCount = 0;
+	g_GlobalMSMeanSeqLength = 0;
+	g_GlobalMSMaxSeqLength = 0;
+	m_LabelToIdx.clear();
+	m_LabelToSeq.clear();
+	}
+
 void SetGlobalInputMS(MultiSequence &MS)
 	{
 	asserta(g_GlobalMS == 0);

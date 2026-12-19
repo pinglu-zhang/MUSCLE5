@@ -85,8 +85,11 @@
  				D.EA = ScoreCentroid(*Seqs[D.Query],*Seqs[D.Target],
  				  WorkerScratch[omp_get_thread_num()],U.m_MinEA,D.Path);
  				}
-@@ -407,0 +453,34 @@
-+	const bool verifyRanks = g_UseCudaBackend && getenv("MUSCLE_CUDA_VERIFY");
+@@ -405,6 +450,57 @@
+ 	asserta(Threads > 0 && !m_CentroidSeqIndexes.empty());
+ 	const bool batchHmm = BatchHmmEnabled(m_DomainPolicy.m_LargeScale);
+ 	const uint blockSize = batchHmm ? FragmentBlock : 1, parentMxcsr = CaptureMxcsr();
++	const bool verifyRanks = g_UseCudaBackend && CudaEnvFlag("MUSCLE_CUDA_VERIFY");
 +	vector<vector<uint>> deviceRanks;
 +	if (g_UseCudaBackend && CudaUSorterActive() && FragIndexes.size() >= 64 &&
 +	  m_US.m_IndexSeqIndexes.size() >= 128)
@@ -120,7 +123,6 @@
 +			}
 +		}
 +
-@@ -407,0 +487,17 @@
 +	if (!deviceRanks.empty())
 +		{
 +		if (verifyRanks)
@@ -138,6 +140,9 @@
 +		CudaClusterFragments(*this,FragIndexes,deviceRanks,batchHmm,FragMinEA);
 +		}
 +	else
+ 	// The core index is immutable throughout this pass. Each worker owns its
+ 	// ranking buffers and writes only the query's unique-index result slot.
+ #pragma omp parallel num_threads(Threads) if(Threads > 1)
 @@ -434,7 +530,7 @@
  					if (!ranks[p].empty())
  						tasks[count++] = {m_InputSeqs->GetSequence(FragIndexes[k+p]),
@@ -147,7 +152,7 @@
  				  [&](size_t p, float ea, uint, uint, const AlnSpanStats &) { firstEA[p] = ea; });
  				}
  #endif
-@@ -532,6 +628,8 @@
+@@ -534,6 +630,8 @@
  	if (!QueryOrder) InputSeqs.GetLengthOrder(LengthOrder);
  	const vector<uint> &Order = QueryOrder ? *QueryOrder : LengthOrder;
  	const uint QueryCount = SIZE(Order);
@@ -156,7 +161,7 @@
  #if MUSCLE_HMM_SIMD
  	CentroidQueryBatch Batch(*this, Order, MAX_REJECTS);
  #endif
-@@ -624,10 +722,90 @@
+@@ -626,10 +724,90 @@
    uint First, uint Stride, float RoundMinEA, uint ScoreThreads, uint ParentMxcsr)
  	{
  	USorter Bands[4];
@@ -238,7 +243,7 @@
 +		if (MinBand == 0 && m_DomainPolicy.IsActive() && b+1 < 4) collect(b+1,MAX_REJECTS*4);
 +		return count;
 +		};
-+	const bool verifyRanks = device && getenv("MUSCLE_CUDA_VERIFY");
++	const bool verifyRanks = device && CudaEnvFlag("MUSCLE_CUDA_VERIFY");
 +	size_t batchStart = First, batchEnd = First;
 +	vector<vector<CudaShardTrial>> prefetched;
 +	vector<vector<uint>> revised;
@@ -247,13 +252,25 @@
  	for (size_t k = First; k < Queries.size(); k += Stride)
  		{
  		const uint q = Queries[k];
-@@ -642,28 +820,202 @@
+@@ -644,28 +822,202 @@
  			}
  		const float MinEA = IsProtectedBandSeq(b, BandRank[q]) ? m_MinEA : RoundMinEA;
  		const bool Relaxed = MinEA < m_MinEA;
 -		const uint Probe = Relaxed || m_DomainPolicy.IsActive() ? MAX_REJECTS*6 : MAX_REJECTS;
+-		uint Count = 0;
+-		auto collect = [&](uint band, uint probe)
 +		if (device && k >= batchEnd)
-+			{
+ 			{
+-			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
+-			Bands[band].SearchSeq(X.GetBytePtr(), L, Cand, WordCounts, probe);
+-			for (uint t : Cand)
+-				{
+-				const uint LT = m_InputSeqs->GetSeqLength(t);
+-				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
+-				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
+-					continue;
+-				Ranked[Count++] = t;
+-				if (Count == MAX_REJECTS) break;
 +			size_t widest = 1;
 +			for (uint i = 0; i < 4; ++i)
 +				{
@@ -402,22 +419,9 @@
 +					}
 +				if (complete) break;
 +				CudaPrefetchShard(*m_InputSeqs,queries,missing,thresholds,packets,prefetched);
-+				}
+ 				}
 +			}
- 		uint Count = 0;
--		auto collect = [&](uint band, uint probe)
--			{
--			if (Count == MAX_REJECTS || Bands[band].m_IndexSeqIndexes.empty()) return;
--			Bands[band].SearchSeq(X.GetBytePtr(), L, Cand, WordCounts, probe);
--			for (uint t : Cand)
--				{
--				const uint LT = m_InputSeqs->GetSeqLength(t);
--				if (MinBand == 0 && (m_DomainPolicy.RejectCentroidAbsorption(L, LT) ||
--				  (Relaxed && m_DomainPolicy.IsCrossDomainPair(L, LT))))
--					continue;
--				Ranked[Count++] = t;
--				if (Count == MAX_REJECTS) break;
--				}
++		uint Count = 0;
 +		const size_t slot = device ? (k-batchStart)/Stride : 0;
 +		if (device && added[b].empty() && (MinBand || !m_DomainPolicy.IsActive() ||
 +		  b == 3 || added[b+1].empty()))
@@ -467,7 +471,7 @@
  #if MUSCLE_HMM_SIMD
  			if (!Mega::m_Loaded)
  				{
-@@ -686,9 +1038,14 @@
+@@ -688,9 +1040,14 @@
  			else
  				{
  				BatchHmmTask tasks[MAX_REJECTS];
@@ -484,7 +488,7 @@
  				  [&](size_t r, float ea, uint, uint, const AlnSpanStats &) { Scores[r] = ea; });
  				for (uint r = 1; r < Count; ++r)
  					if (Scores[r] >= MinEA && score(Ranked[r], Path) >= MinEA)
-@@ -697,7 +1054,11 @@
+@@ -699,7 +1056,11 @@
  			}
  		else
  #endif
@@ -497,7 +501,7 @@
  			{
  			const uint Team = min(ScoreThreads, Count);
  #pragma omp parallel num_threads(Team)
-@@ -722,6 +1083,7 @@
+@@ -724,6 +1085,7 @@
  			{
  			Path.clear();
  			Bands[b].AddSeq(X.GetBytePtr(), L, q);
@@ -505,12 +509,32 @@
  			}
  		}
  	}
-@@ -731,0 +1094,1 @@
+@@ -731,6 +1093,7 @@
+ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint> &Order)
+ 	{
+ 	const uint ShardTarget = 20480u;
 +	CudaSharedInputScope sharedWords(g_UseCudaBackend && Order.size() > ShardTarget);
-@@ -756,0 +1120,1 @@
+ 	const uint CoreCount = SIZE(Order), InputCount = InputSeqs.GetSeqCount();
+ 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+ 	m_InputSeqs = &InputSeqs;
+@@ -756,9 +1119,11 @@
+ 		else
+ 			{
+ 			const uint Team = min(Threads, Shards);
 +			const uint deviceWorkers = CudaBatchDeviceEligible() ? CudaScoreWorkerLimit() : 0;
-@@ -759,0 +1124,1 @@
+ #pragma omp parallel num_threads(Team)
+ 				{
+ 				SyncMxcsr(ParentMxcsr);
 +				CudaClusterWorkerScope shardWorker(uint(omp_get_thread_num()) < deviceWorkers);
-@@ -874,0 +1240,2 @@
+ #pragma omp for schedule(dynamic, 1)
+ 				for (int s = 0; s < int(Shards); ++s)
+ 					ClusterShard(Roots, BandRank, MinBand, uint(s), Shards, Threshold, 1, ParentMxcsr);
+@@ -874,6 +1239,8 @@
+ 		Length[i] = m_InputSeqs->GetSeqLength(i);
+ 	for (uint c : m_CentroidSeqIndexes)
+ 		Index.AddSeq(m_InputSeqs->GetSequence(c)->GetBytePtr(), Length[c], c);
 +	if (g_UseCudaBackend && CudaProfileEnabled())
 +		return CudaRefineMemberPaths(*this, Index, Length);
+ 
+ 	const uint Threads = GetRequestedThreadCount(), ParentMxcsr = CaptureMxcsr();
+ #pragma omp parallel num_threads(Threads)

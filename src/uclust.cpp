@@ -481,6 +481,8 @@ void UClust::ClusterFragments(const vector<uint> &FragIndexes)
 	ProgressLog("Grafted %u of %u fragments to %u core centroids, %u orphans\n",
 	  SIZE(FragIndexes)-OrphanCount, SIZE(FragIndexes), SIZE(m_CentroidSeqIndexes), OrphanCount);
 	if (OrphanCount == 0) return;
+	// Every orphan is shorter than FragmentFloor (<= 0.60x median), so the
+	// core-calibrated multi-domain policy does not apply within this subset.
 	UClust OrphanClusters;
 	if (m_MillionScale && OrphanCount >= 8192)
 		{
@@ -771,7 +773,7 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 	auto shards = [&](uint n) { return 1 + (n-1)/ShardTarget; };
 	auto needsMore = [&]() -> bool
 		{
-		if (optset_super5_minea1) return false;
+		if (MinEA != DEFAULT_MIN_EA_SUPER5_PASS1) return false;
 		uint64 coreRes = 0;
 		uint coreRoots = 0;
 		for (uint q : m_CentroidSeqIndexes)
@@ -795,7 +797,7 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 		};
 
 	float ShardMinEA = MinEA;
-	if (!optset_super5_minea1 && CoreCount >= 400000)
+	if (MinEA == DEFAULT_MIN_EA_SUPER5_PASS1 && CoreCount >= 400000)
 		ShardMinEA = min(MinEA, 0.96f);
 	if (CoreCount > 0)
 		{
@@ -814,7 +816,7 @@ void UClust::RunStrided(MultiSequence &InputSeqs, float MinEA, const vector<uint
 		}
 	for (float Threshold : {0.55f, 0.38f})
 		{
-		if (optset_super5_minea1) break;
+		if (MinEA != DEFAULT_MIN_EA_SUPER5_PASS1) break;
 		const uint poly = polyRootsCount();
 		if (poly <= 2048) break;
 		pass(shards(poly), Threshold, 2);

@@ -27,8 +27,8 @@ void CalcEADistMx(FILE *f, MultiSequence* sequences,
 	uint PairCount = SIZE(SeqIndexes1);
 	asserta(SIZE(SeqIndexes1) == PairCount);
 	if (SparsePostVec) SparsePostVec->resize(PairCount);
-	uint PairCount2 = (SeqCount * (SeqCount - 1)) / 2;
-	asserta(PairCount == PairCount2);
+	uint64 PairCount2 = (uint64(SeqCount) * (SeqCount - 1)) / 2;
+	asserta(uint64(PairCount) == PairCount2);
 
 // all-vs-all pairwise alignments for posterior probability matrices
 	unsigned ThreadCount = GetRequestedThreadCount();
