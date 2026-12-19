@@ -91,7 +91,19 @@ supermuscle -maxcc replicate_paths.txt -threads 32 -output maxcc.afa
 supermuscle -letterconf ensemble.efa -ref maxcc.afa -threads 32 -output letterconf.afa
 ```
 
-A `bin/muscle` compatibility symlink pointing to `supermuscle` is created automatically for existing scripts. Run `supermuscle -h` for the full CLI summary, or see [`gpu/README.md`](gpu/README.md) for GPU architecture details, multi-arch builds, and bit-exact verification. Upstream reference documentation: [MUSCLE5 manual](https://drive5.com/muscle5/manual).
+A `bin/muscle` compatibility symlink pointing to `supermuscle` is created automatically for existing scripts. Run `supermuscle -h` for the full CLI summary.
+
+## Documentation
+
+Full guides live in [`docs/`](docs/README.md):
+
+- [**Installation & Build Guide**](docs/INSTALLATION.md) — Linux source builds (`PORTABLE=1`, `CPU_ONLY=1`, CUDA), `make install`, Docker, and verification
+- [**User Guide**](docs/USER_GUIDE.md) — `-align` vs `-super5`, protein & `-nt` nucleotide recipes, input/output rules, and CLI option reference
+- [**Perturbation Ensembles & MaxCC**](docs/ENSEMBLES.md) — Stratified/diversified ensembles, 25-replicate `-super5` scripts, streaming `-maxcc`, `-letterconf`, and `SuperPhylo` integration
+- [**CUDA GPU Guide**](docs/GPU_GUIDE.md) — `-gpu` / `-gpu_device`, multi-GPU parallelism, adaptive VRAM planning, logs, and SHA-256 bit-exact verification
+- [**Troubleshooting & FAQ**](docs/TROUBLESHOOTING.md) — HPC portability, RAM/thread tuning, and common errors
+- [**GPU Backend Architecture**](gpu/README.md) — Low-level CUDA kernel layout and developer verification flags
+- Upstream reference: [MUSCLE5 manual](https://drive5.com/muscle5/manual)
 
 ### Optional Post-Alignment Refinement Tools
 
